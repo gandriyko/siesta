@@ -29,6 +29,8 @@ scripts/bundle-macos.sh         # target/release/Siesta.app (--install copies it
 cargo install --path crates/app # the siesta binary on PATH
 ```
 
+The bundle's build number (`CFBundleVersion`) is the git commit count; the version comes from `crates/app/Cargo.toml`.
+
 ## Design
 
 The principles and decisions behind the design are in [the specification](../SPEC.md). Siesta is a sibling of [Respite](https://github.com/gandriyko/respite), a text-first REST client built the same way.
