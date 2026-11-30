@@ -1575,22 +1575,46 @@ impl Render for Siesta {
 
 /// The build number and date are set by `scripts/bundle-macos.sh`; a plain cargo build has none.
 fn show_about(window: &mut Window, cx: &mut App) {
-    let version = env!("CARGO_PKG_VERSION");
-    let mut text = match option_env!("SIESTA_BUILD") {
-        Some(build) => format!("Version {version} ({build})"),
-        None => format!("Version {version}"),
-    };
-    if let Some(date) = option_env!("SIESTA_BUILD_DATE") {
-        text = format!("{text} · built {date}");
-    }
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let muted = cx.theme().muted_foreground;
+        // Version and build date are what people open this for: large, in their own box.
+        let fact = |label: &'static str, value: String| {
+            gpui_component::v_flex()
+                .flex_1()
+                .items_center()
+                .gap_1()
+                .child(div().text_sm().text_color(muted).child(label))
+                .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).child(value))
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        let version = match option_env!("SIESTA_BUILD") {
+            Some(build) => format!("{version} ({build})"),
+            None => version.to_string(),
+        };
+        let facts = h_flex()
+            .w_full()
+            .py_4()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .child(fact("Version", version))
+            .children(option_env!("SIESTA_BUILD_DATE").map(|date| fact("Build date", date.to_string())));
         let about = gpui_component::v_flex()
-            .gap_2()
-            .child("A fast, text-first database client. Queries are plain files.")
-            .child("Postgres · MySQL / MariaDB · Elasticsearch · MongoDB")
-            .child("Write a statement, run it, read the result. No project files, no cloud, no lock-in.")
-            .child(text.clone());
-        dialog.title("Siesta").w(px(420.)).child(about).footer(
+            .items_center()
+            .text_center()
+            .gap_5()
+            .py_3()
+            .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("Siesta"))
+            .child(
+                gpui_component::v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child("A fast, text-first database client. Queries are plain files.")
+                    .child(div().text_sm().text_color(muted).child("Postgres · MySQL / MariaDB · Elasticsearch · MongoDB"))
+                    .child(div().text_sm().text_color(muted).child("Write a statement, run it, read the result."))
+                    .child(div().text_sm().text_color(muted).child("No project files, no cloud, no lock-in.")),
+            )
+            .child(facts);
+        dialog.title("About Siesta").w(px(560.)).child(about).footer(
             h_flex().w_full().justify_end().child(Button::new("about-ok").label("OK").primary().on_click(|_, window, cx| window.close_dialog(cx))),
         )
     });
