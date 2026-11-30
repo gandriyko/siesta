@@ -1573,15 +1573,24 @@ impl Render for Siesta {
     }
 }
 
-/// The build number is set by `scripts/bundle-macos.sh`; a plain cargo build has none.
+/// The build number and date are set by `scripts/bundle-macos.sh`; a plain cargo build has none.
 fn show_about(window: &mut Window, cx: &mut App) {
     let version = env!("CARGO_PKG_VERSION");
-    let text = match option_env!("SIESTA_BUILD") {
+    let mut text = match option_env!("SIESTA_BUILD") {
         Some(build) => format!("Version {version} ({build})"),
         None => format!("Version {version}"),
     };
+    if let Some(date) = option_env!("SIESTA_BUILD_DATE") {
+        text = format!("{text} · built {date}");
+    }
     window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title("Siesta").w(px(320.)).child(text.clone()).footer(
+        let about = gpui_component::v_flex()
+            .gap_2()
+            .child("A fast, text-first database client. Queries are plain files.")
+            .child("Postgres · MySQL / MariaDB · Elasticsearch · MongoDB")
+            .child("Write a statement, run it, read the result. No project files, no cloud, no lock-in.")
+            .child(text.clone());
+        dialog.title("Siesta").w(px(420.)).child(about).footer(
             h_flex().w_full().justify_end().child(Button::new("about-ok").label("OK").primary().on_click(|_, window, cx| window.close_dialog(cx))),
         )
     });

@@ -26,6 +26,8 @@ done
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n1)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 0)
 export SIESTA_BUILD="$build" # shown in About
+SIESTA_BUILD_DATE=$(date +%Y-%m-%d)
+export SIESTA_BUILD_DATE
 app=target/release/Siesta.app
 
 if $universal; then
