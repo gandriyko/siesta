@@ -29,7 +29,7 @@ scripts/bundle-macos.sh         # target/release/Siesta.app (--install copies it
 cargo install --path crates/app # the siesta binary on PATH
 ```
 
-The bundle's build number (`CFBundleVersion`) is the git commit count; the version comes from `crates/app/Cargo.toml`.
+The bundle's build number (`CFBundleVersion`) is the git commit count, also shown in About Siesta; the version comes from `crates/app/Cargo.toml`.
 
 ## Design
 

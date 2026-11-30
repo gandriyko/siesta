@@ -49,7 +49,7 @@ actions!(
     [
         RunStatement, RunAll, RepeatLast, CancelRun, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, AddFiles, Import, Quit,
         PickConnection, ToggleResult, ToggleSplit, GoToFile, GoToStatement, GoToWorkspaceStatement, CommandPalette, PrevStatement,
-        NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile,
+        NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
         // In the result table ("ResultTable" context) and the value dialog ("ValuePopup").
         CopyCells, OpenCell, OpenRow, NextPage, PrevPage, PopupPrev, PopupNext
     ]
@@ -1547,6 +1547,7 @@ impl Render for Siesta {
             .on_action(cx.listener(|this, _: &FormatFile, window, cx| this.format_current(window, cx)))
             .on_action(cx.listener(|this, _: &AddFiles, window, cx| this.add_files(window, cx)))
             .on_action(cx.listener(|this, _: &Import, window, cx| this.import(window, cx)))
+            .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &OpenConnections, window, cx| this.open_connections(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
@@ -1572,11 +1573,27 @@ impl Render for Siesta {
     }
 }
 
+/// The build number is set by `scripts/bundle-macos.sh`; a plain cargo build has none.
+fn show_about(window: &mut Window, cx: &mut App) {
+    let version = env!("CARGO_PKG_VERSION");
+    let text = match option_env!("SIESTA_BUILD") {
+        Some(build) => format!("Version {version} ({build})"),
+        None => format!("Version {version}"),
+    };
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog.title("Siesta").w(px(320.)).child(text.clone()).footer(
+            h_flex().w_full().justify_end().child(Button::new("about-ok").label("OK").primary().on_click(|_, window, cx| window.close_dialog(cx))),
+        )
+    });
+}
+
 /// macOS menu bar (Linux has none); shortcuts shown come from the keymap.
 fn set_menus(cx: &mut App) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, Search, SelectAll, Undo};
     cx.set_menus([
         Menu::new("Siesta").items([
+            MenuItem::action("About Siesta", About),
+            MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Connections…", OpenConnections),
             MenuItem::separator(),
@@ -1664,6 +1681,7 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Import…", Box::new(Import)),
         ("Settings…", Box::new(OpenSettings)),
         ("Connections", Box::new(OpenConnections)),
+        ("About Siesta", Box::new(About)),
         ("Quit Siesta", Box::new(Quit)),
     ]
 }
