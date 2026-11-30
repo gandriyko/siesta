@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use db_conn::{Connection, Connections, Driver};
-use db_exec::{DbError, Page, Session};
+use db_exec::{DbError, Page};
 use serde_json::Value;
 use siesta_settings::{ConfirmDestructive, Settings};
 use sql_split::{Dialect, Kind, Severity, SqlFile};
@@ -330,7 +330,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
     confirm(env, &conn, &jobs, file, o.yes && !agent(), agent_on_prod)?;
     let cap = row_limit(o.max_rows, env.settings.results.max_rows);
     let rt = runtime();
-    let mut session = rt.block_on(Session::open_with(&conn, Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2))?;
+    let mut session = crate::connect(&rt, env, &conn)?;
     session.max_rows = cap;
     let page = Page { size: cap as u64, ..Page::default() };
     let file_name = file.map(|p| p.display().to_string());

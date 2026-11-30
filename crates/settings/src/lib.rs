@@ -108,6 +108,8 @@ pub struct Run {
     pub confirm_destructive: ConfirmDestructive,
     /// Server-side timeout per statement; `null` = no limit.
     pub statement_timeout_ms: Option<u64>,
+    /// The same on a `prod` connection (the stricter of the two applies); `null` = only the above.
+    pub prod_statement_timeout_ms: Option<u64>,
     /// How long opening a connection (also cancel and reconnect) may take before it fails.
     pub connect_timeout_ms: u64,
 }
@@ -151,7 +153,17 @@ impl Default for Results {
 
 impl Default for Run {
     fn default() -> Self {
-        Self { stop_on_error: true, confirm_destructive: ConfirmDestructive::Prod, statement_timeout_ms: None, connect_timeout_ms: 10_000 }
+        Self { stop_on_error: true, confirm_destructive: ConfirmDestructive::Prod, statement_timeout_ms: None, prod_statement_timeout_ms: Some(30_000), connect_timeout_ms: 10_000 }
+    }
+}
+
+impl Run {
+    /// The statement timeout of a connection: on `prod` the stricter of the two settings.
+    pub fn statement_timeout(&self, prod: bool) -> Option<u64> {
+        match (self.statement_timeout_ms, self.prod_statement_timeout_ms.filter(|_| prod)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -283,6 +295,12 @@ mod tests {
         assert!(s.run.stop_on_error);
         assert_eq!((s.run.confirm_destructive, s.run.statement_timeout_ms), (ConfirmDestructive::Prod, None));
         assert_eq!(s.run.connect_timeout_ms, 10_000);
+        // prod gets 30 s unless the general one is stricter; other connections none
+        assert_eq!((s.run.statement_timeout(true), s.run.statement_timeout(false)), (Some(30_000), None));
+        let r = Run { statement_timeout_ms: Some(5_000), ..Run::default() };
+        assert_eq!((r.statement_timeout(true), r.statement_timeout(false)), (Some(5_000), Some(5_000)));
+        let r = Run { statement_timeout_ms: Some(60_000), prod_statement_timeout_ms: None, ..Run::default() };
+        assert_eq!(r.statement_timeout(true), Some(60_000));
         assert_eq!((s.results.json_preview_lines, s.history.total), (0, 500));
         // an empty layer set yields exactly the defaults
         assert_eq!(Loaded::load_from(None).settings, s);

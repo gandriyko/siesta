@@ -42,7 +42,7 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 
 | Flag | What it does |
 |---|---|
-| `"prod": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. |
+| `"prod": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 30 s (`run.prod_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). |
 | `"read_only": true` | Writes are refused before they reach the server. Postgres and MySQL sessions are also read-only on the server. |
 
 Both are safety defaults, not a security boundary. For real protection, connect with a read-only database user.

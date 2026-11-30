@@ -309,6 +309,9 @@ on stderr, so JSON on stdout stays clean.
   when it is `UPDATE` / `DELETE` without `WHERE`, `DROP`, `TRUNCATE` or `ALTER`.
 - Without a terminal the CLI never asks: it exits `4` (error code `confirmation_required`) before running
   anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `prod` connection without a terminal: that is refused with `prod_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
+- On a `prod` connection a statement stops after `run.prod_statement_timeout_ms` (default 30 s; on MySQL
+  only `SELECT`). A query that hits it is too heavy for production: narrow it (an indexed `WHERE`, a
+  `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged.
 - `siesta connections` shows the `prod` flag of every connection. For a prod connection prefer `--read-only`
   and ask the user before every run.
 - `--read-only` and `"read_only": true` set a read-only session on the server, plus a client-side check by

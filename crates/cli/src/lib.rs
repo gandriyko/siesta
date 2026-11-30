@@ -249,8 +249,16 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
 fn open_session(env: &Env, name: &str, database: Option<&str>) -> Result<(tokio::runtime::Runtime, Session, db_conn::Connection), CliError> {
     let conn = env.pick(name)?.with_database(database);
     let rt = runtime();
-    let s = rt.block_on(Session::open_with(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| CliError::new("connection_failed", format!("connection '{name}': {e}"), 2))?;
+    let s = connect(&rt, env, &conn)?;
     Ok((rt, s, conn))
+}
+
+/// A session on `conn` with the statement timeout of the settings (on `prod` the stricter one).
+pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::Connection) -> Result<Session, CliError> {
+    let err = |e: db_exec::DbError| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2);
+    let mut s = rt.block_on(Session::open_with(conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(err)?;
+    rt.block_on(s.set_statement_timeout(env.settings.run.statement_timeout(conn.prod))).map_err(err)?;
+    Ok(s)
 }
 
 /// `.sql` and `.es` files under `path` (respects .gitignore), or `path` itself.

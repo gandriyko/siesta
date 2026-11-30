@@ -323,9 +323,9 @@ fn first_line(s: &str) -> String {
 }
 
 impl Siesta {
-    fn opts(&self) -> Opts {
+    fn opts(&self, conn: &Connection) -> Opts {
         let s = &self.settings.settings;
-        Opts { stop_on_error: s.run.stop_on_error, timeout_ms: s.run.statement_timeout_ms, connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
+        Opts { stop_on_error: s.run.stop_on_error, timeout_ms: s.run.statement_timeout(conn.prod), connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
     }
 
     /// The connection of `path` by name: spec, or why it is unusable.
@@ -545,7 +545,7 @@ impl Siesta {
     fn spawn_job(&mut self, path: PathBuf, name: String, conn: Connection, stmts: Vec<Stmt>, keys: Vec<Key>, window: &mut Window, cx: &mut Context<Self>) {
         let slot = self.slots.entry((path.clone(), name.clone(), conn.database.clone())).or_insert_with(Slot::new);
         let handles = slot.handles.clone();
-        let opts = self.opts();
+        let opts = self.opts(&conn);
         let token = handles.token(); // taken here, not on the runtime: a Cancel right after this must reach the job
         let handle = RT.spawn(run_job(handles, conn.clone(), stmts.clone(), opts, token));
         self.ensure_ticker(window, cx);
@@ -685,13 +685,15 @@ impl Siesta {
     /// Edit mode: where the columns of `text` come from, on the file's session.
     pub(crate) fn source_job(&mut self, path: &Path, name: &str, conn: Connection, text: String) -> tokio::task::JoinHandle<Result<db_exec::Source, DbError>> {
         let (h, token) = self.handles_of(path, name, &conn);
-        RT.spawn(source_job(h, conn, self.opts(), text, token))
+        let opts = self.opts(&conn);
+        RT.spawn(source_job(h, conn, opts, text, token))
     }
 
     /// Edit mode: run the confirmed UPDATEs on the file's session.
     pub(crate) fn apply_job(&mut self, path: &Path, name: &str, conn: Connection, stmts: Vec<String>) -> tokio::task::JoinHandle<Applied> {
         let (h, token) = self.handles_of(path, name, &conn);
-        RT.spawn(apply_job(h, conn, self.opts(), stmts, token))
+        let opts = self.opts(&conn);
+        RT.spawn(apply_job(h, conn, opts, stmts, token))
     }
 
     /// "Count all": `SELECT count(*)` over the statement and its filters, on demand.
@@ -701,9 +703,10 @@ impl Siesta {
         let Some(done) = e.done.clone() else { return };
         let filters = e.page.filters.clone();
         let Some(conn) = self.docs.iter().find(|d| *d.path == key.0).and_then(|d| d.conns.connections.get(&done.conn).map(|c| c.with_database(done.database.as_deref()))) else { return };
+        let opts = self.opts(&conn);
         let slot = self.slots.entry((key.0.clone(), done.conn.clone(), conn.database.clone())).or_insert_with(Slot::new);
         let token = slot.handles.token();
-        let handle = RT.spawn(count_job(slot.handles.clone(), conn, done.text.clone(), filters.clone(), self.opts(), token));
+        let handle = RT.spawn(count_job(slot.handles.clone(), conn, done.text.clone(), filters.clone(), opts, token));
         cx.spawn_in(window, async move |this, cx| {
             let r = handle.await.unwrap_or_else(|e| Err(DbError { message: e.to_string(), ..Default::default() }));
             this.update_in(cx, |this, window, cx| {
@@ -820,7 +823,8 @@ impl Siesta {
         let handles = self.slots.entry((path, name, conn.database.clone())).or_insert_with(Slot::new).handles.clone();
         let file = self.base.as_deref().map(|b| crate::schema_cache::path(b, &key));
         let token = handles.token();
-        let handle = RT.spawn(schema_job(handles, conn, self.opts(), file, token));
+        let opts = self.opts(&conn);
+        let handle = RT.spawn(schema_job(handles, conn, opts, file, token));
         cx.spawn_in(window, async move |this, cx| {
             let r = handle.await.unwrap_or_else(|e| Err(DbError { message: format!("Internal error: {e}"), ..Default::default() }));
             this.update(cx, |this, cx| {
@@ -853,7 +857,8 @@ impl Siesta {
         };
         let handles = self.slots.entry((path, name, conn.database.clone())).or_insert_with(Slot::new).handles.clone();
         let token = handles.token();
-        let handle = RT.spawn(ddl_job(handles, conn, self.opts(), schema.to_string(), table.to_string(), token));
+        let opts = self.opts(&conn);
+        let handle = RT.spawn(ddl_job(handles, conn, opts, schema.to_string(), table.to_string(), token));
         let table = table.to_string();
         cx.spawn_in(window, async move |_, cx| {
             let r = handle.await.unwrap_or_else(|e| Err(DbError { message: format!("Internal error: {e}"), ..Default::default() }));
