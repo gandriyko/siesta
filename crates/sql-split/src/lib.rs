@@ -596,33 +596,6 @@ pub fn read_only_violation(text: &str, dialect: Dialect) -> Option<String> {
     })
 }
 
-/// Why an agent (MCP) must not run `text` on a `prod` connection (`None`: allowed). Only reads
-/// (`Query` / `Read`) and `UPDATE` with a top-level `WHERE` pass; DELETE, INSERT, DROP, TRUNCATE,
-/// ALTER, `WITH … UPDATE`, session statements and everything else are refused.
-// ponytail: token check like `read_only_violation`; `WHERE 1=1` passes, a parser couldn't stop that either.
-pub fn prod_agent_violation(text: &str, dialect: Dialect) -> Option<String> {
-    if dialect == Dialect::Elastic {
-        return es::requests(text).iter().find_map(es::prod_agent_violation);
-    }
-    if dialect == Dialect::Mongo {
-        return mongo::prod_agent_violation(text);
-    }
-    if let Some(m) = executable_comment(text, dialect) {
-        return Some(format!("Production connection: {m}"));
-    }
-    split_words(text, dialect, true).1.iter().find_map(|w| {
-        let &(_, first) = w.first()?;
-        if classify(w) != Kind::Other {
-            return None;
-        }
-        if is(first, &["update"]) {
-            let has_where = w.iter().any(|&(d, s)| d == 0 && is(s, &["where"]));
-            return (!has_where).then(|| "Production connection: UPDATE without WHERE is not allowed.".to_string());
-        }
-        Some(format!("Production connection: {} is not allowed; only reads and UPDATE … WHERE.", first.to_ascii_uppercase()))
-    })
-}
-
 /// MySQL / MariaDB run the text of `/*! … */` and `/*M! … */` as code, while the lexer here skips
 /// it as a comment: the safety checks would not see a statement hidden there.
 // ponytail: also catches `/*!` inside a string literal (a false refusal, never a miss).
@@ -783,7 +756,6 @@ mod tests {
         // MySQL runs executable comments; the lexer skips them, so the checks refuse them.
         for sql in ["SELECT 1 /*! ; DELETE FROM t */", "SHOW TABLES /*!50000 ; DROP TABLE t */", "SELECT 1 /*M! ; DELETE FROM t */"] {
             assert!(read_only_violation(sql, MY).unwrap().contains("executable comments"), "{sql}");
-            assert!(prod_agent_violation(sql, MY).unwrap().contains("executable comments"), "{sql}");
         }
         assert!(read_only_violation("SELECT 1 /* plain */", MY).is_none());
         assert!(read_only_violation("SELECT 1 /*! not mysql */", PG).is_none());
@@ -1119,37 +1091,6 @@ mod tests {
         assert_eq!(destructive_reason("alter table t add c int", PG), Some("ALTER"));
         assert_eq!(destructive_reason("update t set a = 1", PG), Some("UPDATE without WHERE"));
         assert_eq!(destructive_reason("DELETE FROM t", PG), Some("DELETE without WHERE"));
-    }
-
-    #[test]
-    fn prod_agent_allows_reads_and_update_where_only() {
-        for (sql, d, ok) in [
-            ("SELECT * FROM t", PG, true),
-            ("EXPLAIN SELECT 1", PG, true),
-            ("SHOW TABLES", MY, true),
-            ("UPDATE t SET a = 1 WHERE id = 1", PG, true),
-            ("update t set a = 'where' where id = 1 returning *", PG, true),
-            ("UPDATE t SET a = 1", PG, false),
-            ("UPDATE t SET a = (SELECT 1 FROM u WHERE u.id = 1)", PG, false), // the WHERE is a subquery's
-            ("UPDATE t SET a = 1 -- WHERE id = 1", PG, false),
-            ("DELETE FROM t WHERE id = 1", PG, false),
-            ("INSERT INTO t VALUES (1)", PG, false),
-            ("DROP TABLE t", PG, false),
-            ("TRUNCATE t", MY, false),
-            ("ALTER TABLE t ADD c int", PG, false),
-            ("WITH x AS (SELECT 1) UPDATE t SET a = 1 WHERE id = 1", PG, false),
-            ("EXPLAIN ANALYZE UPDATE t SET a = 1", PG, false),
-            ("SELECT 1 INTO x", PG, false),
-            ("SET search_path = x", PG, false),
-            ("SELECT 1; DROP TABLE t", PG, false),
-            // The lexer reads as the server does: a WHERE inside `$é$…$é$` is text, and `--` ends at `\r`.
-            ("UPDATE t SET a = $é$ WHERE id = 1 $é$", PG, false),
-            ("UPDATE t SET a = 1 --\r, b = 1; DELETE FROM t; SELECT 1\n WHERE true", PG, false),
-            ("UPDATE t SET a = 1 -- note\n WHERE id = 1", PG, true),
-        ] {
-            assert_eq!(prod_agent_violation(sql, d).is_none(), ok, "{sql}");
-        }
-        assert!(prod_agent_violation("DROP TABLE t", PG).unwrap().contains("DROP"));
     }
 
     #[test]

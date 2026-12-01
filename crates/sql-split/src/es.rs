@@ -139,24 +139,6 @@ pub(crate) fn read_only_violation(r: &Request) -> Option<String> {
     (classify(&r.method, &r.path) == Kind::Other).then(|| format!("Read-only connection: {} {} is not allowed.", r.method, r.path))
 }
 
-/// An agent on `prod`: reads, and updating one document by id (`POST /i/_update/<id>`, the
-/// counterpart of SQL's `UPDATE … WHERE`).
-pub(crate) fn prod_agent_violation(r: &Request) -> Option<String> {
-    if classify(&r.method, &r.path) != Kind::Other {
-        return None;
-    }
-    let segs = segments(&r.path);
-    let one_doc = r.method == "POST" && segs.len() == 3 && segs[1] == "_update";
-    if !one_doc {
-        return Some(format!("Production connection: {} {} is not allowed; only reads and POST <index>/_update/<id>.", r.method, r.path));
-    }
-    // Only changing fields of that document: a script can delete it (`ctx.op = 'delete'`), an
-    // upsert creates one. A `\u` escape could spell those keys past this text check.
-    let body = r.body.to_ascii_lowercase();
-    let unsafe_key = ["\"script\"", "\"upsert\"", "\"doc_as_upsert\"", "\"scripted_upsert\""].iter().any(|k| body.contains(k)) || body.contains("\\u");
-    unsafe_key.then(|| format!("Production connection: {} {} with a script or upsert is not allowed; only {{\"doc\": {{…}}}}.", r.method, r.path))
-}
-
 /// Requests of every statement in `text` (an Elastic file or one statement).
 pub(crate) fn requests(text: &str) -> Vec<Request> {
     let file = split(text);
@@ -262,7 +244,7 @@ pub(crate) fn split(src: &str) -> SqlFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dialect::Elastic as ES, destructive_reason, is_schema_changing, prod_agent_violation, read_only_violation, set_connection, set_database};
+    use crate::{Dialect::Elastic as ES, destructive_reason, is_schema_changing, read_only_violation, set_connection, set_database};
 
     #[test]
     fn splits_requests_with_bodies_and_directives() {
@@ -301,34 +283,33 @@ mod tests {
 
     #[test]
     fn kinds_and_safety() {
-        for (req, kind, destructive, schema, agent_prod_ok) in [
-            ("GET /i/_search", Kind::Query, None, false, true),
-            ("POST /i,j/_search?q=x", Kind::Query, None, false, true),
-            ("GET /i/_search/template", Kind::Read, None, false, true),
-            ("GET /i/_mapping", Kind::Read, None, false, true),
-            ("HEAD /i", Kind::Read, None, false, true),
-            ("POST /_sql?format=json", Kind::Read, None, false, true),
-            ("POST /i/_count", Kind::Read, None, false, true),
-            ("POST /_msearch", Kind::Read, None, false, true),
-            ("PUT /i/_doc/1", Kind::Other, None, false, false),
-            ("POST /i/_doc", Kind::Other, None, false, false),
-            ("POST /i/_update/1", Kind::Other, None, false, true),
-            ("POST /_bulk", Kind::Other, None, false, false),
-            ("DELETE /i/_doc/1", Kind::Other, None, false, false),
-            ("DELETE /i", Kind::Other, Some("DELETE"), true, false),
-            ("PUT /i", Kind::Other, None, true, false),
-            ("PUT /i/_mapping", Kind::Other, None, true, false),
-            ("POST /_aliases", Kind::Other, None, true, false),
-            ("POST /i/_close", Kind::Other, Some("_close"), true, false),
-            ("POST /i/_delete_by_query", Kind::Other, Some("_delete_by_query"), false, false),
-            ("POST /i/_update_by_query", Kind::Other, Some("_update_by_query without query"), false, false),
-            ("POST /i/_update_by_query\n{\"query\": {}}", Kind::Other, None, false, false),
+        for (req, kind, destructive, schema) in [
+            ("GET /i/_search", Kind::Query, None, false),
+            ("POST /i,j/_search?q=x", Kind::Query, None, false),
+            ("GET /i/_search/template", Kind::Read, None, false),
+            ("GET /i/_mapping", Kind::Read, None, false),
+            ("HEAD /i", Kind::Read, None, false),
+            ("POST /_sql?format=json", Kind::Read, None, false),
+            ("POST /i/_count", Kind::Read, None, false),
+            ("POST /_msearch", Kind::Read, None, false),
+            ("PUT /i/_doc/1", Kind::Other, None, false),
+            ("POST /i/_doc", Kind::Other, None, false),
+            ("POST /i/_update/1", Kind::Other, None, false),
+            ("POST /_bulk", Kind::Other, None, false),
+            ("DELETE /i/_doc/1", Kind::Other, None, false),
+            ("DELETE /i", Kind::Other, Some("DELETE"), true),
+            ("PUT /i", Kind::Other, None, true),
+            ("PUT /i/_mapping", Kind::Other, None, true),
+            ("POST /_aliases", Kind::Other, None, true),
+            ("POST /i/_close", Kind::Other, Some("_close"), true),
+            ("POST /i/_delete_by_query", Kind::Other, Some("_delete_by_query"), false),
+            ("POST /i/_update_by_query", Kind::Other, Some("_update_by_query without query"), false),
+            ("POST /i/_update_by_query\n{\"query\": {}}", Kind::Other, None, false),
         ] {
             assert_eq!(split(req).statements[0].kind, kind, "{req}");
             assert_eq!(destructive_reason(req, ES), destructive, "{req}");
             assert_eq!(is_schema_changing(req, ES), schema, "{req}");
             assert_eq!(read_only_violation(req, ES).is_none(), kind != Kind::Other, "{req}");
-            assert_eq!(prod_agent_violation(req, ES).is_none(), agent_prod_ok, "{req}");
         }
         assert_eq!(read_only_violation("GET /a\nDELETE /a", ES).unwrap(), "Read-only connection: DELETE /a is not allowed.");
     }
@@ -347,18 +328,11 @@ mod tests {
             assert_eq!(request(req).unwrap().path, sent, "{req}");
             assert_eq!(split(req).statements[0].kind, Kind::Other, "{req}");
             assert!(read_only_violation(req, ES).is_some(), "{req}");
-            assert!(prod_agent_violation(req, ES).is_some(), "{req}");
-        }
-        // On prod an agent's `_update` only changes fields: no script (it can delete), no upsert.
-        assert!(prod_agent_violation("POST /i/_update/1\n{\"doc\": {\"a\": 1}}", ES).is_none());
-        for body in ["{\"script\": {\"source\": \"ctx.op = 'delete'\"}}", "{\"doc\": {}, \"doc_as_upsert\": true}", "{\"doc\": {}, \"upsert\": {}}", "{\"scripted_upsert\": true}", "{\"\\u0073cript\": \"ctx.op='delete'\"}"] {
-            assert!(prod_agent_violation(&format!("POST /i/_update/1\n{body}"), ES).is_some(), "{body}");
         }
         // A read word is a read only at its own place: elsewhere it is a document id or a target.
         for req in ["POST /_count/_bulk", "POST /_search/_bulk", "POST /i/_doc/_search", "POST /i/_doc/_count", "POST /i/_update/_count\n{\"script\": \"ctx.op = 'delete'\"}", "POST /i/_search/x/_bulk", "POST /_explain/x"] {
             assert_eq!(split(req).statements[0].kind, Kind::Other, "{req}");
             assert!(read_only_violation(req, ES).is_some(), "{req}");
-            assert!(prod_agent_violation(req, ES).is_some(), "{req}");
         }
         for (req, kind) in [("POST /i/_search/template", Kind::Read), ("POST /_search/scroll", Kind::Read), ("POST /i/_explain/1", Kind::Read), ("POST /_query/async", Kind::Read), ("POST /i/_validate/query", Kind::Read), ("POST _search", Kind::Query)] {
             assert_eq!(split(req).statements[0].kind, kind, "{req}");

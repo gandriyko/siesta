@@ -149,29 +149,6 @@ pub(crate) fn read_only_violation(text: &str) -> Option<String> {
     })
 }
 
-/// An agent on `prod`: reads, and `updateOne` / `updateMany` with a filter and update operators
-/// (the counterpart of SQL's `UPDATE … WHERE`); no upsert, no replacement, no pipeline.
-pub(crate) fn prod_agent_violation(text: &str) -> Option<String> {
-    calls(text).into_iter().find_map(|c| {
-        let c = match c {
-            Err(e) => return Some(format!("Production connection: {e}")),
-            Ok(c) if kind(&c) != Kind::Other => return None,
-            Ok(c) => c,
-        };
-        let label = c.label();
-        if c.collection.is_none() || !matches!(c.method.as_str(), "updateOne" | "updateMany") {
-            return Some(format!("Production connection: {label} is not allowed; only reads and updateOne / updateMany with a filter."));
-        }
-        if empty_filter(c.args.first()) || !c.args[0].is_object() {
-            return Some(format!("Production connection: {label} without a filter is not allowed."));
-        }
-        let operators = c.args.get(1).and_then(J::as_object).is_some_and(|m| !m.is_empty() && m.keys().all(|k| k.starts_with('$')));
-        let options = c.args.get(2).is_none_or(|o| o.as_object().is_some_and(|m| m.keys().all(|k| ["arrayFilters", "collation", "hint", "comment"].contains(&k.as_str()))));
-        let ok = operators && options && c.args.len() <= 3 && c.chain.is_empty();
-        (!ok).then(|| format!("Production connection: {label} only with update operators ({{$set: …}}); no upsert, replacement or pipeline."))
-    })
-}
-
 pub(crate) fn split(src: &str) -> SqlFile {
     let b = src.as_bytes();
     let mut out = SqlFile::default();
@@ -657,7 +634,7 @@ fn iso(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dialect::Mongo as MG, destructive_reason, is_schema_changing, prod_agent_violation, read_only_violation, set_connection, set_database};
+    use crate::{Dialect::Mongo as MG, destructive_reason, is_schema_changing, read_only_violation, set_connection, set_database};
 
     #[test]
     fn splits_statements_by_semicolon_and_line() {
@@ -723,59 +700,54 @@ mod tests {
 
     #[test]
     fn kinds_and_safety() {
-        for (st, kind, destructive, schema, agent_prod_ok) in [
-            ("db.a.find({})", Kind::Query, None, false, true),
-            ("db.a.find().sort({x: -1}).limit(3)", Kind::Query, None, false, true),
-            ("db.a.aggregate([{$group: {_id: '$x'}}])", Kind::Query, None, false, true),
-            ("db.a.find().explain('executionStats')", Kind::Read, None, false, true),
-            ("db.a.find({x: 1}).count()", Kind::Read, None, false, true),
-            ("db.a.findOne({_id: 1})", Kind::Read, None, false, true),
-            ("db.a.countDocuments({})", Kind::Read, None, false, true),
-            ("db.a.distinct('x')", Kind::Read, None, false, true),
-            ("db.a.getIndexes()", Kind::Read, None, false, true),
-            ("show dbs", Kind::Read, None, false, true),
-            ("db.getCollectionNames()", Kind::Read, None, false, true),
-            ("db.runCommand({ping: 1})", Kind::Read, None, false, true),
-            ("db.adminCommand({listDatabases: 1})", Kind::Read, None, false, true),
-            ("db.a.updateOne({_id: 1}, {$set: {x: 2}})", Kind::Other, None, false, true),
-            ("db.a.updateMany({x: 1}, {$inc: {n: 1}}, {arrayFilters: []})", Kind::Other, None, false, true),
-            ("db.a.updateMany({}, {$set: {x: 1}})", Kind::Other, Some("updateMany without filter"), false, false),
+        for (st, kind, destructive, schema) in [
+            ("db.a.find({})", Kind::Query, None, false),
+            ("db.a.find().sort({x: -1}).limit(3)", Kind::Query, None, false),
+            ("db.a.aggregate([{$group: {_id: '$x'}}])", Kind::Query, None, false),
+            ("db.a.find().explain('executionStats')", Kind::Read, None, false),
+            ("db.a.find({x: 1}).count()", Kind::Read, None, false),
+            ("db.a.findOne({_id: 1})", Kind::Read, None, false),
+            ("db.a.countDocuments({})", Kind::Read, None, false),
+            ("db.a.distinct('x')", Kind::Read, None, false),
+            ("db.a.getIndexes()", Kind::Read, None, false),
+            ("show dbs", Kind::Read, None, false),
+            ("db.getCollectionNames()", Kind::Read, None, false),
+            ("db.runCommand({ping: 1})", Kind::Read, None, false),
+            ("db.adminCommand({listDatabases: 1})", Kind::Read, None, false),
+            ("db.a.updateOne({_id: 1}, {$set: {x: 2}})", Kind::Other, None, false),
+            ("db.a.updateMany({x: 1}, {$inc: {n: 1}}, {arrayFilters: []})", Kind::Other, None, false),
+            ("db.a.updateMany({}, {$set: {x: 1}})", Kind::Other, Some("updateMany without filter"), false),
             // `$comment` alone matches every document: no filter.
-            ("db.a.updateMany({$comment: 'all'}, {$set: {x: 1}})", Kind::Other, Some("updateMany without filter"), false, false),
-            ("db.a.updateMany({x: 1, $comment: 'fix'}, {$set: {x: 2}})", Kind::Other, None, false, true),
-            ("db.a.updateOne({_id: 1}, {x: 2})", Kind::Other, None, false, false),
-            ("db.a.updateOne({_id: 1}, [{$set: {x: 2}}])", Kind::Other, None, false, false),
-            ("db.a.updateOne({_id: 1}, {$set: {x: 2}}, {upsert: true})", Kind::Other, None, false, false),
-            ("db.a.insertOne({x: 1})", Kind::Other, None, false, false),
-            ("db.a.replaceOne({_id: 1}, {x: 1})", Kind::Other, None, false, false),
-            ("db.a.deleteOne({_id: 1})", Kind::Other, None, false, false),
-            ("db.a.deleteMany({})", Kind::Other, Some("deleteMany without filter"), false, false),
-            ("db.a.deleteMany()", Kind::Other, Some("deleteMany without filter"), false, false),
-            ("db.a.findOneAndDelete({_id: 1})", Kind::Other, None, false, false),
-            ("db.a.drop()", Kind::Other, Some("drop"), true, false),
-            ("db.dropDatabase()", Kind::Other, Some("dropDatabase"), true, false),
-            ("db.a.dropIndex('x_1')", Kind::Other, Some("dropIndex"), true, false),
-            ("db.a.createIndex({x: 1})", Kind::Other, None, true, false),
-            ("db.createCollection('b')", Kind::Other, None, true, false),
-            ("db.a.aggregate([{$match: {}}, {$out: 'b'}])", Kind::Other, None, true, false),
-            ("db.a.aggregate([{$merge: {into: 'b'}}]).explain()", Kind::Other, None, true, false),
-            ("db.a.find({}, {}, {pipeline: [{\"\\u0024out\": 'b'}]})", Kind::Other, None, true, false),
-            ("db.runCommand({drop: 'a'})", Kind::Other, Some("drop"), true, false),
-            ("db.runCommand({aggregate: 'a', pipeline: [{$out: 'b'}], cursor: {}})", Kind::Other, None, true, false),
-            ("db.runCommand({insert: 'a', documents: [{}]})", Kind::Other, None, false, false),
-            ("db.runCommand({Find: 'a'})", Kind::Other, None, false, false),
-            ("db.adminCommand({shutdown: 1})", Kind::Other, None, false, false),
+            ("db.a.updateMany({$comment: 'all'}, {$set: {x: 1}})", Kind::Other, Some("updateMany without filter"), false),
+            ("db.a.updateMany({x: 1, $comment: 'fix'}, {$set: {x: 2}})", Kind::Other, None, false),
+            ("db.a.insertOne({x: 1})", Kind::Other, None, false),
+            ("db.a.replaceOne({_id: 1}, {x: 1})", Kind::Other, None, false),
+            ("db.a.deleteOne({_id: 1})", Kind::Other, None, false),
+            ("db.a.deleteMany({})", Kind::Other, Some("deleteMany without filter"), false),
+            ("db.a.deleteMany()", Kind::Other, Some("deleteMany without filter"), false),
+            ("db.a.findOneAndDelete({_id: 1})", Kind::Other, None, false),
+            ("db.a.drop()", Kind::Other, Some("drop"), true),
+            ("db.dropDatabase()", Kind::Other, Some("dropDatabase"), true),
+            ("db.a.dropIndex('x_1')", Kind::Other, Some("dropIndex"), true),
+            ("db.a.createIndex({x: 1})", Kind::Other, None, true),
+            ("db.createCollection('b')", Kind::Other, None, true),
+            ("db.a.aggregate([{$match: {}}, {$out: 'b'}])", Kind::Other, None, true),
+            ("db.a.aggregate([{$merge: {into: 'b'}}]).explain()", Kind::Other, None, true),
+            ("db.a.find({}, {}, {pipeline: [{\"\\u0024out\": 'b'}]})", Kind::Other, None, true),
+            ("db.runCommand({drop: 'a'})", Kind::Other, Some("drop"), true),
+            ("db.runCommand({aggregate: 'a', pipeline: [{$out: 'b'}], cursor: {}})", Kind::Other, None, true),
+            ("db.runCommand({insert: 'a', documents: [{}]})", Kind::Other, None, false),
+            ("db.runCommand({Find: 'a'})", Kind::Other, None, false),
+            ("db.adminCommand({shutdown: 1})", Kind::Other, None, false),
         ] {
             assert_eq!(split(st).statements[0].kind, kind, "{st}");
             assert_eq!(destructive_reason(st, MG), destructive, "{st}");
             assert_eq!(is_schema_changing(st, MG), schema, "{st}");
             assert_eq!(read_only_violation(st, MG).is_none(), kind != Kind::Other, "{st}");
-            assert_eq!(prod_agent_violation(st, MG).is_none(), agent_prod_ok, "{st}");
         }
         assert_eq!(read_only_violation("db.a.find()\ndb.a.drop()", MG).unwrap(), "Read-only connection: db.a.drop(…) is not allowed.");
         // A statement that does not parse is never a read.
         assert!(read_only_violation("db.a.find(", MG).is_some());
-        assert!(prod_agent_violation("db.a.find(", MG).is_some());
     }
 
     #[test]

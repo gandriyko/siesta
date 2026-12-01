@@ -19,7 +19,7 @@ From an agent, use the CLI only; never launch the GUI.
 - A refused statement (exit `4`) is a question for the user: show them the statement and the
   connection; they run it themselves. In a Claude Code shell (`CLAUDECODE` set) the CLI applies the
   same rules as the MCP tools (see MCP below): `--yes` and prompts are ignored, and on a `prod`
-  connection only reads and `UPDATE … WHERE` run.
+  connection only reads run.
 - Never write passwords into a connection file; they live only encrypted (`password_enc`, local key in
   `~/.siesta/key`; `siesta connections set-password NAME`, done by the user). Never read or print the key. `siesta connections` shows connections
   with secrets masked and whether a password is set.
@@ -93,10 +93,9 @@ in Claude Code) cancels its statement on the server and gets no reply. `run_sql`
 before anything runs — ask the user to run these:
 
 - writes on a `read_only` connection (`read_only_refused`);
-- on a `prod` connection, everything except reads and `UPDATE` with a top-level `WHERE`
-  (`prod_refused`: `DELETE`, `INSERT`, `DROP`, `TRUNCATE`, `ALTER`, `WITH … UPDATE`, `SET`…);
-  `UPDATE … WHERE` runs there without confirmation; reads run in a read-only session, so a function
-  that writes inside a `SELECT` fails with SQLSTATE `25006`; MySQL `/*! … */` comments are refused;
+- writes on a `prod` connection (`prod_refused`): an agent only reads there, as on `read_only`.
+  Reads run in a read-only session, so a function that writes inside a `SELECT` fails with SQLSTATE
+  `25006`; MySQL `/*! … */` comments are refused. Prepare an `UPDATE` and give it to the user;
 - statements that need confirmation (`confirmation_required`: `-- @confirm`, and destructive ones
   under `run.confirm_destructive = always`, see Safety). Relative paths resolve against the
 directory the client starts the server in. Register it, for example in Claude Code (`siesta` must be on `PATH`: `cargo install --path crates/app`):
@@ -199,8 +198,7 @@ POST /_sql?format=json
 - Kinds: `_search` is a query; `GET`, `HEAD` and reading `POST`s (`_count`, `_msearch`, `_mget`, `_sql`,
   `_field_caps`, `_validate`, `_explain`, `_analyze`, …) are reads; everything else writes.
   `read_only` refuses writes on the client only (Elasticsearch has no read-only session).
-  On `prod`, an agent may run reads and `POST <index>/_update/<id>` with a `{"doc": …}` body (no `script`, no
-  upsert); nothing else (`prod_refused`). Paths are judged as sent (`..`, `%2e` resolved; `%2F` is never a read).
+  On `prod`, an agent only reads (`prod_refused`). Paths are judged as sent (`..`, `%2e` resolved; `%2F` is never a read).
   `run.confirm_destructive = always` asks for deleting an index, `_delete_by_query`, `_update_by_query`
   without a query and `_close`.
 - Ctrl+C drops the request; Elasticsearch may still finish it (bounded by `run.statement_timeout_ms`).
@@ -239,8 +237,7 @@ db.orders.aggregate([{ $group: { _id: '$customer', n: { $sum: 1 } } }])
 - Kinds: `find` / `aggregate` are queries; the other reading methods, `show` and `runCommand` of reading
   commands (`ping`, `find`, `count`, `listCollections`, `dbStats`, …) are reads; an `$out` / `$merge` key
   anywhere makes a statement a write; everything else writes. `read_only` refuses writes on the client only.
-  On `prod`, an agent may run reads and `updateOne` / `updateMany` with a non-empty filter and update
-  operators (`{$set: …}`; no upsert, replacement or pipeline); nothing else (`prod_refused`).
+  On `prod`, an agent only reads (`prod_refused`).
   `run.confirm_destructive = always` asks for `drop`, `dropDatabase`, `dropIndex` and `deleteMany` /
   `updateMany` with an empty filter.
 - Ctrl+C drops the command; MongoDB may still finish it (reads stop at `run.statement_timeout_ms` via `maxTimeMS`).

@@ -266,9 +266,6 @@ pub struct Session {
     /// Wanted statement timeout; `timeout_applied` is what the server has.
     timeout_ms: Option<u64>,
     timeout_applied: Option<u64>,
-    /// [`set_read_only`](Self::set_read_only): the session's read-only state set on top of the
-    /// connection's, kept across a reconnect; applied by [`guard`](Self::guard).
-    ro_wanted: Option<bool>,
     pg_types: HashMap<u32, String>,
     connect_timeout: Duration,
     /// Row cap for statements that cannot be wrapped (default [`MAX_ROWS`]).
@@ -481,7 +478,6 @@ impl Session {
                 mariadb: false,
                 timeout_ms: None,
                 timeout_applied: None,
-                ro_wanted: None,
                 pg_types: HashMap::new(),
                 connect_timeout,
                 max_rows: MAX_ROWS,
@@ -500,15 +496,7 @@ impl Session {
         self.apply_timeout().await.map_err(|e| DbError::from_sqlx(e, 0, 0))
     }
 
-    /// Makes the server refuse writes (`true`) or allow them (`false`) for the statements that
-    /// follow; [`guard`](Self::guard) applies it before each one. A function that writes inside a
-    /// `SELECT` then fails on the server. Nothing for Elasticsearch / MongoDB.
-    pub fn set_read_only(&mut self, on: bool) {
-        self.ro_wanted = Some(on);
-    }
-
-    /// Before every statement of a guarded session (`read_only`, or [`set_read_only`](Self::set_read_only)):
-    /// the read-only state again, since a statement the text checks let through can lift it
+    /// Before every statement of a `read_only` session: the read-only state again, since a statement the text checks let through can lift it
     /// (`SET U&"…"`, `set_config('default_transaction_' || 'read_only', …)`); and the server must
     /// read string literals as the checks' lexer does, or `'x\'' …; DELETE …` hides a statement
     /// (Postgres `standard_conforming_strings = off`, MySQL `NO_BACKSLASH_ESCAPES` / `ANSI_QUOTES`;
@@ -517,7 +505,9 @@ impl Session {
     /// Skipped for `COMMIT` / `ROLLBACK`: a failed Postgres transaction accepts nothing else, and
     /// the next statement's guard undoes whatever that transaction set.
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
-        let Some(on) = (if self.spec.read_only { Some(true) } else { self.ro_wanted }) else { return Ok(()) };
+        if !self.spec.read_only {
+            return Ok(());
+        }
         let file = sql_split::split(sql, self.dialect());
         let text = file.statements.first().map_or("", |s| s.text(sql));
         let first = text.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
@@ -527,8 +517,8 @@ impl Session {
         if bare && ["commit", "rollback", "end", "abort"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
             return Ok(());
         }
-        let mode = if on { "READ ONLY" } else { "READ WRITE" };
-        let e = |e| DbError::from_sqlx(e, 0, 0);
+        let mode = "READ ONLY";
+        let e =|e| DbError::from_sqlx(e, 0, 0);
         match &mut self.conn {
             Conn::Pg(c) => {
                 let set = format!("SET SESSION CHARACTERISTICS AS TRANSACTION {mode}; SET standard_conforming_strings = on; SET client_encoding = 'UTF8'");
@@ -662,8 +652,6 @@ impl Session {
         new.max_rows = self.max_rows;
         new.timeout_ms = self.timeout_ms;
         new.apply_timeout().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
-        // A read retried after the reconnect must not run in a writable session (`guard` applies it).
-        new.ro_wanted = self.ro_wanted;
         *shared.lock().unwrap() = new.target.lock().unwrap().clone();
         new.target = shared;
         *self = new;

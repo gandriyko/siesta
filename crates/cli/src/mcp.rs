@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-/// Set for the child commands: on a `prod` connection only reads and `UPDATE … WHERE` run
-/// (`sql_split::prod_agent_violation`), the latter without confirmation.
+/// Set for the child commands: on a `prod` connection an agent only reads (`prod_refused` otherwise).
 pub(crate) const AGENT_ENV: &str = "SIESTA_MCP";
 
 /// `tools/call` requests in progress: request id (JSON text) → child pid, once spawned.
@@ -106,8 +105,7 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
                 Elasticsearch connection `run_sql` takes Kibana console requests instead of SQL: a `METHOD /path` line, then a JSON body. \
                 On a MongoDB connection it takes mongosh calls: `db.<collection>.find({…}).sort({…})`, `aggregate([…])`, `updateOne(…)`, \
                 `db.runCommand({…})`, `show collections` (one call per statement; no variables or functions). `run_sql` can write, except on `read_only` \
-                connections; on a `prod` connection only reads and `UPDATE … WHERE` (Elasticsearch: `POST <index>/_update/<id>` with a `doc` body; \
-                MongoDB: `updateOne` / `updateMany` with a filter and update operators) run. Anything refused (exit 4) is for the user to run.",
+                and `prod` connections, where it only reads. Anything refused (exit 4) is for the user to run.",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
@@ -250,9 +248,7 @@ fn tools() -> Value {
             requests in Kibana console format (`GET /index/_search` then a JSON body); search hits come back as rows (`_id` + `_source` fields), \
             other responses as one `response` JSON cell. On a MongoDB connection `sql` holds mongosh calls, one per line or `;` \
             (`db.orders.find({status: 'new'}).sort({at: -1})`, `db.orders.aggregate([…])`); documents come back as rows. Refused with exit 4 before anything runs: \
-            writes on a `read_only` connection; on a `prod` connection everything but reads and `UPDATE` with a `WHERE` \
-            (Elasticsearch: `POST <index>/_update/<id>` with a `doc` body, no script or upsert; MongoDB: `updateOne` / `updateMany` with a filter and \
-            update operators, no upsert; DELETE, INSERT, DROP, TRUNCATE, ALTER…: `prod_refused`); statements that need confirmation (`-- @confirm`, \
+            writes on a `read_only` connection (`read_only_refused`) or a `prod` one (`prod_refused`); statements that need confirmation (`-- @confirm`, \
             destructive ones when `run.confirm_destructive` is `always`) — ask the user to run those.",
             json!({"sql": s("SQL text, Elasticsearch requests or MongoDB calls (by the connection's driver); one or several statements"), "file": s("A .sql / .es / .mongodb.js file to run instead of `sql`"),
                    "statements": json!({"type": "array", "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; none = all"}),

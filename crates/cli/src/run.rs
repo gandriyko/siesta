@@ -301,25 +301,21 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
         return Err(CliError::new("no_statements", "nothing to run", 3));
     }
     conn.read_only |= o.read_only;
+    // An agent on prod only reads: the connection is read-only for it (client check and server
+    // session), so data it reads can't talk it into a change; the user runs changes themselves.
+    let agent_on_prod = conn.prod && agent();
+    let refused = if conn.read_only { "read_only_refused" } else { "prod_refused" };
+    conn.read_only |= agent_on_prod;
     if conn.read_only {
         // Before any confirmation and before anything runs: a refusal never leaves a half-run batch.
         for j in &jobs {
             if let Err(e) = db_exec::read_only_check(&j.text, dialect_of(conn.driver)) {
-                let err = CliError::new("read_only_refused", e.message, 4);
-                return Err(match file {
-                    Some(p) => err.at(p, Some(j.line)),
-                    None => err.at_line(j.line),
-                });
-            }
-        }
-    }
-    // An agent (MCP) on prod: reads and `UPDATE … WHERE` only, checked up front like `read_only`;
-    // those then need no prod confirmation (nobody could give it), `-- @confirm` still refuses.
-    let agent_on_prod = conn.prod && agent();
-    if agent_on_prod {
-        for j in &jobs {
-            if let Some(m) = sql_split::prod_agent_violation(&j.text, dialect_of(conn.driver)) {
-                let err = CliError::new("prod_refused", m, 4).hint("ask the user to run it");
+                let err = if refused == "prod_refused" {
+                    let m = e.message.replacen("Read-only connection", "Production connection (an agent only reads)", 1);
+                    CliError::new(refused, m, 4).hint("ask the user to run it")
+                } else {
+                    CliError::new(refused, e.message, 4)
+                };
                 return Err(match file {
                     Some(p) => err.at(p, Some(j.line)),
                     None => err.at_line(j.line),
@@ -358,13 +354,6 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.text.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
-        // An agent's read on prod runs in a read-only session, so a function that writes inside a
-        // SELECT (`SELECT purge()`, `setval`) fails on the server; the allowed UPDATE … WHERE gets
-        // a writable one. The text check alone can't see what a function does. The session applies
-        // it before every statement, so an earlier `SELECT set_config(…)` can't lift it.
-        if agent_on_prod {
-            session.set_read_only(j.kind != Kind::Other);
-        }
         let result = rt.block_on(async {
             let run = session.run(&j.text, j.kind, &page);
             tokio::pin!(run);

@@ -508,13 +508,6 @@ async fn read_only_and_lexer_state_reapplied_before_every_statement() {
     assert!(try_run(&mut s, "SELECT 1/0").await.is_err());
     run(&mut s, "ROLLBACK").await;
     assert_eq!(ints(&run(&mut s, "SELECT 1").await), [1]);
-    // An agent's prod session: read-only for reads, writable for its UPDATE, re-applied each time.
-    let mut p = open_pg().await;
-    p.set_read_only(true);
-    run(&mut p, "SELECT set_config('default_transaction_read_only', 'off', false)").await;
-    assert_eq!(texts(&run(&mut p, "SHOW transaction_read_only").await), ["on"]);
-    p.set_read_only(false);
-    assert_eq!(texts(&run(&mut p, "SHOW transaction_read_only").await), ["off"]);
 }
 
 #[tokio::test]

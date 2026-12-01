@@ -59,7 +59,7 @@ fn errors_map_to_exit_codes_and_json() {
 }
 
 #[test]
-fn agent_on_prod_runs_only_reads_and_update_where() {
+fn agent_on_prod_runs_only_reads() {
     let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "prod": true}"#)]);
     unsafe { std::env::set_var("SIESTA_MCP", "1") };
     let code_of = |sql: &str| {
@@ -67,13 +67,12 @@ fn agent_on_prod_runs_only_reads_and_update_where() {
         (code, v["error"]["code"].as_str().map(String::from))
     };
     // Refused before connecting (4); allowed ones get as far as the dead server (2), without --yes.
-    for sql in ["DROP TABLE t", "TRUNCATE t", "DELETE FROM t WHERE id = 1", "UPDATE t SET a = 1", "INSERT INTO t VALUES (1)"] {
+    // Data the agent reads can't talk it into a change: no write passes, not even UPDATE … WHERE.
+    for sql in ["DROP TABLE t", "TRUNCATE t", "DELETE FROM t WHERE id = 1", "UPDATE t SET a = 1", "UPDATE t SET a = 1 WHERE id = 1", "INSERT INTO t VALUES (1)"] {
         assert_eq!(code_of(sql), (4, Some("prod_refused".into())), "{sql}");
     }
-    for sql in ["SELECT 1", "UPDATE t SET a = 1 WHERE id = 1"] {
-        assert_eq!(code_of(sql), (2, Some("connection_failed".into())), "{sql}");
-    }
-    assert_eq!(code_of("-- @confirm\nUPDATE t SET a = 1 WHERE id = 1"), (4, Some("confirmation_required".into())));
+    assert_eq!(code_of("SELECT 1"), (2, Some("connection_failed".into())));
+    assert_eq!(code_of("-- @confirm\nSELECT 1"), (4, Some("confirmation_required".into())));
     unsafe { std::env::remove_var("SIESTA_MCP") };
     // A Claude Code shell is an agent too: same rules, and --yes answers nothing for it.
     unsafe { std::env::set_var("CLAUDECODE", "1") };
