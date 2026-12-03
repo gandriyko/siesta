@@ -45,7 +45,8 @@ pub(crate) enum Row {
     Connection { name: String, databases: bool },
     Database { conn: String, name: String },
     Dir { path: PathBuf, name: String, depth: usize },
-    File { path: PathBuf, name: String, depth: usize, statements: usize },
+    /// `connection`, `database`: its `-- @connection` / `-- @database`.
+    File { path: PathBuf, name: String, depth: usize, statements: usize, connection: Option<String>, database: Option<String> },
     Statement { path: PathBuf, line: usize, label: String, depth: usize },
     Note { text: String, depth: usize },
 }
@@ -179,7 +180,25 @@ fn name_of(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+/// What the tree shows of a file that is not open, read once (dropped on save, rename, rewrite).
+#[derive(Default)]
+pub(crate) struct Cached {
+    /// `(line, label)` of its statements.
+    outline: Vec<(usize, String)>,
+    /// Its `-- @connection` / `-- @database`.
+    connection: Option<String>,
+    database: Option<String>,
+}
+
 impl Siesta {
+    fn cached(&mut self, path: &Path) -> &Cached {
+        self.outlines.entry(path.to_path_buf()).or_insert_with(|| {
+            let src = std::fs::read_to_string(path).unwrap_or_default();
+            let file = sql_split::split(&src, siesta_workspace::file_dialect(path));
+            Cached { outline: crate::doc::outline(&src, &file), connection: file.connection.clone(), database: file.database.clone() }
+        })
+    }
+
     /// `(line, label)` of a file's statements: live split when open, else read once.
     pub(crate) fn outline_of(&mut self, path: &Path) -> Vec<(usize, String)> {
         if !siesta_workspace::is_sql(path) {
@@ -187,14 +206,18 @@ impl Siesta {
         }
         match self.docs.iter().find(|d| *d.path == *path) {
             Some(d) => d.outline.clone(),
-            None => self
-                .outlines
-                .entry(path.to_path_buf())
-                .or_insert_with(|| {
-                    let src = std::fs::read_to_string(path).unwrap_or_default();
-                    crate::doc::outline(&src, &sql_split::split(&src, sql_split::Dialect::default()))
-                })
-                .clone(),
+            None => self.cached(path).outline.clone(),
+        }
+    }
+
+    /// The file's `-- @connection` and `-- @database`: live when open, else read once.
+    fn binding_of(&mut self, path: &Path) -> (Option<String>, Option<String>) {
+        match self.docs.iter().find(|d| *d.path == *path) {
+            Some(d) => (d.connection().map(str::to_string), d.database().map(str::to_string)),
+            None => {
+                let c = self.cached(path);
+                (c.connection.clone(), c.database.clone())
+            }
         }
     }
 
@@ -613,6 +636,7 @@ impl Siesta {
 
     fn emit_file(&mut self, f: &Path, depth: usize, query: &str, rows: &mut Vec<Row>) {
         let outline = self.outline_of(f);
+        let (connection, database) = self.binding_of(f);
         let (name, path) = (name_of(f), f.to_path_buf());
         if !query.is_empty() {
             // A file-name match keeps all its statements; otherwise only the matching ones.
@@ -621,11 +645,11 @@ impl Siesta {
             if hits.is_empty() && !file_hit {
                 return;
             }
-            rows.push(Row::File { path: path.clone(), name, depth, statements: hits.len() });
+            rows.push(Row::File { path: path.clone(), name, depth, statements: hits.len(), connection, database });
             rows.extend(hits.into_iter().map(|(line, label)| Row::Statement { path: path.clone(), line, label, depth: depth + 1 }));
             return;
         }
-        rows.push(Row::File { path: path.clone(), name, depth, statements: outline.len() });
+        rows.push(Row::File { path: path.clone(), name, depth, statements: outline.len(), connection, database });
         if self.expanded.contains(&path) {
             rows.extend(outline.into_iter().map(|(line, label)| Row::Statement { path: path.clone(), line, label, depth: depth + 1 }));
         }
@@ -867,7 +891,22 @@ impl Siesta {
                     }))
                     .into_any_element()
             }
-            Row::File { path, name, statements, .. } => {
+            Row::File { path, name, statements, connection, database, .. } => {
+                // Where it runs: the connection's dot and `connection · database`, red when unknown.
+                let bound = connection.as_ref().map(|c| {
+                    let conn = self.conns.connections.get(c);
+                    let dot = conn.and_then(|c| crate::format::parse_color(c.display_color()?, t.is_dark())).unwrap_or(muted);
+                    let label = database.as_ref().map_or_else(|| c.clone(), |d| format!("{c} · {d}"));
+                    h_flex()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .max_w(relative(0.5))
+                        .gap_1()
+                        .text_xs()
+                        .text_color(if conn.is_some() { muted } else { t.danger })
+                        .child(div().size_1p5().flex_none().rounded_full().bg(dot))
+                        .child(div().min_w_0().truncate().child(label))
+                });
                 let doc = self.docs.iter().position(|d| *d.path == *path);
                 let current = doc.is_some() && doc == self.current;
                 let dirty = doc.is_some_and(|i| self.docs[i].dirty);
@@ -888,6 +927,7 @@ impl Siesta {
                     .child(toggle)
                     .child(icon(IconName::FileText, if current { cx.theme().foreground } else { muted }))
                     .child(div().flex_1().truncate().child(name.clone()))
+                    .children(bound)
                     .child(self.rename_action(ix, path, cx))
                     .child(remove)
                     .child(div().flex_none().text_xs().text_color(muted).child(meta))
@@ -1049,7 +1089,7 @@ mod tests {
     #[test]
     fn only_long_statement_lists_get_their_own_block() {
         let (a, b) = (PathBuf::from("/w/a.sql"), PathBuf::from("/w/b.sql"));
-        let file = |p: &PathBuf| Row::File { path: p.clone(), name: String::new(), depth: 0, statements: 0 };
+        let file = |p: &PathBuf| Row::File { path: p.clone(), name: String::new(), depth: 0, statements: 0, connection: None, database: None };
         let st = |p: &PathBuf, n: usize| (0..n).map(|line| Row::Statement { path: p.clone(), line, label: String::new(), depth: 1 }).collect::<Vec<_>>();
         let long = FILE_STATEMENTS + 1;
         // a: over the limit (own block), b: exactly the limit (inline).

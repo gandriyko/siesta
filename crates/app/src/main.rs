@@ -113,8 +113,8 @@ pub(crate) struct Siesta {
     side_tab: SideTab,
     /// Expanded files in the sidebar.
     expanded: HashSet<PathBuf>,
-    /// `(line, label)` of statements of files that are not open, split when expanded.
-    outlines: HashMap<PathBuf, Vec<(usize, String)>>,
+    /// Statements and connection of files that are not open, read once.
+    outlines: HashMap<PathBuf, sidebar::Cached>,
     rows: Vec<sidebar::Row>,
     sidebar_filter: Entity<InputState>,
     /// Schemas per connection name, in memory and in `~/.siesta/cache`; shared with the editors' completion.
@@ -997,7 +997,10 @@ impl Siesta {
             let Ok(t) = std::fs::read_to_string(&f) else { continue };
             let Some(r) = sql_split::rewrite_connection(&t, Default::default(), Some(&new)) else { continue };
             match std::fs::write(&f, r) {
-                Ok(()) => updated += 1,
+                Ok(()) => {
+                    updated += 1;
+                    self.outlines.remove(&f);
+                }
                 Err(e) => failed.push(format!("{}: {e}", f.display())),
             }
         }
@@ -2568,6 +2571,14 @@ mod tests {
             })
             .collect();
         assert_eq!(head, ["CONNECTIONS", "dev", "live", "my", "FILES"]);
+        // A file row names its connection (and database): `c.sql` runs on `my`, `b.sql` on none.
+        let bound = |n: &str| {
+            rows.iter().find_map(|r| match r {
+                crate::sidebar::Row::File { name, connection, database, .. } if name == n => Some((connection.clone(), database.clone())),
+                _ => None,
+            })
+        };
+        assert_eq!((bound("c.sql"), bound("b.sql")), (Some((Some("my".into()), None)), Some((None, None))));
     }
 
     #[gpui::test]
