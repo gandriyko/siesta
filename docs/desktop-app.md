@@ -18,9 +18,9 @@ Open tabs and cursors come back on the next launch.
 
 ## Files
 
-- **CONNECTIONS** lists every connection. A click shows its databases; `+` adds a connection, the pencil edits one.
+- **CONNECTIONS** lists every connection. A click shows its databases; `+` adds a connection. A right click on one offers **Edit…** and **Delete…**.
 - **A double click on a database** (or on a connection) opens its file: a file of the collections whose `-- @connection` and `-- @database` lines name it (the most recently used one). Without one, a new tab opens with those two lines. The tab is not saved yet: <kbd>⌘</kbd> <kbd>S</kbd> asks for its name, and closing it asks whether to save it.
-- **FILES** is the folder `~/.config/siesta/collections`, with subfolders. Every file lives there. Each file shows where it runs: the connection's dot and `connection · database` (red when the connection doesn't exist). Its header buttons import files (copied in), make a new file or a new folder. The trash button moves a file or folder to the Trash.
+- **FILES** is the folder `~/.config/siesta/collections`, with subfolders. Every file lives there. Each file shows where it runs: the connection's dot and `connection · database` (red when the connection doesn't exist). Its header buttons import files (copied in), make a new file or a new folder. A right click on a file offers **Rename…** and **Move to Trash**; on a folder also **New File…**, **New Folder…** and **Import Files…** in it.
 - **Import** (**File → Import…**, <kbd>⌘</kbd> <kbd>O</kbd>), dropping files on the window and `siesta report.sql:12` all copy a file from elsewhere into the collections and open the copy.
 - Siesta lists `.sql`, `.es` ([Elasticsearch](elasticsearch.md)) and `.mongodb.js` ([MongoDB](mongodb.md)) files.
 

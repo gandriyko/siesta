@@ -16,6 +16,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     tab::{Tab, TabBar},
 };
@@ -131,6 +132,26 @@ fn row_action(id: impl Into<ElementId>, child: impl IntoElement, tip: &'static s
         .when(!always, |d| d.invisible().group_hover("row", |s| s.visible()))
         .hover(|s| s.bg(cx.theme().list_active))
         .child(child)
+}
+
+/// The right-click menu of a file or folder row: a folder makes files and folders in it; both rename
+/// and go to the Trash.
+fn file_menu(view: WeakEntity<Siesta>, path: PathBuf, dir: bool) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let act = |label: &'static str, f: fn(&mut Siesta, PathBuf, &mut Window, &mut Context<Siesta>)| {
+            let (view, path) = (view.clone(), path.clone());
+            PopupMenuItem::new(label).on_click(move |_, window, cx| _ = view.update(cx, |this, cx| f(this, path.clone(), window, cx)))
+        };
+        let menu = if dir {
+            menu.item(act("New File…", |this, p, window, cx| this.new_file(&p, window, cx)))
+                .item(act("New Folder…", |this, p, window, cx| this.new_folder(&p, window, cx)))
+                .item(act("Import Files…", |this, p, window, cx| this.import_into(p, window, cx)))
+                .separator()
+        } else {
+            menu
+        };
+        menu.item(act("Rename…", |this, p, window, cx| this.rename(p, window, cx))).item(act("Move to Trash", |this, p, window, cx| this.trash(p, window, cx)))
+    }
 }
 
 /// `p` with its leading `from` replaced by `to`; any other path as it is.
@@ -299,18 +320,26 @@ impl Siesta {
         });
     }
 
-    /// `+` on a connection row's header: the form for a new connection; the pencil edits one.
-    fn connection_actions(&self, ix: usize, name: Option<&str>, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// `+` on the CONNECTIONS header: the form for a new connection.
+    fn new_connection_action(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let size = cx.theme().font_size * 0.95;
-        let edit = name.map(str::to_string);
-        let (icon, tip) = match name {
-            Some(_) => (Icon::default().data(include_bytes!("../assets/pencil.svg")).size(size), "Edit Connection…"),
-            None => (Icon::new(IconName::Plus).size(size), "New Connection…"),
-        };
-        row_action(("conn-edit", ix), icon, tip, name.is_none(), cx).on_click(cx.listener(move |this, _, window, cx| {
+        row_action("conn-new", Icon::new(IconName::Plus).size(size), "New Connection…", true, cx).on_click(cx.listener(|this, _, window, cx| {
             cx.stop_propagation();
-            this.open_conn_form(edit.clone(), window, cx);
+            this.open_conn_form(None, window, cx);
         }))
+    }
+
+    /// Asks, then deletes connection `name` (its file, with the password), as the Connections page does.
+    fn ask_delete_connection(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = "The connection file is removed, together with its encrypted password.";
+        let answer = window.prompt(PromptLevel::Warning, &format!("Delete connection '{name}'?"), Some(detail), &["Delete", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| this.delete_connection(&name, window, cx)).ok();
+        })
+        .detach();
     }
 
     /// File → Import…: into the central folder.
@@ -681,27 +710,6 @@ impl Siesta {
         ]
     }
 
-    /// Trash button on a file or folder of the central folder.
-    fn trash_action(&self, ix: usize, path: &Path, cx: &mut Context<Self>) -> Stateful<Div> {
-        let size = cx.theme().font_size * 0.95;
-        let p = path.to_path_buf();
-        row_action(("trash", ix), Icon::default().data(include_bytes!("../assets/trash.svg")).size(size), "Move to Trash", false, cx).on_click(cx.listener(
-            move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.trash(p.clone(), window, cx);
-            },
-        ))
-    }
-
-    /// Pencil on a file or folder row: rename it.
-    fn rename_action(&self, ix: usize, path: &Path, cx: &mut Context<Self>) -> Stateful<Div> {
-        let size = cx.theme().font_size * 0.95;
-        let p = path.to_path_buf();
-        row_action(("rename", ix), Icon::default().data(include_bytes!("../assets/pencil.svg")).size(size), "Rename…", false, cx).on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.rename(p.clone(), window, cx);
-        }))
-    }
 
     /// Asks, then moves a file or a folder of the central folder to the system Trash (it can be
     /// put back from there).
@@ -831,7 +839,7 @@ impl Siesta {
                     .text_color(muted)
                     .child(div().flex_1().child(title));
                 match section {
-                    Section::Connections => head.child(self.connection_actions(ix, None, cx)).child(
+                    Section::Connections => head.child(self.new_connection_action(cx)).child(
                         row_action("manage-connections", Icon::new(IconName::Network).size(cx.theme().font_size * 0.95), "Manage Connections", true, cx)
                             .on_click(cx.listener(|this, _, window, cx| this.open_connections(window, cx))),
                     ),
@@ -848,7 +856,6 @@ impl Siesta {
                 base.child(if databases { chevron(open, muted).into_any_element() } else { spacer().into_any_element() })
                     .child(div().size_2().flex_none().rounded_full().bg(dot))
                     .child(div().flex_1().truncate().child(name.clone()))
-                    .child(self.connection_actions(ix, Some(name), cx))
                     .child(div().flex_none().text_xs().text_color(muted).child(kind))
                     // Click shows the databases; double click opens the connection's file.
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -859,6 +866,16 @@ impl Siesta {
                         }
                         cx.notify();
                     }))
+                    .context_menu({
+                        let (view, name) = (cx.entity().downgrade(), name.clone());
+                        move |menu, _, _| {
+                            let act = |label: &'static str, f: fn(&mut Siesta, String, &mut Window, &mut Context<Siesta>)| {
+                                let (view, name) = (view.clone(), name.clone());
+                                PopupMenuItem::new(label).on_click(move |_, window, cx| _ = view.update(cx, |this, cx| f(this, name.clone(), window, cx)))
+                            };
+                            menu.item(act("Edit…", |this, n, window, cx| this.open_conn_form(Some(n), window, cx))).item(act("Delete…", Siesta::ask_delete_connection))
+                        }
+                    })
                     .into_any_element()
             }
             Row::Database { conn, name } => {
@@ -882,13 +899,11 @@ impl Siesta {
                 base.child(chevron(open, muted))
                     .child(icon(if open { IconName::FolderOpen } else { IconName::Folder }, muted))
                     .child(div().flex_1().truncate().child(name.clone()))
-                    .children(self.folder_actions(ix, path, false, cx))
-                    .child(self.rename_action(ix, path, cx))
-                    .child(self.trash_action(ix, path, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_dir(&p);
                         cx.notify();
                     }))
+                    .context_menu(file_menu(cx.entity().downgrade(), path.clone(), true))
                     .into_any_element()
             }
             Row::File { path, name, connection, database, .. } => {
@@ -918,28 +933,11 @@ impl Siesta {
                         this.toggle(&q);
                         cx.notify();
                     }));
-                let remove = self.trash_action(ix, path, cx);
                 base.when(current, |r| r.bg(active))
                     .child(toggle)
                     .child(icon(IconName::FileText, if current { cx.theme().foreground } else { muted }))
                     .child(div().flex_shrink(0.).max_w(relative(0.7)).truncate().child(name.clone()))
                     .child(bound)
-                    // Over the right edge, shown on hover, so the connection sits at the edge. Not
-                    // `hidden()` + a hover `display`: gpui then paints what it never prepainted (panic).
-                    .child(
-                        h_flex()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .right_1()
-                            .pl_1()
-                            .gap_1p5()
-                            .bg(if current { active } else { hover })
-                            .invisible()
-                            .group_hover("row", |s| s.visible())
-                            .child(self.rename_action(ix, path, cx))
-                            .child(remove),
-                    )
                     .when(dirty, |r| r.child(div().flex_none().text_xs().text_color(muted).child("●")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let is_current = this.doc().is_some_and(|d| *d.path == p);
@@ -950,6 +948,7 @@ impl Siesta {
                         }
                         cx.notify();
                     }))
+                    .context_menu(file_menu(cx.entity().downgrade(), path.clone(), false))
                     .into_any_element()
             }
             Row::Statement { path, line, label, .. } => {
