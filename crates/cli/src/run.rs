@@ -103,7 +103,7 @@ impl Env {
         if renames.is_empty() {
             return;
         }
-        let (files, errors) = siesta_workspace::rewrite_connection_refs(&siesta_settings::collections_dir_in(config), siesta_settings::data_dir().as_deref(), &renames);
+        let (files, errors) = siesta_workspace::rewrite_connection_refs(&siesta_settings::collections_dir_in(config), &renames);
         let list: Vec<String> = renames.iter().map(|(o, n)| format!("{o} -> {n}")).collect();
         eprintln!("siesta: connections renamed to the new name rules: {}; updated `-- @connection` in {files} files", list.join(", "));
         for e in &errors {

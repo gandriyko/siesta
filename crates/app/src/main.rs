@@ -47,7 +47,7 @@ use siesta_workspace::{OpenFile, WorkspaceState};
 actions!(
     siesta,
     [
-        RunStatement, RunAll, RepeatLast, CancelRun, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, AddFiles, Import, Quit,
+        RunStatement, RunAll, RepeatLast, CancelRun, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, Import, Quit,
         PickConnection, ToggleResult, ToggleSplit, GoToFile, GoToStatement, GoToWorkspaceStatement, CommandPalette, PrevStatement,
         NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
         // In the result table ("ResultTable" context) and the value dialog ("ValuePopup").
@@ -104,10 +104,10 @@ pub(crate) struct Siesta {
     current: Option<usize>,
     /// Folders and `.sql` files of the central folder (`<config dir>/collections`), as in Respite.
     central: Vec<PathBuf>,
-    /// `.sql` files added from elsewhere (`~/.siesta/files.json`).
-    added: Vec<PathBuf>,
-    /// Every `.sql` file the sidebar lists: the central folder's, then the added ones.
+    /// The query files of `central` (no folders).
     files: Vec<PathBuf>,
+    /// Connections expanded in the sidebar's CONNECTIONS (their databases shown).
+    conn_expanded: HashSet<String>,
     /// Files being dragged in from Finder; taken on mouse up (see `file_drop`).
     dragged: Option<Vec<PathBuf>>,
     side_tab: SideTab,
@@ -287,7 +287,7 @@ impl Siesta {
                 notify_later(window, cx, format!("Connections: {w}"));
             }
             if !renames.is_empty() {
-                let (_, errors) = siesta_workspace::rewrite_connection_refs(&siesta_settings::collections_dir_in(config), base.as_deref(), &renames);
+                let (_, errors) = siesta_workspace::rewrite_connection_refs(&siesta_settings::collections_dir_in(config), &renames);
                 for e in &errors {
                     notify_later(window, cx, format!("Connections: {e}"));
                 }
@@ -301,8 +301,8 @@ impl Siesta {
             docs: vec![],
             current: None,
             central: vec![],
-            added: vec![],
             files: vec![],
+            conn_expanded: HashSet::new(),
             dragged: None,
             side_tab: SideTab::Files,
             expanded: HashSet::new(),
@@ -352,7 +352,6 @@ impl Siesta {
     /// Without any file, a sample is offered in the central folder (and written only on save).
     fn load_workspace(&mut self, open: Option<(PathBuf, Option<u32>)>, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = HashSet::new();
-        self.added = self.base.as_deref().map(siesta_workspace::load_files).unwrap_or_default();
         self.rescan();
         let state = self.base.as_deref().map(siesta_workspace::load_state).unwrap_or_default();
         for f in state.open.iter().filter(|f| f.path.is_file()) {
@@ -365,11 +364,14 @@ impl Siesta {
         }
         match open {
             Some((path, line)) => {
-                // A file from elsewhere joins the added ones, as the Files `+` does.
-                self.add_file(path.clone());
-                self.open(path.clone(), None, window, cx);
-                if let Some(line) = line {
-                    self.go_to(path, line as usize, false, window, cx);
+                // Every file lives in the central folder: one from elsewhere is copied in (as Import).
+                let folder = self.folder();
+                let path = if path.starts_with(&folder) { Some(path) } else { self.import_paths(vec![path], &folder, window, cx).pop() };
+                if let Some(path) = path {
+                    self.open(path.clone(), None, window, cx);
+                    if let Some(line) = line {
+                        self.go_to(path, line as usize, false, window, cx);
+                    }
                 }
             }
             None if self.docs.is_empty() => {
@@ -383,11 +385,10 @@ impl Siesta {
         }
     }
 
-    /// Re-read the central folder and drop added files that are gone.
+    /// Re-read the central folder.
     pub(crate) fn rescan(&mut self) {
         self.central = if self.config_dir.is_some() { siesta_workspace::scan(&self.folder()) } else { vec![] };
-        self.added.retain(|p| p.is_file());
-        self.files = self.central.iter().filter(|p| siesta_workspace::is_sql(p)).chain(&self.added).cloned().collect();
+        self.files = self.central.iter().filter(|p| siesta_workspace::is_sql(p)).cloned().collect();
     }
 
     /// The central folder `<config dir>/collections` (as in Respite): where new files go, and what
@@ -656,6 +657,11 @@ impl Siesta {
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.current else { return };
+        // Not on disk yet (opened from CONNECTIONS, or the sample): it gets a name first.
+        if !self.docs[ix].path.exists() {
+            let path = (*self.docs[ix].path).clone();
+            return self.save_new(path, false, window, cx);
+        }
         if !self.docs[ix].conflict {
             self.save_doc(ix, window, cx);
             return;
@@ -747,6 +753,7 @@ impl Siesta {
             Ok(()) => {
                 (d.dirty, d.conflict, d.saved) = (false, false, doc::text_hash(&text));
                 d.mtime = doc::mtime(&d.path);
+                d.title = None;
                 let path = (*d.path).clone();
                 self.outlines.remove(&path);
                 // A new file (e.g. the untitled sample) shows up in the tree.
@@ -783,6 +790,9 @@ impl Siesta {
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.docs.get(ix) else { return };
         if d.dirty && self.close_armed.as_deref() != Some(d.path.as_path()) {
+            if !d.path.exists() {
+                return self.ask_save_new(ix, window, cx);
+            }
             self.close_armed = Some((*d.path).clone());
             let msg = format!("Unsaved changes in {}. Cmd+S saves, closing again discards them.", d.name());
             window.push_notification(msg, cx);
@@ -804,6 +814,29 @@ impl Siesta {
             return self.ask_transaction(path, then, window, cx);
         }
         self.close_now(ix, window, cx);
+    }
+
+    /// Closing an edited tab that was never saved: Save… (asks the name, then closes), Don't Save, Cancel.
+    fn ask_save_new(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let d = &self.docs[ix];
+        let path = (*d.path).clone();
+        let message = format!("Save {} before closing?", d.name());
+        let answer = window.prompt(PromptLevel::Warning, &message, Some("It is not saved to a file yet."), &["Save…", "Don't Save", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.await else { return };
+            this.update_in(cx, |this, window, cx| match answer {
+                0 => this.save_new(path, true, window, cx),
+                1 => {
+                    let Some(ix) = this.docs.iter().position(|d| *d.path == path) else { return };
+                    // Answered: the close goes on (an open transaction still asks).
+                    this.close_armed = Some(path);
+                    this.close(ix, window, cx);
+                }
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Closes tab `ix` for good: its sessions, results and outline go with it.
@@ -1361,17 +1394,33 @@ impl Siesta {
             .px_1()
             .pb_1()
             .child(div().id("docs").flex_1().min_w_0().flex().gap_1().overflow_x_scroll().children(tabs))
-            .children(self.doc().filter(|d| d.sql).map(|_| {
-                Button::new("format-file")
-                    .icon(Icon::default().data(include_bytes!("../assets/wand-sparkles.svg")))
-                    .ghost()
-                    .small()
-                    .tooltip("Format the statement or the selection (Shift+Alt+F)")
-                    .on_click(cx.listener(|this, _, window, cx| this.format_current(window, cx)))
-            }))
-            .children(self.connection_picker(cx))
-            .children(self.database_picker(cx))
             .into_any_element()
+    }
+
+    /// The file's path and statement on the left, Format and the connection / database pickers on
+    /// the right: in the editor's card, not the tab row, so many tabs never run under them.
+    fn file_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let crumbs = self.breadcrumbs(cx)?;
+        let format = self.doc().filter(|d| d.sql).map(|_| {
+            Button::new("format-file")
+                .icon(Icon::default().data(include_bytes!("../assets/wand-sparkles.svg")))
+                .ghost()
+                .small()
+                .tooltip("Format the statement or the selection (Shift+Alt+F)")
+                .on_click(cx.listener(|this, _, window, cx| this.format_current(window, cx)))
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .pr_1()
+                .child(div().flex_1().min_w_0().child(crumbs))
+                .children(format)
+                .children(self.connection_picker(cx))
+                .children(self.database_picker(cx))
+                .into_any_element(),
+        )
     }
 
     fn center(&mut self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1396,7 +1445,7 @@ impl Siesta {
                 .child("Open a file from the sidebar"),
         };
         let tabs = (!self.docs.is_empty()).then(|| self.tabs(cx));
-        let crumbs = self.breadcrumbs(cx);
+        let crumbs = self.file_bar(cx);
         // The editor's frame takes the file's connection colour (dimmed while unfocused).
         let frame = self.connection_color(cx).map(|c| if focused { c } else { c.opacity(0.5) });
         let card = card(focused, cx).when_some(frame, |c, f| c.border_color(f)).children(self.banner(cx)).children(crumbs).child(body);
@@ -1486,7 +1535,7 @@ impl Siesta {
 }
 
 impl Siesta {
-    /// `.sql` dragged in from Finder: listed and opened, like the Files `+` (as in Respite).
+    /// Query files dragged in from Finder: copied into the central folder and opened, like Import.
     ///
     /// Not `on_drop`: gpui drops it when the last input was a key (a Finder drag doesn't switch
     /// the window to mouse input, so nothing counts as hovered). `on_drag_move` has no hover
@@ -1513,7 +1562,10 @@ impl Siesta {
                     let Some(this) = this.upgrade() else { return };
                     let Some(paths) = this.update(cx, |this, _| this.dragged.take()) else { return };
                     cx.stop_active_drag(window);
-                    this.update(cx, |this, cx| this.add_paths(paths, window, cx));
+                    this.update(cx, |this, cx| {
+                        let folder = this.folder();
+                        this.import_paths(paths, &folder, window, cx);
+                    });
                 });
             },
         )
@@ -1580,7 +1632,6 @@ impl Render for Siesta {
                 }
             }))
             .on_action(cx.listener(|this, _: &FormatFile, window, cx| this.format_current(window, cx)))
-            .on_action(cx.listener(|this, _: &AddFiles, window, cx| this.add_files(window, cx)))
             .on_action(cx.listener(|this, _: &Import, window, cx| this.import(window, cx)))
             .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
@@ -1670,7 +1721,6 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Quit Siesta", Quit),
         ]),
         Menu::new("File").items([
-            MenuItem::action("Add Files…", AddFiles),
             MenuItem::action("Import…", Import),
             MenuItem::separator(),
             MenuItem::action("Save", SaveFile),
@@ -1745,7 +1795,6 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Rename File…", Box::new(RenameFile)),
         ("Format", Box::new(FormatFile)),
         ("Close Tab", Box::new(CloseTab)),
-        ("Add Files…", Box::new(AddFiles)),
         ("Import…", Box::new(Import)),
         ("Settings…", Box::new(OpenSettings)),
         ("Connections", Box::new(OpenConnections)),
@@ -1771,10 +1820,10 @@ fn main() -> std::process::ExitCode {
     // `-psn_…` is a process serial number some macOS launches still pass to app bundles.
     let target = std::env::args().skip(1).rfind(|a| a != "open" && !a.starts_with("-psn_"));
     let cwd = std::env::current_dir().expect("current dir");
-    // As in Respite: a file argument opens (and joins the added files); there are no project folders.
+    // A file argument opens (one from outside the central folder is copied into it); there are no project folders.
     let open = match target.map(|t| parse_target(&t)).map(|(p, l)| (std::path::absolute(&p).unwrap_or_else(|_| cwd.join(&p)), l)) {
         Some((p, _)) if p.is_dir() => {
-            eprintln!("siesta: {} is a folder; open a .sql file, or add files from the sidebar", p.display());
+            eprintln!("siesta: {} is a folder; open a .sql file, or import files from the sidebar", p.display());
             None
         }
         other => other,
@@ -2493,38 +2542,62 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_tree_is_the_central_folder_then_the_added_files(tcx: &mut TestAppContext) {
+    fn the_tree_is_connections_then_the_central_folder(tcx: &mut TestAppContext) {
         let (ws, base, other) = (workspace(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (a, z) = (ws.path().join("collections/a.sql"), other.path().join("z.sql"));
+        let z = other.path().join("z.sql");
         std::fs::write(&z, "SELECT 'z';\n").unwrap();
         let col = ws.path().join("collections");
         std::fs::create_dir_all(col.join("empty")).unwrap();
-        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), None);
-        let read = |cx: &mut VisualTestContext| {
+        // A file from elsewhere given at launch is copied into the central folder and opened there.
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(z.clone()));
+        let central = cx.update(|_, cx| app.read(cx).central.clone());
+        let names: Vec<String> = central.iter().map(|p| p.strip_prefix(&col).unwrap().display().to_string()).collect();
+        assert_eq!(names, ["a.sql", "b.sql", "c.sql", "empty", "z.sql"]);
+        assert_eq!(cx.update(|_, cx| app.read(cx).doc().map(|d| (*d.path).clone())), Some(col.join("z.sql")));
+        assert!(z.is_file());
+        // CONNECTIONS first (by name), then FILES (the central folder).
+        let rows = cx.update(|_, cx| app.update(cx, |this, _| this.build_rows("")));
+        let head: Vec<String> = rows
+            .iter()
+            .take(5)
+            .map(|r| match r {
+                crate::sidebar::Row::Section(crate::sidebar::Section::Connections) => "CONNECTIONS".into(),
+                crate::sidebar::Row::Section(crate::sidebar::Section::Collections) => "FILES".into(),
+                crate::sidebar::Row::Connection { name, .. } => name.clone(),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(head, ["CONNECTIONS", "dev", "live", "my", "FILES"]);
+    }
+
+    #[gpui::test]
+    fn a_database_opens_its_file_or_a_new_unsaved_one(tcx: &mut TestAppContext) {
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let col = ws.path().join("collections");
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(col.join("a.sql")));
+        let open_db = |cx: &mut VisualTestContext, conn: &'static str, db: Option<&'static str>| {
+            cx.update(|window, cx| app.update(cx, |this, cx| this.open_database(conn, db, window, cx)));
             cx.update(|_, cx| {
-                let this = app.read(cx);
-                (this.files.clone(), this.added.clone(), this.central.clone())
+                let d = app.read(cx).doc().unwrap();
+                ((*d.path).clone(), d.name(), d.dirty, app.read(cx).docs.len())
             })
         };
-        // The central folder `collections/`: its .sql files and folders (an empty one too);
-        // `connections/` next to it isn't in the tree.
-        let (files, added, central) = read(&mut cx);
-        let names: Vec<String> = central.iter().map(|p| p.strip_prefix(&col).unwrap().display().to_string()).collect();
-        assert_eq!((names, added.len(), files.len()), (vec!["a.sql".to_string(), "b.sql".into(), "c.sql".into(), "empty".into()], 0, 3));
-        // `+`: files from anywhere join the list (a non-.sql one and a central file don't).
-        cx.update(|window, cx| app.update(cx, |this, cx| this.add_paths([z.clone(), other.path().join("notes.txt"), a.clone()], window, cx)));
-        let (files, added, _) = read(&mut cx);
-        assert_eq!((added, files.contains(&z)), (vec![z.clone()], true));
-        assert_eq!(siesta_workspace::load_files(base.path()), std::slice::from_ref(&z));
-        assert_eq!(cx.update(|_, cx| app.read(cx).doc().map(|d| (*d.path).clone())), Some(z.clone()));
-        // ×: off the list only; the file, its tab and its history stay.
-        cx.update(|_, cx| app.update(cx, |this, cx| this.record_history(&z, vec![db_exec::history::Entry { connection: "dev".into(), sql: "SELECT 'z'".into(), ..Default::default() }], cx)));
+        // `c.sql` says `-- @connection my` with no database: the file of the connection itself.
+        assert_eq!(open_db(&mut cx, "my", None), (col.join("c.sql"), "c.sql".into(), false, 2));
+        // Nothing bound to dev / other: a new tab, unsaved, not on disk.
+        let (path, name, dirty, tabs) = open_db(&mut cx, "dev", Some("other"));
+        assert_eq!((&path, name.as_str(), dirty, tabs), (&col.join("dev-other.sql"), "dev · other", true, 3));
+        assert!(!path.exists());
+        assert_eq!(cx.update(|_, cx| app.read(cx).doc().unwrap().editor.read(cx).value().to_string()), "-- @connection dev\n-- @database other\n\n");
+        // Again: the same tab, not another one.
+        assert_eq!(open_db(&mut cx, "dev", Some("other")).3, 3);
+        // Closing it asks; Don't Save closes it and writes nothing.
+        cx.update(|window, cx| app.update(cx, |this, cx| this.close(this.current.unwrap(), window, cx)));
+        assert!(cx.pending_prompt().unwrap().0.contains("Save dev · other before closing?"));
+        cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
-        cx.update(|window, cx| app.update(cx, |this, cx| this.remove_file(&z, window, cx)));
-        let (_, added, _) = read(&mut cx);
-        assert!(added.is_empty() && z.is_file() && siesta_workspace::load_files(base.path()).is_empty());
-        let history = db_exec::history::Store::open(base.path()).unwrap().list();
-        assert_eq!((history[0].file.as_str(), history[0].sql.as_str()), (z.to_str().unwrap(), "SELECT 'z'"));
+        assert_eq!(cx.update(|_, cx| app.read(cx).docs.len()), 2);
+        assert!(!path.exists());
     }
 
     fn open_names(app: &Entity<Siesta>, cx: &mut VisualTestContext) -> Vec<String> {

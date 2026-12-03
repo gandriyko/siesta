@@ -8,7 +8,7 @@
 
 | Part | What it does |
 |---|---|
-| **Sidebar → Files** | Your query files: **COLLECTIONS** (the central folder) and **FILES** (files added from anywhere) |
+| **Sidebar → Files** | **CONNECTIONS** (each connection and its databases) and **FILES** (your query files) |
 | **Sidebar → DB** | The connection's schemas, tables, columns and indexes |
 | **Editor** | One tab per file; the statement under the cursor is highlighted, a ▶ next to its line runs it |
 | **Pickers (top right)** | The file's connection and database |
@@ -18,9 +18,10 @@ Open tabs and cursors come back on the next launch.
 
 ## Files
 
-- **COLLECTIONS** is the folder `~/.config/siesta/collections`, with subfolders. Its header buttons import files (copied in), make a new file or a new folder. The trash button moves a file or folder to the Trash.
-- **FILES** lists files that stay where they are, for example in a repository. Add them with `+`, **File → Add Files…** (<kbd>⌘</kbd> <kbd>O</kbd>) or by dropping them on the window. **×** takes one off the list; the file stays.
-- `siesta report.sql:12` opens a file at a line and adds it to FILES.
+- **CONNECTIONS** lists every connection. A click shows its databases; `+` adds a connection, the pencil edits one.
+- **A double click on a database** (or on a connection) opens its file: a file of the collections whose `-- @connection` and `-- @database` lines name it (the most recently used one). Without one, a new tab opens with those two lines. The tab is not saved yet: <kbd>⌘</kbd> <kbd>S</kbd> asks for its name, and closing it asks whether to save it.
+- **FILES** is the folder `~/.config/siesta/collections`, with subfolders. Every file lives there. Its header buttons import files (copied in), make a new file or a new folder. The trash button moves a file or folder to the Trash.
+- **Import** (**File → Import…**, <kbd>⌘</kbd> <kbd>O</kbd>), dropping files on the window and `siesta report.sql:12` all copy a file from elsewhere into the collections and open the copy.
 - Siesta lists `.sql`, `.es` ([Elasticsearch](elasticsearch.md)) and `.mongodb.js` ([MongoDB](mongodb.md)) files.
 
 ## Running

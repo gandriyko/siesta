@@ -12,7 +12,7 @@
 | `db-conn` | Connection files, encrypted passwords |
 | `db-exec` | Sessions (sqlx, Elasticsearch over HTTP, the MongoDB driver), paging, schema, history |
 | `settings` | `settings.json` |
-| `workspace` | Central folder scan, added files, UI state |
+| `workspace` | Central folder scan, UI state |
 
 ## Tests
 

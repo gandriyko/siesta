@@ -1,10 +1,6 @@
 //! GUI-free workspace pieces, as in Respite: what the sidebar lists — the central folder
-//! (`~/.config/siesta/collections`, with subfolders) and the `.sql` files added from elsewhere — and the UI
-//! state that survives a restart (`~/.siesta/state.json`: open files, cursors, connection and
-//! database picked per file).
-//!
-//! The added files are listed in `~/.siesta/files.json` (a JSON array of paths). Removing one only
-//! drops it from that list: the file and its history stay.
+//! (`~/.config/siesta/collections`, with subfolders; files from elsewhere are copied in, never
+//! referenced) — and the UI state that survives a restart (`~/.siesta/state.json`: open files, cursors).
 //!
 //! Change watching is not here: the app polls mtimes (as Respite does), which needs no extra crate.
 
@@ -75,14 +71,11 @@ pub fn scan(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Rewrites `-- @connection old` to the new name (`renames`: `(old, new)` pairs) on disk in every `.sql`
-/// file of the central folder `collections` and of the added list (`base/files.json`). Returns how
-/// many files were changed and the errors of those that could not be written.
-pub fn rewrite_connection_refs(collections: &Path, base: Option<&Path>, renames: &[(String, String)]) -> (usize, Vec<String>) {
-    let mut files: Vec<PathBuf> = scan(collections).into_iter().filter(|p| p.is_file()).collect();
-    files.extend(base.map(load_files).unwrap_or_default());
-    files.sort();
-    files.dedup();
+/// Rewrites `-- @connection old` to the new name (`renames`: `(old, new)` pairs) on disk in every
+/// query file of the central folder `collections`. Returns how many files were changed and the
+/// errors of those that could not be written.
+pub fn rewrite_connection_refs(collections: &Path, renames: &[(String, String)]) -> (usize, Vec<String>) {
+    let files: Vec<PathBuf> = scan(collections).into_iter().filter(|p| p.is_file()).collect();
     let (mut changed, mut errors) = (0, Vec::new());
     for f in files.iter().filter(|f| is_sql(f)) {
         let Ok(text) = std::fs::read_to_string(f) else { continue };
@@ -96,17 +89,6 @@ pub fn rewrite_connection_refs(collections: &Path, base: Option<&Path>, renames:
         }
     }
     (changed, errors)
-}
-
-/// Added files that still exist.
-pub fn load_files(base: &Path) -> Vec<PathBuf> {
-    let list: Vec<PathBuf> = std::fs::read(base.join("files.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    list.into_iter().filter(|p| p.is_file()).collect()
-}
-
-/// Persist the added files; failures are reported, not fatal.
-pub fn save_files(base: &Path, files: &[PathBuf]) {
-    write(base, "files.json", &serde_json::to_vec_pretty(files).unwrap_or_default());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -169,14 +151,9 @@ mod tests {
     }
 
     #[test]
-    fn added_files_and_state_round_trip() {
+    fn state_round_trip() {
         let (base, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (a, gone) = (other.path().join("a.sql"), other.path().join("gone.sql"));
-        std::fs::write(&a, "SELECT 1;").unwrap();
-        assert!(load_files(base.path()).is_empty());
-        save_files(base.path(), &[a.clone(), gone]);
-        assert_eq!(load_files(base.path()), std::slice::from_ref(&a)); // a deleted file drops out
-
+        let a = other.path().join("a.sql");
         assert_eq!(load_state(base.path()), WorkspaceState::default());
         let st = WorkspaceState { open: vec![OpenFile { path: a.clone(), line: 3, column: 1 }], current: Some(a.clone()) };
         save_state(base.path(), &st);
@@ -187,18 +164,15 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_connection_refs_in_central_and_added_files() {
+    fn rewrites_connection_refs_in_central_files() {
         let dir = tempfile::tempdir().unwrap();
-        let (coll, base, other) = (dir.path().join("collections"), dir.path().join("base"), dir.path().join("other"));
-        for d in [&coll, &base, &other] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let (a, b, c) = (coll.join("a.sql"), other.join("b.sql"), coll.join("c.sql"));
+        let coll = dir.path().join("collections");
+        std::fs::create_dir_all(coll.join("sub")).unwrap();
+        let (a, b, c) = (coll.join("a.sql"), coll.join("sub/b.sql"), coll.join("c.sql"));
         std::fs::write(&a, "-- @connection My DB\nselect 1;\n").unwrap();
         std::fs::write(&b, "-- @connection My DB\nselect 2;\n").unwrap();
         std::fs::write(&c, "-- @connection fine\nselect 3;\n").unwrap();
-        save_files(&base, std::slice::from_ref(&b));
-        let (n, errs) = rewrite_connection_refs(&coll, Some(&base), &[("My DB".into(), "my-db".into())]);
+        let (n, errs) = rewrite_connection_refs(&coll, &[("My DB".into(), "my-db".into())]);
         assert_eq!((n, errs.len()), (2, 0));
         assert!(std::fs::read_to_string(&a).unwrap().starts_with("-- @connection my-db\n"));
         assert!(std::fs::read_to_string(&b).unwrap().starts_with("-- @connection my-db\n"));

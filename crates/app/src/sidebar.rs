@@ -1,5 +1,6 @@
-//! Sidebar: tabs Files | DB. Files, as in Respite: the central folder (`~/.config/siesta/collections`:
-//! folders → `.sql` files → statements), then the `.sql` files added from elsewhere.
+//! Sidebar: tabs Files | DB. Files: CONNECTIONS (connection → its databases; a double click opens
+//! the file of that database, or a new unsaved one), then, as in Respite, the central folder
+//! (`~/.config/siesta/collections`: folders → query files → statements). Every file lives there.
 //!
 //! Styled after the VS Code / Zed project panels: disclosure chevrons, indent guides,
 //! compact single-child folders (`api/v2`), inset rounded selection and muted meta on the right.
@@ -19,7 +20,7 @@ use gpui_component::{
     tab::{Tab, TabBar},
 };
 
-use crate::{Siesta, SideTab};
+use crate::{Siesta, SideTab, runner::DbList};
 
 pub(crate) const ROW_H: f32 = 24.;
 /// Statements of one file shown at once; more scroll inside the file's own block.
@@ -32,25 +33,28 @@ pub(crate) const CHEVRON: f32 = 14.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
+    /// `~/.config/siesta/connections`
+    Connections,
     /// `~/.config/siesta/collections`
     Collections,
-    /// Added from elsewhere.
-    Files,
 }
 
 pub(crate) enum Row {
     Section(Section),
+    /// `databases`: the server has a list to expand (not Elasticsearch).
+    Connection { name: String, databases: bool },
+    Database { conn: String, name: String },
     Dir { path: PathBuf, name: String, depth: usize },
-    /// `added`: in the Files section (× drops it from the list).
-    File { path: PathBuf, name: String, depth: usize, statements: usize, added: bool },
+    File { path: PathBuf, name: String, depth: usize, statements: usize },
     Statement { path: PathBuf, line: usize, label: String, depth: usize },
-    Note { text: &'static str, depth: usize },
+    Note { text: String, depth: usize },
 }
 
 impl Row {
     fn depth(&self) -> usize {
         match self {
-            Row::Section(_) => 0,
+            Row::Section(_) | Row::Connection { .. } => 0,
+            Row::Database { .. } => 1,
             Row::Dir { depth, .. } | Row::File { depth, .. } | Row::Statement { depth, .. } | Row::Note { depth, .. } => *depth,
         }
     }
@@ -194,59 +198,96 @@ impl Siesta {
         }
     }
 
-    /// `+` in the Files section (File → Add Files…, Cmd+O): `.sql` files from anywhere, several at once.
-    pub(crate) fn add_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Add".into()) });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
-            this.update_in(cx, |this, window, cx| this.add_paths(paths, window, cx)).ok();
-        })
-        .detach();
-    }
-
-    /// Lists and opens the `.sql` files among `paths` (the `+` dialog, or files dropped on the
-    /// window); the rest are skipped with a notice.
-    pub(crate) fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        // ponytail: the system dialog has no extension filter here; other files are skipped after.
-        let (ok, skipped): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_file() && siesta_workspace::is_sql(p));
-        if !skipped.is_empty() {
-            let names: Vec<String> = skipped.iter().map(|p| name_of(p)).collect();
-            let title = if skipped.len() == 1 { "Not a query file" } else { "Not query files" };
-            window.push_notification(Notification::warning(format!("{}\nOnly .sql, .es and .mongodb.js files can be added.", names.join(", "))).title(title), cx);
-        }
-        let first = ok.first().cloned();
-        for p in ok {
-            self.add_file(p);
-        }
-        if let Some(p) = first {
-            self.open(p, None, window, cx);
-        }
-        cx.notify();
-    }
-
-    /// List `path` in the Files section, unless it's there already or under the central folder.
-    pub(crate) fn add_file(&mut self, path: PathBuf) {
-        if self.config_dir.as_ref().is_some_and(|c| path.starts_with(c)) || self.added.contains(&path) {
+    /// A double click in CONNECTIONS: the file of `conn` and `database` (`None`: the connection
+    /// itself) opens. A file of the central folder or an open tab is that file when its
+    /// `-- @connection` is `conn` and its database (its `-- @database`, else the connection's
+    /// default) is the same; the most recently used wins. Without one, a new tab with those two
+    /// lines opens, unsaved: Cmd+S asks its name.
+    pub(crate) fn open_database(&mut self, conn: &str, database: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.conns.connections.get(conn).cloned() else { return };
+        if let Some(path) = self.linked_file(&c, database) {
+            self.open(path, None, window, cx);
             return;
         }
-        self.added.push(path);
-        self.save_added();
-        self.rescan();
-    }
-
-    /// Drops the file from the list only; the file, its tab and its history stay.
-    pub(crate) fn remove_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.added.retain(|p| p != path);
-        self.save_added();
-        self.rescan();
-        window.push_notification(format!("Removed {} from the list. The file and its history are kept.", name_of(path)), cx);
+        let ext = match c.driver {
+            db_conn::Driver::Elastic => "es",
+            db_conn::Driver::Mongo => "mongodb.js",
+            db_conn::Driver::Postgres | db_conn::Driver::MySql => "sql",
+        };
+        let stem = match database {
+            Some(d) => format!("{conn}-{}", d.replace(['/', '\\'], "_")),
+            None => conn.to_string(),
+        };
+        let dir = self.folder();
+        let taken = |p: &Path| p.exists() || self.docs.iter().any(|d| *d.path == p);
+        let Some(path) = (1..).map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") })).find(|p| !taken(p)) else { return };
+        let dialect = siesta_workspace::file_dialect(&path);
+        let text = format!("{}\n", sql_split::set_database(&sql_split::set_connection("", dialect, Some(conn)), dialect, database));
+        let lines = text.lines().count() as u32;
+        let Some(ix) = self.open(path, Some(text), window, cx) else { return };
+        let d = &mut self.docs[ix];
+        d.title = Some(database.map_or_else(|| conn.to_string(), |db| format!("{conn} · {db}")));
+        // Unsaved until Cmd+S: marked, and closing asks.
+        (d.saved, d.dirty) = (0, true);
+        d.editor.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position::new(lines, 0), window, cx));
         cx.notify();
     }
 
-    fn save_added(&self) {
-        if let Some(base) = &self.base {
-            siesta_workspace::save_files(base, &self.added);
+    /// See [`Self::open_database`]: the open tab or central-folder file bound to `c` and `database`.
+    // ponytail: reads every closed file's header per double click; an index if collections grow to thousands.
+    fn linked_file(&self, c: &db_conn::Connection, database: Option<&str>) -> Option<PathBuf> {
+        let want = database.or(c.database.as_deref());
+        let hit = |conn: Option<&str>, db: Option<&str>| conn == Some(c.name.as_str()) && db.or(c.database.as_deref()) == want;
+        let open = self.mru.iter().filter_map(|p| self.docs.iter().find(|d| *d.path == *p)).chain(&self.docs);
+        if let Some(d) = open.into_iter().find(|d| hit(d.connection(), d.database())) {
+            return Some((*d.path).clone());
         }
+        self.files
+            .iter()
+            .filter(|f| !self.docs.iter().any(|d| *d.path == **f))
+            .filter(|f| {
+                let text = std::fs::read_to_string(f).unwrap_or_default();
+                let s = sql_split::split(&text, siesta_workspace::file_dialect(f));
+                hit(s.connection.as_deref(), s.database.as_deref())
+            })
+            .max_by_key(|f| crate::doc::mtime(f))
+            .cloned()
+    }
+
+    /// Cmd+S, or Save… on close, for a tab not on disk yet: asks its name in the central folder
+    /// (a bare name keeps the tab's extension), then writes it; `close` closes the tab after.
+    pub(crate) fn save_new(&mut self, path: PathBuf, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ext = if siesta_workspace::is_mongo(&path) { ".mongodb.js".to_string() } else { path.extension().map_or(".sql".into(), |e| format!(".{}", e.to_string_lossy())) };
+        self.ask_name("Save File", &name_of(&path), "Save", window, cx, move |this, name, window, cx| {
+            let Some(editor) = this.docs.iter().find(|d| *d.path == path).map(|d| d.editor.clone()) else { return };
+            let name = if Path::new(name).extension().is_some() { name.to_string() } else { format!("{name}{ext}") };
+            // Never over a file that is there (made since the tab opened).
+            if path.with_file_name(&name).exists() {
+                window.push_notification(Notification::warning(format!("{name} already exists.")).title("Not saved"), cx);
+                return;
+            }
+            if path.with_file_name(&name) != path && !this.rename_path(&path, &name, window, cx) {
+                return;
+            }
+            let Some(ix) = this.docs.iter().position(|d| d.editor == editor) else { return };
+            if this.save_doc(ix, window, cx) && close {
+                this.close(ix, window, cx);
+            }
+        });
+    }
+
+    /// `+` on a connection row's header: the form for a new connection; the pencil edits one.
+    fn connection_actions(&self, ix: usize, name: Option<&str>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let size = cx.theme().font_size * 0.95;
+        let edit = name.map(str::to_string);
+        let (icon, tip) = match name {
+            Some(_) => (Icon::default().data(include_bytes!("../assets/pencil.svg")).size(size), "Edit Connection…"),
+            None => (Icon::new(IconName::Plus).size(size), "New Connection…"),
+        };
+        row_action(("conn-edit", ix), icon, tip, name.is_none(), cx).on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_conn_form(edit.clone(), window, cx);
+        }))
     }
 
     /// File → Import…: into the central folder.
@@ -272,7 +313,7 @@ impl Siesta {
             let name = name_of(&src);
             let dest = dir.join(&name);
             let result = if !siesta_workspace::is_sql(&src) {
-                Err("only .sql files can be imported".to_string())
+                Err("only .sql, .es and .mongodb.js files can be imported".to_string())
             } else if dest.exists() {
                 Err("a file with this name is already there".to_string())
             } else {
@@ -280,7 +321,8 @@ impl Siesta {
             };
             match result {
                 Ok(_) => copied.push(dest),
-                Err(e) => window.push_notification(Notification::warning(format!("{name}: {e}")).title("Not imported"), cx),
+                // Deferred: a launch argument is imported before the window has its root.
+                Err(e) => window.defer(cx, move |window, cx| window.push_notification(Notification::warning(format!("{name}: {e}")).title("Not imported"), cx)),
             }
         }
         self.collapsed_dirs.remove(dir);
@@ -444,7 +486,7 @@ impl Siesta {
     }
 
     /// Everything keyed by a path under `from` follows it to `to`: tabs (in place, so the order
-    /// and the front tab stay), results, outlines, expanded / collapsed rows, the added files.
+    /// and the front tab stay), results, outlines, expanded / collapsed rows.
     fn rekey(&mut self, from: &Path, to: &Path) {
         let mv = |p: &Path| moved(p, from, to);
         for d in self.docs.iter_mut().filter(|d| d.path.starts_with(from)) {
@@ -469,10 +511,6 @@ impl Siesta {
         self.collapsed_dirs = std::mem::take(&mut self.collapsed_dirs).into_iter().map(|p| mv(&p)).collect();
         for p in self.mru.iter_mut().chain(self.close_armed.iter_mut()).chain(self.tab_cycle.iter_mut().flat_map(|(v, _)| v.iter_mut())) {
             *p = mv(p);
-        }
-        if self.added.iter().any(|p| p.starts_with(from)) {
-            self.added = self.added.iter().map(|p| mv(p)).collect();
-            self.save_added();
         }
     }
 
@@ -502,23 +540,44 @@ impl Siesta {
         }
     }
 
+    /// A click on a connection: shows or hides its databases (read from the server the first time).
+    fn toggle_connection(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conn_expanded.remove(name) {
+            return;
+        }
+        self.conn_expanded.insert(name.to_string());
+        if let Some(c) = self.conns.connections.get(name).cloned() {
+            self.fetch_databases_for(c, false, window, cx);
+        }
+    }
+
     pub(crate) fn build_rows(&mut self, query: &str) -> Vec<Row> {
+        let mut rows = vec![Row::Section(Section::Connections)];
+        let conns = self.conns.clone();
+        for (name, c) in conns.connections.iter().filter(|(n, _)| n.contains(query)) {
+            let databases = c.driver != db_conn::Driver::Elastic;
+            rows.push(Row::Connection { name: name.clone(), databases });
+            if !databases || !self.conn_expanded.contains(name) {
+                continue;
+            }
+            let note = |text: String| Row::Note { text, depth: 1 };
+            match self.db_lists.get(&crate::schema_cache::key(c)) {
+                None | Some(DbList::Loading) => rows.push(note("Loading…".into())),
+                Some(DbList::Failed(e)) => rows.push(note(crate::db_error_text(e))),
+                Some(DbList::Ready(names)) if names.is_empty() => rows.push(note("No databases".into())),
+                Some(DbList::Ready(names)) => rows.extend(names.iter().map(|n| Row::Database { conn: name.clone(), name: n.clone() })),
+            }
+        }
+        if conns.connections.is_empty() && query.is_empty() {
+            rows.push(Row::Note { text: "No connections yet: + adds one".into(), depth: 0 });
+        }
         let root = self.folder();
         let central = self.central.clone();
-        let mut rows = vec![Row::Section(Section::Collections)];
+        rows.push(Row::Section(Section::Collections));
         let mut found = vec![];
         self.emit(&Tree::build(&root, &central), &root, 0, query, &mut found);
         if found.is_empty() && query.is_empty() {
-            rows.push(Row::Note { text: "No files yet: the buttons above make or import one", depth: 0 });
-        }
-        rows.extend(found);
-        rows.push(Row::Section(Section::Files));
-        let mut found = vec![];
-        for f in self.added.clone() {
-            self.emit_file(&f, 0, query, true, &mut found);
-        }
-        if found.is_empty() && query.is_empty() {
-            rows.push(Row::Note { text: "+ adds .sql / .es / .mongodb.js files from anywhere", depth: 0 });
+            rows.push(Row::Note { text: "No files yet: the buttons above make or import one".into(), depth: 0 });
         }
         rows.extend(found);
         rows
@@ -548,11 +607,11 @@ impl Siesta {
             }
         }
         for f in &tree.files {
-            self.emit_file(f, depth, query, false, rows);
+            self.emit_file(f, depth, query, rows);
         }
     }
 
-    fn emit_file(&mut self, f: &Path, depth: usize, query: &str, added: bool, rows: &mut Vec<Row>) {
+    fn emit_file(&mut self, f: &Path, depth: usize, query: &str, rows: &mut Vec<Row>) {
         let outline = self.outline_of(f);
         let (name, path) = (name_of(f), f.to_path_buf());
         if !query.is_empty() {
@@ -562,11 +621,11 @@ impl Siesta {
             if hits.is_empty() && !file_hit {
                 return;
             }
-            rows.push(Row::File { path: path.clone(), name, depth, statements: hits.len(), added });
+            rows.push(Row::File { path: path.clone(), name, depth, statements: hits.len() });
             rows.extend(hits.into_iter().map(|(line, label)| Row::Statement { path: path.clone(), line, label, depth: depth + 1 }));
             return;
         }
-        rows.push(Row::File { path: path.clone(), name, depth, statements: outline.len(), added });
+        rows.push(Row::File { path: path.clone(), name, depth, statements: outline.len() });
         if self.expanded.contains(&path) {
             rows.extend(outline.into_iter().map(|(line, label)| Row::Statement { path: path.clone(), line, label, depth: depth + 1 }));
         }
@@ -737,8 +796,8 @@ impl Siesta {
         let row = match row {
             Row::Section(section) => {
                 let title = match section {
-                    Section::Collections => "COLLECTIONS",
-                    Section::Files => "FILES",
+                    Section::Connections => "CONNECTIONS",
+                    Section::Collections => "FILES",
                 };
                 let head = base
                     .cursor_default()
@@ -748,13 +807,50 @@ impl Siesta {
                     .text_color(muted)
                     .child(div().flex_1().child(title));
                 match section {
-                    Section::Collections => head.children(self.folder_actions(ix, &self.folder(), true, cx)),
-                    Section::Files => head.child(
-                        row_action("add-files", Icon::new(IconName::Plus).size_3p5(), "Add .sql Files…", true, cx)
-                            .on_click(cx.listener(|this, _, window, cx| this.add_files(window, cx))),
+                    Section::Connections => head.child(self.connection_actions(ix, None, cx)).child(
+                        row_action("manage-connections", Icon::new(IconName::Network).size(cx.theme().font_size * 0.95), "Manage Connections", true, cx)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_connections(window, cx))),
                     ),
+                    Section::Collections => head.children(self.folder_actions(ix, &self.folder(), true, cx)),
                 }
                 .into_any_element()
+            }
+            Row::Connection { name, databases } => {
+                let c = self.conns.connections.get(name);
+                let open = self.conn_expanded.contains(name);
+                let dot = c.and_then(|c| crate::format::parse_color(c.display_color()?, t.is_dark())).unwrap_or(muted);
+                let kind = c.map_or("", |c| c.driver.name());
+                let (n, databases) = (name.clone(), *databases);
+                base.child(if databases { chevron(open, muted).into_any_element() } else { spacer().into_any_element() })
+                    .child(div().size_2().flex_none().rounded_full().bg(dot))
+                    .child(div().flex_1().truncate().child(name.clone()))
+                    .child(self.connection_actions(ix, Some(name), cx))
+                    .child(div().flex_none().text_xs().text_color(muted).child(kind))
+                    // Click shows the databases; double click opens the connection's file.
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            this.open_database(&n, None, window, cx);
+                        } else if databases {
+                            this.toggle_connection(&n, window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            Row::Database { conn, name } => {
+                let current = self.doc().is_some_and(|d| d.connection() == Some(conn.as_str()) && d.shown_database().as_deref() == Some(name.as_str()));
+                let system = self.conns.connections.get(conn).is_some_and(|c| c.driver == db_conn::Driver::MySql) && db_exec::is_system_database(name);
+                let (c, n) = (conn.clone(), name.clone());
+                base.when(current, |r| r.bg(active))
+                    .child(spacer())
+                    .child(Icon::default().data(include_bytes!("../assets/database.svg")).size_3p5().flex_none().text_color(muted))
+                    .child(div().flex_1().truncate().when(system, |d| d.text_color(muted)).child(name.clone()))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            this.open_database(&c, Some(&n), window, cx);
+                        }
+                    }))
+                    .into_any_element()
             }
             Row::Dir { path, name, .. } => {
                 let open = !self.collapsed_dirs.contains(path);
@@ -771,12 +867,12 @@ impl Siesta {
                     }))
                     .into_any_element()
             }
-            Row::File { path, name, statements, added, .. } => {
+            Row::File { path, name, statements, .. } => {
                 let doc = self.docs.iter().position(|d| *d.path == *path);
                 let current = doc.is_some() && doc == self.current;
                 let dirty = doc.is_some_and(|i| self.docs[i].dirty);
                 let open = self.expanded.contains(path);
-                let (p, q, r) = (path.clone(), path.clone(), path.clone());
+                let (p, q) = (path.clone(), path.clone());
                 let toggle = div()
                     .id(("file-chevron", ix))
                     .flex_none()
@@ -787,14 +883,7 @@ impl Siesta {
                         cx.notify();
                     }));
                 let meta = if dirty { "●".to_string() } else { statements.to_string() };
-                let remove = if *added {
-                    row_action(("remove-file", ix), Icon::new(IconName::Close).size_3(), "Remove from the List (the file stays)", false, cx).on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.remove_file(&r, window, cx);
-                    }))
-                } else {
-                    self.trash_action(ix, path, cx)
-                };
+                let remove = self.trash_action(ix, path, cx);
                 base.when(current, |r| r.bg(active))
                     .child(toggle)
                     .child(icon(IconName::FileText, if current { cx.theme().foreground } else { muted }))
@@ -828,7 +917,7 @@ impl Siesta {
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_statement(p.clone(), line, ev.click_count(), window, cx)))
                     .into_any_element()
             }
-            Row::Note { text, .. } => base.cursor_default().child(spacer()).text_xs().text_color(muted).child(*text).into_any_element(),
+            Row::Note { text, .. } => base.cursor_default().child(spacer()).text_xs().text_color(muted).child(text.clone()).into_any_element(),
         };
         div().w_full().px_1().child(row).into_any_element()
     }
@@ -960,7 +1049,7 @@ mod tests {
     #[test]
     fn only_long_statement_lists_get_their_own_block() {
         let (a, b) = (PathBuf::from("/w/a.sql"), PathBuf::from("/w/b.sql"));
-        let file = |p: &PathBuf| Row::File { path: p.clone(), name: String::new(), depth: 0, statements: 0, added: false };
+        let file = |p: &PathBuf| Row::File { path: p.clone(), name: String::new(), depth: 0, statements: 0 };
         let st = |p: &PathBuf, n: usize| (0..n).map(|line| Row::Statement { path: p.clone(), line, label: String::new(), depth: 1 }).collect::<Vec<_>>();
         let long = FILE_STATEMENTS + 1;
         // a: over the limit (own block), b: exactly the limit (inline).

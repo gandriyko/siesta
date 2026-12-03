@@ -251,7 +251,7 @@ project-level connection files.
 A connection name is `[a-z0-9][a-z0-9_-]*`, at most 64 characters (lowercase ASCII): it is the file name,
 the value of `-- @connection NAME` and the CLI argument. Old connections named otherwise (`My DB.json`) are
 renamed automatically (to `my-db`; the password is re-encrypted and `-- @connection` lines in the
-collections and added files are rewritten) the first time the app or the CLI runs; the CLI reports it
+collections are rewritten) the first time the app or the CLI runs; the CLI reports it
 on stderr, so JSON on stdout stays clean.
 
 ```jsonc
@@ -295,7 +295,7 @@ on stderr, so JSON on stdout stays clean.
 
 - `~/.config/siesta/` — only what the user writes: `settings.json`, `keymap.json`, `connections/`,
   `collections/` (the user's `.sql` files, with subfolders). Fine for a dotfiles repo. Edit connection files here (never a password).
-- `~/.siesta/` — only what Siesta writes: `state.json`, `files.json`, `history/`, `cache/`, the password `key`. Every statement you run (CLI or MCP) is recorded in `history/` with source `cli` / `mcp`, visible to the user in the app's History (⌘Y).
+- `~/.siesta/` — only what Siesta writes: `state.json`, `history/`, `cache/`, the password `key`. Every statement you run (CLI or MCP) is recorded in `history/` with source `cli` / `mcp`, visible to the user in the app's History (⌘Y).
   Never read the key, never edit these files, and keep this folder out of dotfiles.
 - `SIESTA_CONFIG_DIR` and `SIESTA_DATA_DIR` replace them.
 

@@ -767,6 +767,11 @@ impl Siesta {
     /// are per database). Cached per connection for the life of the app; `force` reads again.
     fn fetch_databases_of(&mut self, path: &Path, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(base) = self.docs.iter().find(|d| *d.path == path && d.sql).and_then(|d| d.connection().and_then(|n| d.conns.connections.get(n)).cloned()) else { return };
+        self.fetch_databases_for(base, force, window, cx);
+    }
+
+    /// Same for a connection (the sidebar's CONNECTIONS expands it).
+    pub(crate) fn fetch_databases_for(&mut self, base: db_conn::Connection, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::schema_cache::key(&base);
         match self.db_lists.get(&key) {
             Some(DbList::Loading) => return,

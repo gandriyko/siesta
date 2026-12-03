@@ -38,6 +38,8 @@ pub struct Doc {
     pub conflict: bool,
     /// The file's mtime when it was last read or written: a newer one means it changed on disk.
     pub mtime: Option<std::time::SystemTime>,
+    /// The tab's name until the first save, for a file opened from CONNECTIONS (`prod · rates`).
+    pub title: Option<String>,
     /// What the completion provider reads: connection, dialect, schema cache.
     pub lang: std::rc::Rc<std::cell::RefCell<crate::lang::Ctx>>,
     pub _subs: Vec<Subscription>,
@@ -84,6 +86,7 @@ impl Doc {
             saved: 0,
             conflict: false,
             mtime: None,
+            title: None,
             lang,
             _subs: subs,
         };
@@ -99,6 +102,9 @@ impl Doc {
     }
 
     pub fn name(&self) -> String {
+        if let Some(t) = &self.title {
+            return t.clone();
+        }
         self.path.file_name().map_or_else(|| "untitled".into(), |n| n.to_string_lossy().into_owned())
     }
 
