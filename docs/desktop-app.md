@@ -2,7 +2,7 @@
 
 # Desktop app
 
-<img src="screenshot.png" width="900" alt="Siesta: the sidebar with query files, a Postgres query in the editor, its rows in the result table">
+<img src="screenshot.png" width="900" alt="Siesta: the sidebar with connections and query files, a Postgres query in the editor, its rows in the result table">
 
 ## The window
 

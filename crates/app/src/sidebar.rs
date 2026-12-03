@@ -46,7 +46,7 @@ pub(crate) enum Row {
     Database { conn: String, name: String },
     Dir { path: PathBuf, name: String, depth: usize },
     /// `connection`, `database`: its `-- @connection` / `-- @database`.
-    File { path: PathBuf, name: String, depth: usize, statements: usize, connection: Option<String>, database: Option<String> },
+    File { path: PathBuf, name: String, depth: usize, connection: Option<String>, database: Option<String> },
     Statement { path: PathBuf, line: usize, label: String, depth: usize },
     Note { text: String, depth: usize },
 }
@@ -645,11 +645,11 @@ impl Siesta {
             if hits.is_empty() && !file_hit {
                 return;
             }
-            rows.push(Row::File { path: path.clone(), name, depth, statements: hits.len(), connection, database });
+            rows.push(Row::File { path: path.clone(), name, depth, connection, database });
             rows.extend(hits.into_iter().map(|(line, label)| Row::Statement { path: path.clone(), line, label, depth: depth + 1 }));
             return;
         }
-        rows.push(Row::File { path: path.clone(), name, depth, statements: outline.len(), connection, database });
+        rows.push(Row::File { path: path.clone(), name, depth, connection, database });
         if self.expanded.contains(&path) {
             rows.extend(outline.into_iter().map(|(line, label)| Row::Statement { path: path.clone(), line, label, depth: depth + 1 }));
         }
@@ -891,22 +891,19 @@ impl Siesta {
                     }))
                     .into_any_element()
             }
-            Row::File { path, name, statements, connection, database, .. } => {
-                // Where it runs: the connection's dot and `connection · database`, red when unknown.
-                let bound = connection.as_ref().map(|c| {
+            Row::File { path, name, connection, database, .. } => {
+                // Where it runs, at the right edge: the connection's dot and `connection · database`,
+                // red when unknown. It gives way first: the file name stays whole up to 70% of the row.
+                let mut bound = h_flex().flex_1().min_w_0().justify_end().gap_1().text_xs();
+                if let Some(c) = connection {
                     let conn = self.conns.connections.get(c);
                     let dot = conn.and_then(|c| crate::format::parse_color(c.display_color()?, t.is_dark())).unwrap_or(muted);
                     let label = database.as_ref().map_or_else(|| c.clone(), |d| format!("{c} · {d}"));
-                    h_flex()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .max_w(relative(0.5))
-                        .gap_1()
-                        .text_xs()
+                    bound = bound
                         .text_color(if conn.is_some() { muted } else { t.danger })
                         .child(div().size_1p5().flex_none().rounded_full().bg(dot))
-                        .child(div().min_w_0().truncate().child(label))
-                });
+                        .child(div().min_w_0().truncate().child(label));
+                }
                 let doc = self.docs.iter().position(|d| *d.path == *path);
                 let current = doc.is_some() && doc == self.current;
                 let dirty = doc.is_some_and(|i| self.docs[i].dirty);
@@ -921,16 +918,29 @@ impl Siesta {
                         this.toggle(&q);
                         cx.notify();
                     }));
-                let meta = if dirty { "●".to_string() } else { statements.to_string() };
                 let remove = self.trash_action(ix, path, cx);
                 base.when(current, |r| r.bg(active))
                     .child(toggle)
                     .child(icon(IconName::FileText, if current { cx.theme().foreground } else { muted }))
-                    .child(div().flex_1().truncate().child(name.clone()))
-                    .children(bound)
-                    .child(self.rename_action(ix, path, cx))
-                    .child(remove)
-                    .child(div().flex_none().text_xs().text_color(muted).child(meta))
+                    .child(div().flex_shrink(0.).max_w(relative(0.7)).truncate().child(name.clone()))
+                    .child(bound)
+                    // Over the right edge, shown on hover, so the connection sits at the edge. Not
+                    // `hidden()` + a hover `display`: gpui then paints what it never prepainted (panic).
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_1()
+                            .pl_1()
+                            .gap_1p5()
+                            .bg(if current { active } else { hover })
+                            .invisible()
+                            .group_hover("row", |s| s.visible())
+                            .child(self.rename_action(ix, path, cx))
+                            .child(remove),
+                    )
+                    .when(dirty, |r| r.child(div().flex_none().text_xs().text_color(muted).child("●")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let is_current = this.doc().is_some_and(|d| *d.path == p);
                         if is_current {
@@ -1089,7 +1099,7 @@ mod tests {
     #[test]
     fn only_long_statement_lists_get_their_own_block() {
         let (a, b) = (PathBuf::from("/w/a.sql"), PathBuf::from("/w/b.sql"));
-        let file = |p: &PathBuf| Row::File { path: p.clone(), name: String::new(), depth: 0, statements: 0, connection: None, database: None };
+        let file = |p: &PathBuf| Row::File { path: p.clone(), name: String::new(), depth: 0, connection: None, database: None };
         let st = |p: &PathBuf, n: usize| (0..n).map(|line| Row::Statement { path: p.clone(), line, label: String::new(), depth: 1 }).collect::<Vec<_>>();
         let long = FILE_STATEMENTS + 1;
         // a: over the limit (own block), b: exactly the limit (inline).
