@@ -35,7 +35,7 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 
 ## Choosing a connection
 
-- **Per file.** A file runs on the connection its `-- @connection dev-pg` line names. The top-right picker writes that line (as an edit you save or undo), so the choice travels with the file and the CLI sees it too.
+- **Per file.** A file runs on the connection its `-- @connection dev-pg` line names. The top-right picker writes that line (as an edit you save or undo), so the choice travels with the file and the CLI sees it too. The picker lists every connection, grouped by kind (SQL, Elasticsearch, MongoDB). Connections of the wrong kind for the file are grey: you can't pick them, but their pencil still edits them.
 - **Per database.** `database` is only the default. The second picker writes `-- @database app_test`. The CLI takes `-d app_test`.
 
 ## Safety

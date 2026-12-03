@@ -1134,8 +1134,18 @@ impl Siesta {
         let unknown = d.connection().filter(|n| !d.conns.connections.contains_key(*n)).map(str::to_string);
         // Red too: a connection of the other language (`.es` on SQL, `.sql` on Elasticsearch).
         let mismatch = d.connection_mismatch();
-        // Only the connections that run this kind of file.
-        let names: Vec<String> = d.conns.connections.iter().filter(|(_, c)| siesta_workspace::mismatch(&d.path, db_exec::dialect(c.driver)).is_none()).map(|(n, _)| n.clone()).collect();
+        // Every connection, grouped by kind; those that can't run this file are greyed out (why in
+        // `off`): not pickable, but their pencil still edits them.
+        let kind = |c: &db_conn::Connection| match c.driver {
+            db_conn::Driver::Postgres | db_conn::Driver::MySql => 0,
+            db_conn::Driver::Elastic => 1,
+            db_conn::Driver::Mongo => 2,
+        };
+        let mut all: Vec<(usize, String)> = d.conns.connections.iter().map(|(n, c)| (kind(c), n.clone())).collect();
+        all.sort();
+        let off: std::collections::HashMap<String, &'static str> =
+            d.conns.connections.iter().filter_map(|(n, c)| Some((n.clone(), siesta_workspace::mismatch(&d.path, db_exec::dialect(c.driver))?))).collect();
+        let names: Vec<String> = all.iter().map(|(_, n)| n.clone()).collect();
         // Nothing to pick yet: the picker becomes the way to make the first connection.
         if names.is_empty() && unknown.is_none() {
             return Some(
@@ -1200,8 +1210,10 @@ impl Siesta {
                         let pencil_name = name.clone();
                         let flag = edit_clicked.clone();
                         let checked = current == name;
+                        let reason = name.as_ref().and_then(|n| off.get(n).copied());
                         let on_pick = pick(name.clone());
                         let view = view.clone();
+                        let muted = cx.theme().muted_foreground;
                         PopupMenuItem::element(move |_, _| {
                             let edit = pencil_name.as_ref().map(|n| {
                                 let flag = flag.clone();
@@ -1213,16 +1225,21 @@ impl Siesta {
                                     .on_click(move |_, _, _| flag.set(true))
                             });
                             h_flex()
+                                .id(SharedString::from(format!("conn-row-{label}")))
                                 .w_full()
                                 .gap_2()
                                 .items_center()
-                                .child(div().flex_none().size(size).rounded_full().bg(color))
+                                .when(reason.is_some(), |r| r.text_color(muted.opacity(0.6)))
+                                .when_some(reason, |r, why| r.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(why).build(window, cx)))
+                                .child(div().flex_none().size(size).rounded_full().bg(if reason.is_some() { color.opacity(0.35) } else { color }))
                                 .child(div().flex_1().child(label.clone()))
                                 .children(edit)
                         })
                         .checked(checked)
                         .on_click(move |ev, window, cx| match (edit_clicked.replace(false), name.clone()) {
                             (true, Some(n)) => _ = view.update(cx, |this, cx| this.open_conn_form(Some(n), window, cx)),
+                            // Greyed out: the wrong kind for this file, so a click picks nothing.
+                            _ if reason.is_some() => {}
                             _ => on_pick(ev, window, cx),
                         })
                     };
@@ -1233,7 +1250,14 @@ impl Siesta {
                             move |_, window, cx| _ = view.update(cx, |this, cx| this.open_conn_form(None, window, cx))
                         }));
                     }
-                    menu = names.iter().fold(menu, |menu, n| menu.item(row(n.clone(), Some(n.clone()))));
+                    let mut group = usize::MAX;
+                    for (k, n) in &all {
+                        if *k != group {
+                            group = *k;
+                            menu = menu.label(["SQL", "Elasticsearch", "MongoDB"][group]);
+                        }
+                        menu = menu.item(row(n.clone(), Some(n.clone())));
+                    }
                     // Connections are made in a form (edited with the pencil on each row); Test needs a connection,
                     // Disconnect a live session.
                     let new = {
