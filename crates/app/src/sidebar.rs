@@ -137,14 +137,14 @@ fn moved(p: &Path, from: &Path, to: &Path) -> PathBuf {
     }
 }
 
-/// `name` as a `.sql` file name: the extension is appended unless it is already there (a dot
-/// inside the name, as in `report.2024`, is part of the name, not an extension).
+/// `name` as typed when it has an extension (`.sql`, `.es`, `.mongodb.js`, anything: the user
+/// picks it); a bare name gets `.sql`, so the new file is still listed.
 fn sql_name(name: &str) -> String {
-    if siesta_workspace::is_sql(Path::new(name)) { name.to_string() } else { format!("{name}.sql") }
+    if Path::new(name).extension().is_some() { name.to_string() } else { format!("{name}.sql") }
 }
 
-/// Where `from` goes when renamed to `input`: the same folder, the name trimmed; a file gets
-/// `.sql` when it lacks it (as New File does). Names with a path separator or empty ones are refused.
+/// Where `from` goes when renamed to `input`: the same folder, the name trimmed; a file with no
+/// extension gets `.sql` (as New File does). Names with a path separator or empty ones are refused.
 fn renamed_path(from: &Path, input: &str, is_dir: bool) -> Result<PathBuf, String> {
     let name = input.trim();
     if name.is_empty() || name.contains(['/', '\\']) {
@@ -300,7 +300,7 @@ impl Siesta {
         });
     }
 
-    /// `name` (`.sql` added when missing) in `dir`, made empty unless it exists (never truncated),
+    /// `name` (`.sql` added when it has no extension) in `dir`, made empty unless it exists (never truncated),
     /// then opened; `None` when it can't be written.
     pub(crate) fn create_file(&mut self, dir: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<PathBuf> {
         let path = dir.join(sql_name(name));
@@ -397,8 +397,8 @@ impl Siesta {
         });
     }
 
-    /// Renames the file or folder `from` (its new name is `input`; a file gets `.sql` when it
-    /// lacks it) and moves everything of the app that is keyed by its path along. Refused, with a
+    /// Renames the file or folder `from` (its new name is `input`; a file with no extension
+    /// gets `.sql`) and moves everything of the app that is keyed by its path along. Refused, with a
     /// notification, when the target exists (never overwritten; a case-only rename of the same
     /// file is fine), or an affected tab has an open transaction or a running statement.
     /// `from` that is not on disk yet (the untitled sample) only changes the tab's path.
@@ -981,7 +981,10 @@ mod tests {
         let from = Path::new("/w/q/a.sql");
         assert_eq!(renamed_path(from, " b.sql ", false), Ok(PathBuf::from("/w/q/b.sql")));
         assert_eq!(renamed_path(from, "b", false), Ok(PathBuf::from("/w/q/b.sql")));
-        assert_eq!(renamed_path(from, "report.2024", false), Ok(PathBuf::from("/w/q/report.2024.sql")));
+        assert_eq!(renamed_path(from, "report.2024", false), Ok(PathBuf::from("/w/q/report.2024")));
+        assert_eq!(renamed_path(from, "logs.es", false), Ok(PathBuf::from("/w/q/logs.es")));
+        assert_eq!(renamed_path(from, "users.mongodb.js", false), Ok(PathBuf::from("/w/q/users.mongodb.js")));
+        assert_eq!(renamed_path(from, "users.js", false), Ok(PathBuf::from("/w/q/users.js")));
         assert_eq!(renamed_path(from, "B.SQL", false), Ok(PathBuf::from("/w/q/B.SQL")));
         assert_eq!(renamed_path(from, "a.sql", false), Ok(from.to_path_buf()));
         assert_eq!(renamed_path(Path::new("/w/q"), "r.v2", true), Ok(PathBuf::from("/w/r.v2")));
