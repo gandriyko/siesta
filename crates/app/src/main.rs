@@ -1230,7 +1230,6 @@ impl Siesta {
                                 .gap_2()
                                 .items_center()
                                 .when(reason.is_some(), |r| r.text_color(muted.opacity(0.6)))
-                                .when_some(reason, |r, why| r.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(why).build(window, cx)))
                                 .child(div().flex_none().size(size).rounded_full().bg(if reason.is_some() { color.opacity(0.35) } else { color }))
                                 .child(div().flex_1().child(label.clone()))
                                 .children(edit)
@@ -1254,7 +1253,19 @@ impl Siesta {
                     for (k, n) in &all {
                         if *k != group {
                             group = *k;
-                            menu = menu.label(["SQL", "Elasticsearch", "MongoDB"][group]);
+                            let title = ["SQL", "Elasticsearch", "MongoDB"][group];
+                            // A greyed-out group says on its title why its connections can't run this file.
+                            let why = off.get(n).copied();
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, cx| {
+                                    div()
+                                        .id(SharedString::from(format!("conn-group-{title}")))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(title)
+                                        .when_some(why, |d, why| d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(why).build(window, cx)))
+                                })
+                                .disabled(true),
+                            );
                         }
                         menu = menu.item(row(n.clone(), Some(n.clone())));
                     }
