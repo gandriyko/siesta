@@ -13,6 +13,7 @@ The desktop app and the CLI are one binary: `siesta` with no arguments opens the
 | `siesta exec [SQL]` | Run SQL from an argument or stdin |
 | `siesta schema [TABLE]` | Tables, columns and indexes; `--ddl` prints `CREATE TABLE` |
 | `siesta connections` | Connections, secrets masked |
+| `siesta connections add NAME` | A new connection without a password: `--driver`, `--url`, `--host`, `--port`, `--database`, `--user`, `--ssl-mode`, `--read-only`, `--prod` |
 | `siesta connections test NAME` | Open a connection and show the server version |
 | `siesta connections databases NAME` | Databases the credentials can access |
 | `siesta connections set-password NAME` | Store a password, encrypted |

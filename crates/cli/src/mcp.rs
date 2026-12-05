@@ -100,7 +100,8 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "siesta", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Query Postgres / MySQL databases, Elasticsearch clusters and MongoDB through Siesta connections. Start with \
-                `connections` (its `driver` tells SQL from `elasticsearch` and `mongodb`), then `schema` to see tables and columns (Elasticsearch: \
+                `connections` (its `driver` tells SQL from `elasticsearch` and `mongodb`; `add_connection`, `test_connection` and `databases` \
+                create and check them, passwords never go through a tool), then `schema` to see tables and columns (Elasticsearch: \
                 indices and mapping fields; MongoDB: collections with fields sampled from documents) before writing a query. On an \
                 Elasticsearch connection `run_sql` takes Kibana console requests instead of SQL: a `METHOD /path` line, then a JSON body. \
                 On a MongoDB connection it takes mongosh calls: `db.<collection>.find({…}).sort({…})`, `aggregate([…])`, `updateOne(…)`, \
@@ -159,7 +160,7 @@ fn query_file(p: &str) -> Result<(), String> {
 }
 
 /// CLI arguments for a tool call, plus stdin for the child.
-fn argv(name: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> {
+fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> {
     let str_of = |k: &str| a.get(k).and_then(Value::as_str).map(String::from);
     let mut v: Vec<String> = vec![];
     let opt = |v: &mut Vec<String>, k: &str, flag: &str| {
@@ -174,10 +175,39 @@ fn argv(name: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
     };
     let json = ["--output".to_string(), "json".into()];
     let mut input = None;
-    match name {
+    match tool {
         "connections" => {
             v.push("connections".into());
             v.extend(json);
+        }
+        // Names go after `--`: one starting with `-` stays a name, never a flag.
+        "test_connection" | "databases" => {
+            let name = str_of("connection").ok_or("give 'connection'")?;
+            let sub = if tool == "test_connection" { "test" } else { "databases" };
+            v.extend(["connections".into(), sub.into()]);
+            v.extend(json);
+            v.extend(["--".into(), name]);
+        }
+        "add_connection" => {
+            const TEXT: [&str; 7] = ["driver", "url", "host", "port", "database", "user", "ssl_mode"];
+            const FLAGS: [&str; 2] = ["read_only", "prod"];
+            // An argument silently dropped could be `password` or a misspelt `prod`.
+            if let Some(k) = a.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).find(|k| *k != "name" && !TEXT.contains(k) && !FLAGS.contains(k)) {
+                return Err(format!("unknown argument '{k}' (a password is never an argument: pipe it into `siesta connections set-password NAME`, or the user types it)"));
+            }
+            v.extend(["connections".into(), "add".into()]);
+            for k in TEXT {
+                opt(&mut v, k, &format!("--{}", k.replace('_', "-")));
+            }
+            for k in FLAGS {
+                match a.get(k) {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => v.push(format!("--{}", k.replace('_', "-"))),
+                    Some(_) => return Err(format!("'{k}' must be true or false")),
+                }
+            }
+            v.extend(json);
+            v.extend(["--".into(), str_of("name").ok_or("give 'name'")?]);
         }
         "list_statements" => {
             v.push("list".into());
@@ -222,7 +252,7 @@ fn argv(name: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
             opt(&mut v, "max_rows", "--max-rows");
             v.extend(json);
         }
-        _ => return Err(format!("unknown tool '{name}'")),
+        _ => return Err(format!("unknown tool '{tool}'")),
     }
     Ok((v, input))
 }
@@ -237,6 +267,16 @@ fn tools() -> Value {
     };
     json!([
         tool("connections", "Every connection: name, driver, host, database, user, read_only, prod; secrets masked.", json!({}), &[], true),
+        tool("add_connection", "Create a new connection (it never changes an existing one). It takes no password. If one is needed, either the user types it \
+            (app form, or `siesta connections set-password NAME` in their terminal), or, with a shell, pipe it there from where it is stored without printing it. \
+            Set `prod` for a production server and `read_only` when only reads are wanted. Then check with `test_connection`.",
+            json!({"name": s("Lowercase latin letters, digits, - and _"), "driver": json!({"type": "string", "enum": ["postgres", "mysql", "elasticsearch", "mongodb"], "description": "May be left out with `url`"}),
+                   "url": s("Connection URL without a password; the other arguments win over its parts"), "host": s("Server host"),
+                   "port": json!({"type": "integer"}), "database": s("Default database"), "user": s("User name"),
+                   "ssl_mode": json!({"type": "string", "enum": ["disable", "prefer", "require", "verify-ca", "verify-full"]}),
+                   "read_only": json!({"type": "boolean"}), "prod": json!({"type": "boolean"})}), &["name"], false),
+        tool("test_connection", "Open a connection and report the server version.", json!({"connection": s("Connection name")}), &["connection"], true),
+        tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",
             json!({"path": s("File or directory (default: current directory)")}), &[], true),
         tool("schema", "Tables and views with columns and indexes of a connection (Elasticsearch: indices with their mapping fields; MongoDB: collections with fields seen in sample documents); \
@@ -272,8 +312,18 @@ mod tests {
 
         for t in tools().as_array().unwrap() {
             let n = t["name"].as_str().unwrap();
-            assert!(argv(n, &json!({"sql": "SELECT 1"})).is_ok(), "{n}");
+            let args = match n {
+                "add_connection" => json!({"name": "dev", "driver": "postgres"}),
+                "test_connection" | "databases" => json!({"connection": "dev"}),
+                _ => json!({"sql": "SELECT 1"}),
+            };
+            assert!(argv(n, &args).is_ok(), "{n}");
         }
+        let (v, _) = argv("add_connection", &json!({"name": "--yes", "host": "--prod", "ssl_mode": "require", "prod": true, "port": 5})).unwrap();
+        assert_eq!(v.join(" "), "connections add --host=--prod --port=5 --ssl-mode=require --prod --output json -- --yes");
+        assert!(argv("add_connection", &json!({"name": "a", "password": "x"})).is_err());
+        assert!(argv("add_connection", &json!({"name": "a", "prod": "true"})).is_err());
+        assert_eq!(argv("test_connection", &json!({"connection": "dev"})).unwrap().0.join(" "), "connections test --output json -- dev");
         let (v, input) = argv("run_sql", &json!({"sql": "-- x\nSELECT 1", "connection": "dev", "max_rows": 5})).unwrap();
         assert_eq!(v.join(" "), "exec - --connection=dev --max-rows=5 --output json");
         assert_eq!(input.as_deref(), Some("-- x\nSELECT 1"));

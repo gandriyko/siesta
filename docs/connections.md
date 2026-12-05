@@ -2,7 +2,7 @@
 
 # Connections
 
-Each connection is one JSON file in `~/.config/siesta/connections/`, named after the connection. The app's connection form writes it; you can also write it by hand.
+Each connection is one JSON file in `~/.config/siesta/connections/`, named after the connection. The app's connection form writes it, and so does `siesta connections add` (see [CLI](cli.md)); you can also write it by hand.
 
 ```jsonc
 // ~/.config/siesta/connections/dev-pg.json

@@ -6,11 +6,14 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 
 ## MCP server
 
-`siesta mcp` is a stdio MCP server with four tools:
+`siesta mcp` is a stdio MCP server with seven tools:
 
 | Tool | What it does |
 |---|---|
 | `connections` | Connections, secrets masked |
+| `add_connection` | A new connection, without a password; existing ones are never changed |
+| `test_connection` | Opens a connection, reports the server version |
+| `databases` | Databases the credentials can access |
 | `schema` | Tables, columns, indexes; DDL of one table |
 | `list_statements` | Statements of a `.sql` / `.es` / `.mongodb.js` file or folder |
 | `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver |
@@ -40,6 +43,21 @@ codex mcp get siesta                     # shows the saved command
 ```
 
 Codex keeps the server in `~/.codex/config.toml`. The tools appear in a new session.
+
+## Passwords
+
+No tool takes a password: a tool argument is written by the model, so it would reach the model's provider and the session log. After `add_connection`, either
+
+- type it yourself, in the app's connection form or with `siesta connections set-password NAME` in your terminal, or
+- let an agent with a shell pipe it from where it is stored, without printing it:
+
+```sh
+grep '^DB_PASSWORD=' .env | cut -d= -f2- | siesta connections set-password dev-pg
+```
+
+The line is taken as it is, so quotes around the value in `.env` become part of the password.
+
+Check the new connection: `add_connection` sets `prod` / `read_only` only when asked to.
 
 ## Skill
 
