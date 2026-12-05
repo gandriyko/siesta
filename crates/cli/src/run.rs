@@ -518,7 +518,7 @@ fn jobs(src: &str, file: &SqlFile, picked: &[usize], dialect: Dialect, o: &ExecO
         .into_iter()
         .map(|st| {
             let bound = sql_split::bind(src, st, dialect, &values).map_err(|e| at(CliError::new("param_rejected", e.to_string(), 3), st.line))?;
-            let params = sql_split::shown_params(st, &values);
+            let params = sql_split::shown_params(&st.params, &values);
             Ok(Job { name: st.name.clone(), line: st.line, kind: st.kind, text: bound.text.clone(), confirm: st.confirm, bound, params })
         })
         .collect()

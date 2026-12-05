@@ -151,6 +151,10 @@ pub(crate) struct Siesta {
     ui: results::Ui,
     /// The "Running…" clock is ticking.
     ticking: bool,
+    /// The last value typed for a parameter of a file; this run of the app only, secrets never.
+    param_values: std::collections::HashMap<(PathBuf, String), String>,
+    /// Enter in a field of the open parameters dialog.
+    param_subs: Vec<Subscription>,
     settings: siesta_settings::Loaded,
     settings_window: Option<WindowHandle<Root>>,
     connections_window: Option<WindowHandle<Root>>,
@@ -327,6 +331,8 @@ impl Siesta {
             store: results::Store::default(),
             ui: results::Ui::new(cx.entity().downgrade(), window, cx),
             ticking: false,
+            param_values: Default::default(),
+            param_subs: vec![],
             settings,
             settings_window: None,
             connections_window: None,
@@ -1967,6 +1973,7 @@ mod tests {
     fn done(text: &str, cols: &[(&str, &str)], rows: Vec<Vec<db_exec::Value>>, has_more: bool) -> crate::results::Done {
         crate::results::Done {
             text: text.into(),
+            bound: None,
             kind: sql_split::Kind::Query,
             page: db_exec::Page::default(),
             range: None,
@@ -2892,7 +2899,7 @@ mod tests {
             cx.update(|window, cx| {
                 app.update(cx, |this, cx| {
                     let conn = this.doc().unwrap().conns.connections["dev"].clone();
-                    let stmt = Stmt { text: "SELECT 2".into(), kind: sql_split::Kind::Query, page: Default::default(), range: None, fresh };
+                    let stmt = Stmt { text: "SELECT 2".into(), kind: sql_split::Kind::Query, page: Default::default(), range: None, fresh, bound: None };
                     let report = Report { results: vec![Err(db_exec::DbError { message: "connection refused".into(), ..Default::default() })], in_tx: false, live: false, skipped: false };
                     this.finish(a.clone(), "dev".into(), conn, vec![stmt], vec![(a.clone(), "SELECT 2".into())], report, window, cx);
                 })
@@ -2905,6 +2912,57 @@ mod tests {
         let e = &list[0];
         assert_eq!((e.sql.as_str(), e.connection.as_str(), e.file.as_str(), e.line, e.source.as_str()), ("SELECT 2", "dev", a.to_str().unwrap(), 3, "gui"));
         assert_eq!((e.error.as_deref(), e.rows), (Some("connection refused"), None));
+    }
+
+    #[gpui::test]
+    fn a_run_with_parameters_asks_first_and_keeps_the_statement_as_written(tcx: &mut TestAppContext) {
+        use crate::runner::{Report, Spec, Stmt, bind_specs};
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let written = "SELECT :'pass', nope";
+        std::fs::write(&a, format!("-- @connection dev\n-- @confirm\n{written};\n")).unwrap();
+        // The component's own keys (Enter in a field) survive the app's keymap only through `keymap::init`.
+        tcx.update(|cx| {
+            gpui_component::init(cx);
+            crate::keymap::init(cx);
+        });
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        cx.update(|window, cx| app.update(cx, |this, cx| this.run_current(window, cx)));
+        cx.run_until_parked();
+        // A dialog, nothing running yet.
+        assert!(cx.update(gpui_component::WindowExt::has_active_dialog));
+        assert!(cx.update(|_, cx| app.read(cx).store.entries.is_empty()));
+        // Enter takes the values; the confirmation then shows the SQL that will run.
+        cx.simulate_input("it's");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("confirmation");
+        assert_eq!(detail, "SELECT 'it''s', nope");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        // A secret is not remembered.
+        assert!(cx.update(|_, cx| app.read(cx).param_values.is_empty()));
+
+        let src = format!("{written};");
+        let spec = Spec::of(&sql_split::split(&src, sql_split::Dialect::Postgres).statements[0], &src);
+        let bound = bind_specs(std::slice::from_ref(&spec), sql_split::Dialect::Postgres, &[("pass".to_string(), "hunter2".to_string())].into()).unwrap().remove(0);
+        assert_eq!((bound.text.as_str(), bound.template()), ("SELECT 'hunter2', nope", written));
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                let conn = this.doc().unwrap().conns.connections["dev"].clone();
+                let stmt = Stmt { text: bound.text.clone(), kind: bound.kind, page: Default::default(), range: None, fresh: true, bound: bound.bound.clone() };
+                let at = bound.text.find("nope").unwrap() + 1;
+                let report = Report { results: vec![Err(db_exec::DbError { message: "no column".into(), position: Some(at), ..Default::default() })], in_tx: false, live: true, skipped: false };
+                let key = (a.clone(), written.to_string());
+                this.store.entries.entry(key.clone()).or_default();
+                this.finish(a.clone(), "dev".into(), conn, vec![stmt], vec![key.clone()], report, window, cx);
+                let done = this.store.entries[&key].done.clone().unwrap();
+                assert_eq!(done.result.as_ref().unwrap_err().position, Some(written.find("nope").unwrap() + 1));
+            })
+        });
+        cx.run_until_parked();
+        let e = db_exec::history::Store::open(base.path()).unwrap().list().remove(0);
+        assert_eq!((e.sql.as_str(), e.line, e.params["pass"].as_str()), (written, 3, "••••"));
     }
 
     #[gpui::test]

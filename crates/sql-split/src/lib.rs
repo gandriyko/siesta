@@ -12,7 +12,7 @@ mod mongo;
 mod params;
 pub use es::{Request as EsRequest, kind as es_kind, normalize_path as es_normalize_path, request as es_request};
 pub use mongo::{Call as MongoCall, kind as mongo_kind, parse as mongo_parse};
-pub use params::{BindError, Bound, Param, bind, is_secret_param, param_names, shown_params};
+pub use params::{BindError, Bound, Param, bind, bind_text, is_secret_param, param_names, shown_params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {

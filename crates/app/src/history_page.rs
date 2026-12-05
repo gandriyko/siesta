@@ -303,7 +303,8 @@ impl Siesta {
             None => e.connection.clone(),
         };
         let sql: String = e.sql.split_whitespace().collect::<Vec<_>>().join(" ");
-        let full = e.sql.clone();
+        // The statement as written, then the values it ran with.
+        let full = e.params.iter().fold(e.sql.clone(), |s, (n, v)| format!("{s}\n-- :{n} = {}", v.replace(['\r', '\n'], " ")));
         let insert = Button::new(("history-insert", ix)).icon(IconName::Plus).ghost().xsmall().tooltip("Insert into the editor").on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.history_insert(i, window, cx);

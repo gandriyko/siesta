@@ -65,6 +65,7 @@ file). Values are put in as literals — never quote them yourself, never paste 
 is always a string; `:name` writes an unsigned number bare (`LIMIT :n`), anything else as a string. Not
 parameters: `::` casts, `:=`, array slices `a[lo:hi]`, text in strings and comments; `:"name"` is refused.
 `.es` / `.mongodb.js` have none (`params_unsupported`). `list` shows each statement's `params`.
+The app asks for the values in a dialog.
 
 `schema` options:
 

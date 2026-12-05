@@ -171,7 +171,9 @@ impl Tab {
 
 /// A finished run of one statement.
 pub struct Done {
+    /// What ran (parameter values in).
     pub text: String,
+    pub bound: Option<Arc<crate::runner::Bound>>,
     pub kind: Kind,
     /// The page that was asked for (offset, size, sort, filters).
     pub page: Page,

@@ -127,8 +127,8 @@ pub fn is_secret_param(name: &str) -> bool {
 }
 
 /// The values to keep in history: secrets as `••••`.
-pub fn shown_params(st: &Statement, values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    st.params.iter().filter_map(|p| values.get(&p.name).map(|v| (p.name.clone(), if is_secret_param(&p.name) { "••••".into() } else { v.clone() }))).collect()
+pub fn shown_params(params: &[Param], values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    params.iter().filter_map(|p| values.get(&p.name).map(|v| (p.name.clone(), if is_secret_param(&p.name) { "••••".into() } else { v.clone() }))).collect()
 }
 
 /// A number written bare for `:name` (MySQL's `LIMIT :n` takes no string). Unsigned only: `-:n`
@@ -163,18 +163,27 @@ fn literal(value: &str, quoted: bool, dialect: Dialect) -> (String, &'static [&'
 /// Statement `st` of `src` with `values` in place of its parameters. A statement without
 /// parameters comes back as written.
 pub fn bind(src: &str, st: &Statement, dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
-    let template = st.text(src);
-    if st.params.is_empty() {
+    let params: Vec<Param> = st.params.iter().map(|p| Param { range: p.range.start - st.range.start..p.range.end - st.range.start, ..p.clone() }).collect();
+    bind_text(st.text(src), &params, dialect, values)
+}
+
+/// [`bind`] for one statement's text with the ranges of its `params` relative to it.
+pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
+    if params.is_empty() {
         return Ok(Bound { text: template.into(), template: template.into(), map: vec![] });
     }
-    let mut missing = param_names([st]);
-    missing.retain(|n| !values.contains_key(n));
+    let mut missing: Vec<String> = vec![];
+    for p in params {
+        if !values.contains_key(&p.name) && !missing.contains(&p.name) {
+            missing.push(p.name.clone());
+        }
+    }
     if !missing.is_empty() {
         return Err(BindError::Missing(missing));
     }
     let (mut text, mut map, mut inserted, mut from) = (String::new(), vec![], vec![], 0);
-    for p in &st.params {
-        let t = p.range.start - st.range.start..p.range.end - st.range.start;
+    for p in params {
+        let t = p.range.clone();
         text.push_str(&template[from..t.start]);
         let (lit, words) = literal(&values[&p.name], p.quoted, dialect);
         let at = text.len()..text.len() + lit.len();

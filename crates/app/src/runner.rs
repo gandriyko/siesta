@@ -6,8 +6,11 @@
 //! (a dropped future would leave a connection mid-query): it is cancelled on the server instead.
 
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -18,7 +21,13 @@ use std::{
 use db_conn::Connection;
 use db_exec::{CancelHandle, DbError, Outcome, Page, Session};
 use gpui::*;
-use gpui_component::WindowExt as _;
+use gpui_component::{
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
 use siesta_settings::ConfirmDestructive;
 use sql_split::{Dialect, Kind};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -102,6 +111,9 @@ fn cancelled() -> DbError {
     DbError { message: "Cancelled".into(), ..Default::default() }
 }
 
+/// "Run" of the parameters dialog.
+type Submit = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// One statement to run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
@@ -112,12 +124,46 @@ pub struct Spec {
     pub confirm: bool,
     /// Where the statement was in the editor when it was picked (to place a server error).
     pub range: Option<Range<usize>>,
+    /// Its `:name` parameters, ranges relative to `text`.
+    pub params: Vec<sql_split::Param>,
+    /// Set once the values are in: `text` is then what runs.
+    pub bound: Option<Arc<Bound>>,
+}
+
+/// A statement with its parameter values put in.
+#[derive(Debug, PartialEq)]
+pub struct Bound {
+    /// Holds the statement as written and maps positions back to it.
+    pub sql: sql_split::Bound,
+    /// The values as history keeps them (secrets masked).
+    pub shown: BTreeMap<String, String>,
 }
 
 impl Spec {
     pub fn of(st: &sql_split::Statement, src: &str) -> Self {
-        Spec { text: st.text(src).to_string(), kind: st.kind, page_size: st.page_size, confirm: st.confirm, range: Some(st.range.clone()) }
+        let params = st.params.iter().map(|p| sql_split::Param { range: p.range.start - st.range.start..p.range.end - st.range.start, ..p.clone() }).collect();
+        Spec { text: st.text(src).to_string(), kind: st.kind, page_size: st.page_size, confirm: st.confirm, range: Some(st.range.clone()), params, bound: None }
     }
+
+    /// The statement as written in the file.
+    pub fn template(&self) -> &str {
+        self.bound.as_ref().map_or(&self.text, |b| &b.sql.template)
+    }
+}
+
+/// `specs` with `values` in place of their parameters.
+pub fn bind_specs(specs: &[Spec], dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Vec<Spec>, String> {
+    specs
+        .iter()
+        .map(|s| {
+            if s.params.is_empty() {
+                return Ok(s.clone());
+            }
+            let sql = sql_split::bind_text(&s.text, &s.params, dialect, values).map_err(|e| format!("{}: {e}", one_line(&s.text)))?;
+            let shown = sql_split::shown_params(&s.params, values);
+            Ok(Spec { text: sql.text.clone(), bound: Some(Arc::new(Bound { sql, shown })), ..s.clone() })
+        })
+        .collect()
 }
 
 /// The confirmation dialog of a non-prod connection: `-- @confirm`, and destructive statements when
@@ -146,6 +192,8 @@ pub struct Stmt {
     pub range: Option<Range<usize>>,
     /// A run the user started (goes to history); page / sort / filter re-runs do not.
     pub fresh: bool,
+    /// The parameter values in `text`, if the statement has parameters.
+    pub bound: Option<Arc<Bound>>,
 }
 
 #[derive(Clone, Copy)]
@@ -485,6 +533,91 @@ impl Siesta {
             Err(e) => return window.push_notification(e, cx),
         };
         let dialect = crate::doc::dialect_of(conn.driver);
+        let mut names: Vec<String> = vec![];
+        for p in specs.iter().flat_map(|s| &s.params) {
+            if !names.contains(&p.name) {
+                names.push(p.name.clone());
+            }
+        }
+        if names.is_empty() {
+            return self.confirm_run(path, name, conn, specs, window, cx);
+        }
+        // Values first: the confirmation then shows, and the checks see, what will run.
+        let asked_path: BTreeMap<String, String> = names.iter().filter_map(|n| self.param_values.get(&(path.clone(), n.clone())).map(|v| (n.clone(), v.clone()))).collect();
+        let then = move |this: &mut Self, values: BTreeMap<String, String>, window: &mut Window, cx: &mut Context<Self>| {
+            for (n, v) in values.iter().filter(|(n, _)| !sql_split::is_secret_param(n)) {
+                this.param_values.insert((path.clone(), n.clone()), v.clone());
+            }
+            match bind_specs(&specs, dialect, &values) {
+                Ok(specs) => this.confirm_run(path, name, conn, specs, window, cx),
+                Err(e) => window.push_notification(e, cx),
+            }
+        };
+        let asked = names.into_iter().map(|n| (n.clone(), asked_path.get(&n).cloned().unwrap_or_default())).collect();
+        self.ask_params(asked, then, window, cx);
+    }
+
+    /// One dialog with a field per parameter, filled with the last value used in this file.
+    fn ask_params(
+        &mut self,
+        asked: Vec<(String, String)>,
+        then: impl FnOnce(&mut Self, BTreeMap<String, String>, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fields: Vec<(String, Entity<InputState>)> = asked
+            .into_iter()
+            .map(|(name, last)| {
+                let secret = sql_split::is_secret_param(&name);
+                let input = cx.new(|cx| InputState::new(window, cx).masked(secret).default_value(last));
+                (name, input)
+            })
+            .collect();
+        let first = fields[0].1.clone();
+        // `open_dialog` rebuilds on every render (`Fn`); the continuation runs once.
+        let then = Rc::new(RefCell::new(Some(then)));
+        let view = cx.entity().downgrade();
+        let submit: Submit = {
+            let (view, fields) = (view, fields.clone());
+            Rc::new(move |window, cx| {
+                let Some(then) = then.borrow_mut().take() else { return };
+                let values: BTreeMap<String, String> = fields.iter().map(|(n, i)| (n.clone(), i.read(cx).value().to_string())).collect();
+                window.close_dialog(cx);
+                view.update(cx, |this, cx| then(this, values, window, cx)).ok();
+            })
+        };
+        // A field keeps Enter to itself, so the dialog never sees it.
+        self.param_subs = fields
+            .iter()
+            .map(|(_, input)| {
+                let submit = submit.clone();
+                cx.subscribe_in(input, window, move |_, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        let submit = submit.clone();
+                        // After this update of the view: `submit` updates it again.
+                        window.defer(cx, move |window, cx| submit(window, cx));
+                    }
+                })
+            })
+            .collect();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let submit = submit.clone();
+            let rows = fields.iter().map(|(name, input)| v_flex().gap_1().child(div().text_sm().child(format!(":{name}"))).child(Input::new(input)));
+            dialog.title("Query parameters").w(px(480.)).child(v_flex().gap_3().children(rows)).footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("params-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("params-run").label("Run").primary().on_click(move |_, window, cx| submit(window, cx))),
+            )
+        });
+        first.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Asks what needs a yes, then runs.
+    fn confirm_run(&mut self, path: PathBuf, name: String, conn: Connection, specs: Vec<Spec>, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = crate::doc::dialect_of(conn.driver);
         // A prod connection asks for every non-read statement, one dialog listing the whole batch. Page, sort,
         // filter and "Count all" re-run an already confirmed result and do not come through here.
         let mode = self.settings.settings.run.confirm_destructive;
@@ -513,18 +646,21 @@ impl Siesta {
         let view = self.store.views.get(&path).copied().unwrap_or(if documents { Tab::Json } else { Tab::Result });
         let (mut stmts, mut keys) = (vec![], vec![]);
         for s in &specs {
-            let key: Key = (path.clone(), s.text.clone());
+            // The result belongs to the statement as written: the cursor finds it there.
+            let key: Key = (path.clone(), s.template().to_string());
             let e = self.store.entries.entry(key.clone()).or_default();
             // A fresh run starts from the first page, unsorted and unfiltered.
             e.page = Page { size: s.page_size.unwrap_or(default_size).max(1) as u64, ..Page::default() };
             e.count = None;
             e.running = Some(Instant::now());
             e.tab = view;
-            stmts.push(Stmt { text: s.text.clone(), kind: s.kind, page: e.page.clone(), range: s.range.clone(), fresh: true });
+            stmts.push(Stmt { text: s.text.clone(), kind: s.kind, page: e.page.clone(), range: s.range.clone(), fresh: true, bound: s.bound.clone() });
             keys.push(key);
         }
         self.store.batches.insert(path.clone(), if keys.len() > 1 { keys.clone() } else { vec![] });
-        self.store.last = Some((path.clone(), specs));
+        // "Repeat last" asks for the values again, so it keeps the statements as written.
+        let written = specs.into_iter().map(|s| Spec { text: s.template().to_string(), bound: None, ..s }).collect();
+        self.store.last = Some((path.clone(), written));
         self.spawn_job(path, name, conn, stmts, keys, window, cx);
     }
 
@@ -537,7 +673,7 @@ impl Siesta {
         let conn = self.docs.iter().find(|d| *d.path == key.0).and_then(|d| d.conns.connections.get(&done.conn).map(|c| c.with_database(done.database.as_deref()))).unwrap_or(conn);
         let e = self.store.entries.get_mut(key).expect("entry");
         e.running = Some(Instant::now());
-        let stmt = Stmt { text: done.text.clone(), kind: done.kind, page: e.page.clone(), range: done.range.clone(), fresh: false };
+        let stmt = Stmt { text: done.text.clone(), kind: done.kind, page: e.page.clone(), range: done.range.clone(), fresh: false, bound: done.bound.clone() };
         self.spawn_job(key.0.clone(), done.conn.clone(), conn, vec![stmt], vec![key.clone()], window, cx);
     }
 
@@ -576,15 +712,25 @@ impl Siesta {
         let src = self.docs.iter().find(|d| *d.path == path).map(|d| d.editor.read(cx).value().to_string());
         let mut history = vec![];
         for (i, (stmt, key)) in stmts.into_iter().zip(keys).enumerate() {
-            let result = report.results.get(i).cloned();
+            let written = stmt.bound.as_ref().map_or(stmt.text.as_str(), |b| b.sql.template.as_str()).to_string();
+            // An error position counts in the text that ran: give it in the text as written.
+            let result = report.results.get(i).cloned().map(|r| {
+                r.map_err(|mut e| {
+                    if let Some(b) = &stmt.bound {
+                        e.position = e.position.map(|p| b.sql.position(p));
+                    }
+                    e
+                })
+            });
             if let (Some(r), true, false) = (&result, stmt.fresh, report.skipped) {
-                let start = src.as_deref().and_then(|s| statement_start(s, &stmt.text, stmt.range.clone()).map(|at| s[..at].matches('\n').count() + 1));
+                let start = src.as_deref().and_then(|s| statement_start(s, &written, stmt.range.clone()).map(|at| s[..at].matches('\n').count() + 1));
                 history.push(db_exec::history::Entry {
                     source: "gui".into(),
                     line: start.unwrap_or(0),
                     connection: name.clone(),
                     database: conn.database.clone(),
-                    sql: stmt.text.clone(),
+                    sql: written.clone(),
+                    params: stmt.bound.as_ref().map(|b| b.shown.clone()).unwrap_or_default(),
                     duration_ms: r.as_ref().map_or(0, |o| o.duration.as_millis() as u64),
                     rows: r.as_ref().ok().filter(|o| o.rows_affected.is_none()).map(|o| o.rows.len() as u64),
                     affected: r.as_ref().ok().and_then(|o| o.rows_affected),
@@ -598,10 +744,10 @@ impl Siesta {
             if let Err(err) = &result
                 && let Some(p) = err.position
             {
-                position = Some((stmt.text.clone(), stmt.range.clone(), p, err.message.clone()));
+                position = Some((written.clone(), stmt.range.clone(), p, err.message.clone()));
             }
             e.id += 1;
-            e.done = Some(Arc::new(Done { text: stmt.text, kind: stmt.kind, page: stmt.page, range: stmt.range, conn: name.clone(), database: conn.database.clone(), color: color.clone(), driver: conn.driver, result }));
+            e.done = Some(Arc::new(Done { text: stmt.text, bound: stmt.bound, kind: stmt.kind, page: stmt.page, range: stmt.range, conn: name.clone(), database: conn.database.clone(), color: color.clone(), driver: conn.driver, result }));
         }
         self.record_history(&path, history, cx);
         if let Some((text, range, p, msg)) = position {
@@ -952,7 +1098,7 @@ mod tests {
     use sql_split::{Dialect, Kind};
 
     fn spec(text: &str, confirm: bool) -> Spec {
-        Spec { text: text.into(), kind: Kind::Other, page_size: None, confirm, range: None }
+        Spec { text: text.into(), kind: Kind::Other, page_size: None, confirm, range: None, params: vec![], bound: None }
     }
 
     fn fake_conn() -> db_conn::Connection {
@@ -982,7 +1128,7 @@ mod tests {
         use super::{Handles, Opts, Stmt, run_job};
         let (h, rt) = (Handles::new(), &*super::RT);
         let opts = Opts { stop_on_error: true, timeout_ms: None, connect_timeout_ms: 10_000, max_rows: 10 };
-        let stmts = || vec![Stmt { text: "SELECT 1".into(), kind: Kind::Query, page: Default::default(), range: None, fresh: false }];
+        let stmts = || vec![Stmt { text: "SELECT 1".into(), kind: Kind::Query, page: Default::default(), range: None, fresh: false, bound: None }];
         // A run holds the session; a second one queues behind it.
         let running = rt.block_on(h.session.clone().lock_owned());
         let queued = rt.spawn(run_job(h.clone(), fake_conn(), stmts(), opts, h.token()));
@@ -1060,7 +1206,7 @@ mod tests {
             color: None,
         };
         let opts = Opts { stop_on_error: true, timeout_ms: Some(5000), connect_timeout_ms: 10_000, max_rows: 1000 };
-        let stmt = |text: &str, kind| Stmt { text: text.into(), kind, page: db_exec::Page { size: 2, ..Default::default() }, range: None, fresh: false };
+        let stmt = |text: &str, kind| Stmt { text: text.into(), kind, page: db_exec::Page { size: 2, ..Default::default() }, range: None, fresh: false, bound: None };
         let slot = Slot::new();
         let h = slot.handles.clone();
         let rt = &*super::RT;
