@@ -9,8 +9,10 @@ use std::ops::Range;
 
 mod es;
 mod mongo;
+mod params;
 pub use es::{Request as EsRequest, kind as es_kind, normalize_path as es_normalize_path, request as es_request};
 pub use mongo::{Call as MongoCall, kind as mongo_kind, parse as mongo_parse};
+pub use params::{BindError, Bound, Param, bind, param_names};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {
@@ -70,6 +72,8 @@ pub struct Statement {
     /// `-- @confirm`
     pub confirm: bool,
     pub kind: Kind,
+    /// `:name` / `:'name'` in the statement (SQL only), see [`bind`].
+    pub params: Vec<Param>,
 }
 
 impl Statement {
@@ -217,6 +221,7 @@ fn split_words(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'
         lines: (0, 1),
         keep,
         kept: Vec::new(),
+        params: Vec::new(),
     }
     .run()
 }
@@ -247,6 +252,8 @@ struct Splitter<'a> {
     lines: (usize, usize),
     keep: bool,
     kept: Vec<Words<'a>>,
+    /// Parameters of the current statement.
+    params: Vec<Param>,
 }
 
 impl<'a> Splitter<'a> {
@@ -298,6 +305,21 @@ impl<'a> Splitter<'a> {
                 b'"' => self.quoted(i, b'"', !self.pg),
                 b'`' if !self.pg => self.quoted(i, b'`', false),
                 b'$' if self.pg => self.dollar(i),
+                b':' if b.get(i + 1) == Some(&b':') => i + 2,
+                // Not under a `DELIMITER`: a routine body keeps its colons.
+                b':' if self.delim == ";" => match params::at(self.src, i) {
+                    Some(params::Found::Param(p)) => {
+                        let end = p.range.end;
+                        self.params.push(p);
+                        end
+                    }
+                    Some(params::Found::Identifier(end)) => {
+                        let m = format!("{}: identifiers can't be parameters", &self.src[i..end]);
+                        self.diag(i..end, Severity::Error, m);
+                        end
+                    }
+                    None => i + 1,
+                },
                 b'(' => {
                     self.depth += 1;
                     i + 1
@@ -343,6 +365,7 @@ impl<'a> Splitter<'a> {
                 page_size: pending.page_size,
                 confirm: pending.confirm,
                 kind: classify(&self.words),
+                params: std::mem::take(&mut self.params),
             });
             if let (Some(reason @ ("UPDATE without WHERE" | "DELETE without WHERE")), Some(&(_, first))) = (reason(&self.words), self.words.first()) {
                 let what = if reason.starts_with("UPDATE") { "changes" } else { "deletes" };

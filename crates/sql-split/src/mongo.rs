@@ -176,7 +176,7 @@ pub(crate) fn split(src: &str) -> SqlFile {
                 Kind::Other
             }
         };
-        out.statements.push(Statement { range: s..last, line: lines.1, name: p.name, page_size: p.page_size, confirm: p.confirm, kind });
+        out.statements.push(Statement { range: s..last, line: lines.1, name: p.name, page_size: p.page_size, confirm: p.confirm, kind, params: vec![] });
     };
     while i < b.len() {
         let c = b[i];

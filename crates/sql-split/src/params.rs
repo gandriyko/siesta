@@ -1,0 +1,265 @@
+//! Query parameters `:name` and `:'name'` (psql's variables: `psql -v name=…` runs the same file),
+//! and their substitution as SQL literals.
+//!
+//! Substitution, not binding: everything after it — the safety checks, the confirmation, paging,
+//! history — sees plain SQL, exactly what the server runs. The literals don't depend on session
+//! settings, and the result is split again to prove a value added no code.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use crate::{Dialect, Severity, Statement, split_words};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    /// `:name` or `:'name'` in the source.
+    pub range: Range<usize>,
+    /// `:'name'`: always a string literal, also for a number.
+    pub quoted: bool,
+}
+
+pub(crate) enum Found {
+    Param(Param),
+    /// `:"name"`, psql's identifier form: its end.
+    Identifier(usize),
+}
+
+fn name_end(b: &[u8], i: usize) -> Option<usize> {
+    if !b.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+        return None;
+    }
+    Some(i + b[i..].iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).unwrap_or(b.len() - i))
+}
+
+/// The parameter at the `:` at `i`, if it is one. Stricter than psql: nothing glued to what is
+/// before or after it, so array slices (`a[lo:hi]`) and labels stay, and a literal put in its place
+/// can't merge into a neighbouring token.
+pub(crate) fn at(src: &str, i: usize) -> Option<Found> {
+    let b = src.as_bytes();
+    let glued = |c: u8| c.is_ascii_alphanumeric() || c >= 0x80 || matches!(c, b'_' | b'\'' | b'"' | b'`' | b'$');
+    if i > 0 && (glued(b[i - 1]) || matches!(b[i - 1], b'&' | b'\\' | b')' | b']' | b':')) {
+        return None;
+    }
+    let quote = b.get(i + 1).copied().filter(|c| matches!(c, b'\'' | b'"'));
+    let start = i + 1 + usize::from(quote.is_some());
+    let mut end = name_end(b, start)?;
+    let name = &src[start..end];
+    if let Some(q) = quote {
+        if b.get(end) != Some(&q) {
+            return None;
+        }
+        end += 1;
+    }
+    if b.get(end).is_some_and(|&c| glued(c)) {
+        return None;
+    }
+    Some(if quote == Some(b'"') { Found::Identifier(end) } else { Found::Param(Param { name: name.into(), range: i..end, quoted: quote.is_some() }) })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindError {
+    /// Parameters without a value, each once, in order of appearance.
+    Missing(Vec<String>),
+    /// With the values in, the statement would no longer read as written.
+    Structure,
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BindError::Missing(n) => write!(f, "no value for the parameter{} {}", if n.len() == 1 { "" } else { "s" }, n.join(", ")),
+            BindError::Structure => f.write_str("a parameter value changes the statement's structure"),
+        }
+    }
+}
+
+/// One statement's text with the values in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    pub text: String,
+    /// (placeholder in the template, literal in `text`), both relative to the statement.
+    map: Vec<(Range<usize>, Range<usize>)>,
+}
+
+impl Bound {
+    /// The byte offset in the template that matches offset `at` of `text`; inside a value: its
+    /// placeholder.
+    pub fn to_template(&self, at: usize) -> usize {
+        let mut shifted = at;
+        for (t, b) in &self.map {
+            if at < b.start {
+                break;
+            }
+            if at < b.end {
+                return t.start;
+            }
+            shifted = at - b.end + t.end;
+        }
+        shifted
+    }
+}
+
+/// The distinct parameter names of `statements`, in order of appearance.
+pub fn param_names<'a>(statements: impl IntoIterator<Item = &'a Statement>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for p in statements.into_iter().flat_map(|s| &s.params) {
+        if !out.contains(&p.name) {
+            out.push(p.name.clone());
+        }
+    }
+    out
+}
+
+/// A number written bare for `:name` (MySQL's `LIMIT :n` takes no string). Unsigned only: `-:n`
+/// with `-5` would start a comment.
+fn number(v: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    v.split_once('.').map_or_else(|| digits(v), |(a, b)| digits(a) && digits(b))
+}
+
+/// `value` as a literal, and the unquoted words that literal holds.
+fn literal(value: &str, quoted: bool, dialect: Dialect) -> (String, &'static [&'static str]) {
+    if !quoted && number(value) {
+        return (value.into(), &[]);
+    }
+    if !value.contains('\\') {
+        return (format!("'{}'", value.replace('\'', "''")), &[]);
+    }
+    // With a backslash a quoted string reads differently by `standard_conforming_strings` /
+    // `NO_BACKSLASH_ESCAPES`: use forms that don't.
+    if dialect == Dialect::MySql {
+        let hex: String = value.bytes().map(|c| format!("{c:02x}")).collect();
+        return (format!("_utf8mb4 X'{hex}'"), &["_utf8mb4", "X"]);
+    }
+    let tag = (0..)
+        .map(|n| format!("$siesta_{n}$"))
+        // The first place the tag appears must be its own, after the whole value.
+        .find(|t| format!("{value}{t}").find(t.as_str()) == Some(value.len()))
+        .expect("some tag is not in the value");
+    (format!("{tag}{value}{tag}"), &[])
+}
+
+/// Statement `st` of `src` with `values` in place of its parameters. A statement without
+/// parameters comes back as written.
+pub fn bind(src: &str, st: &Statement, dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
+    let template = st.text(src);
+    if st.params.is_empty() {
+        return Ok(Bound { text: template.into(), map: vec![] });
+    }
+    let mut missing = param_names([st]);
+    missing.retain(|n| !values.contains_key(n));
+    if !missing.is_empty() {
+        return Err(BindError::Missing(missing));
+    }
+    let (mut text, mut map, mut inserted, mut from) = (String::new(), vec![], vec![], 0);
+    for p in &st.params {
+        let t = p.range.start - st.range.start..p.range.end - st.range.start;
+        text.push_str(&template[from..t.start]);
+        let (lit, words) = literal(&values[&p.name], p.quoted, dialect);
+        let at = text.len()..text.len() + lit.len();
+        text.push_str(&lit);
+        from = t.end;
+        inserted.push((at.clone(), words));
+        map.push((t, at));
+    }
+    text.push_str(&template[from..]);
+
+    let (before_file, before) = split_words(template, dialect, true);
+    let (file, after) = split_words(&text, dialect, true);
+    let [st_after] = file.statements.as_slice() else { return Err(BindError::Structure) };
+    let errors = file.diagnostics.iter().any(|d| d.severity == Severity::Error);
+    if errors || st_after.range != (0..text.len()) || !st_after.params.is_empty() || Some(st_after.kind) != before_file.statements.first().map(|s| s.kind) {
+        return Err(BindError::Structure);
+    }
+    // Words are slices of `text`: their offsets come from the pointers.
+    let off = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
+    let (mut outside, mut within) = (vec![], vec![vec![]; inserted.len()]);
+    for &(depth, w) in after.iter().flatten() {
+        match inserted.iter().position(|(r, _)| r.contains(&off(w))) {
+            Some(i) => within[i].push(w),
+            None => outside.push((depth, w)),
+        }
+    }
+    let same = outside == before.concat() && within.iter().zip(&inserted).all(|(found, (_, want))| found.as_slice() == *want);
+    if same { Ok(Bound { text, map }) } else { Err(BindError::Structure) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::split;
+    use Dialect::{MySql as MY, Postgres as PG};
+
+    fn found(src: &str, d: Dialect) -> Vec<(String, bool)> {
+        split(src, d).statements.iter().flat_map(|s| &s.params).map(|p| (p.name.clone(), p.quoted)).collect()
+    }
+
+    #[test]
+    fn detects_parameters() {
+        let p = |n: &str| (n.to_string(), false);
+        let q = |n: &str| (n.to_string(), true);
+        for (sql, d, want) in [
+            ("SELECT * FROM t WHERE a = :a AND b = :'b_2'", PG, vec![p("a"), q("b_2")]),
+            ("SELECT :x::int, (:y), f(1,:z) LIMIT :n", PG, vec![p("x"), p("y"), p("z"), p("n")]),
+            ("SELECT * FROM t WHERE a IN (:a,:b)\r\n", MY, vec![p("a"), p("b")]),
+            ("SELECT a[:n] FROM t", PG, vec![p("n")]),
+            ("SELECT x::int, a[1:n], a[lo:hi], a[f(x):n], a[1:2], ab:x, U&:x", PG, vec![]),
+            ("SELECT ':a', \":b\", E'\\':c', $$ :d $$, $t$ :e $t$ -- :f\n/* :g */", PG, vec![]),
+            ("SELECT ':a', \":b\", `:c`, @x := 1 # :d\n-- :e", MY, vec![]),
+            ("SELECT :1, : a, :é, :a$x, :'a b', :a'x'", PG, vec![]),
+            ("DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT :a; END //", MY, vec![]),
+        ] {
+            assert_eq!(found(sql, d), want, "{sql}");
+        }
+        let f = split("SELECT * FROM :\"t\"", PG);
+        assert!(f.statements[0].params.is_empty() && f.diagnostics.iter().any(|d| d.severity == Severity::Error && d.message.contains(":\"t\"")), "{f:?}");
+        // A parameter name is not a word of the statement.
+        assert_eq!(split("SELECT :into", PG).statements[0].kind, crate::Kind::Query);
+    }
+
+    fn bound(sql: &str, d: Dialect, values: &[(&str, &str)]) -> Result<String, BindError> {
+        let values = values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        bind(sql, &split(sql, d).statements[0], d, &values).map(|b| b.text)
+    }
+
+    #[test]
+    fn binds_literals() {
+        assert_eq!(bound("SELECT :a, :'a', :b", PG, &[("a", "5"), ("b", "x")]).unwrap(), "SELECT 5, '5', 'x'");
+        assert_eq!(bound("SELECT :a, :b, :c, :d", PG, &[("a", "-5"), ("b", "1.5"), ("c", "1."), ("d", "")]).unwrap(), "SELECT '-5', 1.5, '1.', ''");
+        assert_eq!(bound("SELECT :a, :b", PG, &[("b", "1")]), Err(BindError::Missing(vec!["a".into()])));
+        assert_eq!(bound("SELECT 1", PG, &[]).unwrap(), "SELECT 1");
+        assert_eq!(bound("SELECT :a", PG, &[("a", "it's")]).unwrap(), "SELECT 'it''s'");
+        assert_eq!(bound("SELECT :a", PG, &[("a", r"a\b")]).unwrap(), r"SELECT $siesta_0$a\b$siesta_0$");
+        assert_eq!(bound("SELECT :a", PG, &[("a", r"\$siesta_0$")]).unwrap(), r"SELECT $siesta_1$\$siesta_0$$siesta_1$");
+        assert_eq!(bound("SELECT :a", PG, &[("a", r"\$siesta_0")]).unwrap(), r"SELECT $siesta_1$\$siesta_0$siesta_1$");
+        assert_eq!(bound("SELECT :a", MY, &[("a", r"a\'")]).unwrap(), "SELECT _utf8mb4 X'615c27'");
+    }
+
+    #[test]
+    fn hostile_values_stay_one_literal() {
+        let values = ["'; DROP TABLE t; --", "\\'; DROP TABLE t; --", "$$; DELETE FROM t", "*/ x /*", "a\n-- b\r;", "с\\", "\"`", "$siesta_0$ x \\"];
+        for d in [PG, MY] {
+            for v in values {
+                for sql in ["SELECT * FROM t WHERE a = :a AND b = 1", "DELETE FROM t WHERE a = :'a'"] {
+                    let text = bound(sql, d, &[("a", v)]).unwrap_or_else(|e| panic!("{v:?} {d:?}: {e}"));
+                    let file = split(&text, d);
+                    assert_eq!(file.statements.len(), 1, "{text}");
+                    assert!(!crate::is_destructive(&text, d), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maps_positions_back() {
+        let sql = "SELECT :a, nope, :b";
+        let values = [("a".to_string(), "long value".to_string()), ("b".to_string(), "1".to_string())].into();
+        let b = bind(sql, &split(sql, PG).statements[0], PG, &values).unwrap();
+        assert_eq!(b.text, "SELECT 'long value', nope, 1");
+        assert_eq!(b.to_template(0), 0);
+        assert_eq!(b.to_template(10), 7);
+        assert_eq!(b.to_template(b.text.find("nope").unwrap()), sql.find("nope").unwrap());
+        assert_eq!(b.to_template(b.text.len()), sql.len());
+    }
+}

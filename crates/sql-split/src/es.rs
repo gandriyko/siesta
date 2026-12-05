@@ -182,7 +182,7 @@ pub(crate) fn split(src: &str) -> SqlFile {
             let text = &src[start..end];
             let (first, _) = text.split_once('\n').unwrap_or((text, ""));
             let (m, path) = request_line(first).unwrap_or(("", ""));
-            out.statements.push(Statement { range: start..end, line, name: p.name, page_size: p.page_size, confirm: p.confirm, kind: classify(m, path) });
+            out.statements.push(Statement { range: start..end, line, name: p.name, page_size: p.page_size, confirm: p.confirm, kind: classify(m, path), params: vec![] });
             if let Some(r) = request(text) {
                 let segs = segments(&r.path);
                 let all = segs.contains(&"_delete_by_query") && (r.body.is_empty() || r.body.contains("match_all"));
