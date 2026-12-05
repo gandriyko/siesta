@@ -59,8 +59,7 @@ pub(crate) fn render_table(cols: &[String], rows: &[Vec<String>]) -> String {
 
 /// RFC 4180: fields with `,` `"` or a line break are quoted.
 pub(crate) fn render_csv(cols: &[String], rows: &[Vec<String>]) -> String {
-    let field = |s: &str| if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
-    let line = |r: &[String]| r.iter().map(|c| field(c)).collect::<Vec<_>>().join(",");
+    let line = |r: &[String]| r.iter().map(|c| db_exec::csv_field(c)).collect::<Vec<_>>().join(",");
     std::iter::once(line(cols)).chain(rows.iter().map(|r| line(r))).collect::<Vec<_>>().join("\n")
 }
 

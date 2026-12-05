@@ -8,6 +8,7 @@
 //! `NOTICE`s are not reachable (sqlx only logs them), so `notices` stays empty for Postgres.
 
 mod es;
+mod export;
 pub mod history;
 mod mongo;
 mod schema;
@@ -34,6 +35,7 @@ use sqlx::{AssertSqlSafe, SqlSafeStr as _, Column as _, ConnectOptions as _, Con
 pub use schema::{ColumnInfo, Index, Schema, is_system_database, SchemaNode, Table, TableKind};
 pub use source::{Source, SourceTable};
 pub use value::Value;
+pub use export::{ExportError, ExportFormat, PartFile, Writer, csv_field};
 pub use wrap::{Cond, Op, Page, parse_filter, quote_ident, strip, wrap};
 
 /// Default for [`Session::max_rows`].
