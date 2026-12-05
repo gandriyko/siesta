@@ -330,7 +330,7 @@ fn tools() -> Value {
                    "max_rows": json!({"type": "integer", "description": "Rows per statement (default 100; 0 = the results.max_rows cap)"})}),
             &[], false),
         tool("export", "Save every row of one read (SELECT, or a MongoDB find / aggregate) as a new file in the user's ~/Downloads; the rows are not returned, only the path and their count. \
-            Existing files are never overwritten; at most 1 GiB. Give `sql` (with `connection`) or a `file` with an optional `statement`. Writes to the database are refused.",
+            Existing files are never overwritten; at most 1 GiB. Give `sql` (with `connection`) or a `file` with an optional `statement`. Only reads are accepted; functions called inside a read still run.",
             json!({"file_name": s("Name only, ending in .csv, .json or .jsonl (MongoDB: .json / .jsonl); no folders"),
                    "sql": s("One statement"), "file": s("A .sql / .mongodb.js file instead of `sql`"), "statement": s("`@name`, `:LINE` or `#N` of `file`; needed when it holds several"),
                    "params": json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}, "description": "SQL only: values of `:name` parameters"}),

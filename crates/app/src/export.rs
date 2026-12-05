@@ -162,7 +162,7 @@ impl Siesta {
                     params: done.bound.as_ref().map(|b| b.shown.clone()).unwrap_or_default(),
                     duration_ms: started.elapsed().as_millis() as u64,
                     rows: result.as_ref().ok().copied(),
-                    error: result.as_ref().err().cloned(),
+                    error: result.as_ref().err().map(|e| done.bound.as_ref().map_or_else(|| e.clone(), |b| b.sql.scrub(e))),
                     export: Some(format!("{} → {}", format.name(), target.display())),
                     ..Default::default()
                 };

@@ -29,7 +29,7 @@ Open tabs and cursors come back on the next launch.
 - <kbd>⌘</kbd> <kbd>Enter</kbd> runs the statement under the cursor, or the selection.
 - A file runs on the connection its `-- @connection NAME` line names. The connection picker writes that line for you. See [Connections](connections.md).
 - Errors from the server are underlined at their position.
-- A statement with [query parameters](cli.md#query-parameters) (`:name`) asks for their values before it runs. The dialog starts with the values last used in that file (until the app quits; names like `password` or `token` are masked and not kept).
+- A statement with [query parameters](cli.md#query-parameters) (`:name`) asks for their values before it runs. The dialog starts with the values last used in that file (until the app quits; names like `password` or `token` are masked and not kept; History hides them too, but the confirmation dialog and the Query tab show the SQL that runs, values included).
 
 ## Results
 

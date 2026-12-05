@@ -734,7 +734,7 @@ impl Siesta {
                     duration_ms: r.as_ref().map_or(0, |o| o.duration.as_millis() as u64),
                     rows: r.as_ref().ok().filter(|o| o.rows_affected.is_none()).map(|o| o.rows.len() as u64),
                     affected: r.as_ref().ok().and_then(|o| o.rows_affected),
-                    error: r.as_ref().err().map(|e| e.to_string()),
+                    error: r.as_ref().err().map(|e| stmt.bound.as_ref().map_or_else(|| e.to_string(), |b| b.sql.scrub(&e.to_string()))),
                     ..Default::default()
                 });
             }

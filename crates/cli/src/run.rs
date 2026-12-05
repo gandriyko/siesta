@@ -409,8 +409,8 @@ fn signals(rt: &tokio::runtime::Runtime) -> Signals {
 }
 
 /// Runs `f`; a signal cancels its statement (setting `stopped`) and waits for it to end. A second
-/// signal exits at once.
-async fn cancellable<T>(f: impl Future<Output = T>, cancel: &db_exec::CancelHandle, signals: &mut Signals, stopped: &mut bool) -> T {
+/// signal exits at once, removing the unfinished file `part`.
+async fn cancellable<T>(f: impl Future<Output = T>, cancel: &db_exec::CancelHandle, signals: &mut Signals, stopped: &mut bool, part: Option<&Path>) -> T {
     tokio::pin!(f);
     tokio::select! {
         r = &mut f => return r,
@@ -421,7 +421,13 @@ async fn cancellable<T>(f: impl Future<Output = T>, cancel: &db_exec::CancelHand
         let _ = cancel.cancel().await;
         tokio::select! {
             r = &mut f => return r,
-            _ = stop_signal(signals) => std::process::exit(130),
+            _ = stop_signal(signals) => {
+                // `exit` runs no destructors.
+                if let Some(p) = part {
+                    let _ = std::fs::remove_file(p);
+                }
+                std::process::exit(130)
+            }
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
@@ -456,7 +462,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.bound.template.clone(), params: j.params.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
-        let result = rt.block_on(cancellable(session.run(&j.text, j.kind, &page), &cancel, &mut signals, &mut stopped));
+        let result = rt.block_on(cancellable(session.run(&j.text, j.kind, &page), &cancel, &mut signals, &mut stopped, None));
         // An error position counts in the text that ran: give it in the text as written.
         let result = result.map_err(|mut e| {
             e.position = e.position.map(|p| j.bound.position(p));
@@ -477,7 +483,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
                 duration_ms: result.as_ref().map_or(0, |o| o.duration.as_millis() as u64),
                 rows: result.as_ref().ok().filter(|o| o.rows_affected.is_none()).map(|o| o.rows.len() as u64),
                 affected: result.as_ref().ok().and_then(|o| o.rows_affected),
-                error: result.as_ref().err().map(|e| e.to_string()),
+                error: result.as_ref().err().map(|e| j.bound.scrub(&e.to_string())),
                 ..Default::default()
             };
             if let Err(e) = h.record(&history_file, entry) {
@@ -622,7 +628,9 @@ const MAX_DOWNLOAD: u64 = 1 << 30;
 /// `~/Downloads`. The MCP tool relies on these limits.
 fn download_target(name: &str) -> Result<(PathBuf, ExportFormat), CliError> {
     let bad = |m: &str| CliError::new("bad_file_name", format!("'{name}': {m}"), 3);
-    if name.is_empty() || name.len() > 200 || name.starts_with('.') || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+    // Invisible format characters can make a name read as another one (U+202E shows `.csv` as `.html`).
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    if name.is_empty() || name.len() > 200 || name.starts_with('.') || name.contains(['/', '\\']) || name.chars().any(hidden) {
         return Err(bad("give a plain file name: no folders, no leading dot"));
     }
     let format = ExportFormat::of(Path::new(name)).ok_or_else(|| bad("the name ends in .csv, .json or .jsonl"))?;
@@ -690,6 +698,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     let mut part = download.as_ref().map(|(target, _)| {
         std::fs::create_dir_all(target.parent().unwrap_or(Path::new("."))).and_then(|()| PartFile::create(target, MAX_DOWNLOAD)).map_err(|e| file_error(target, e))
     }).transpose()?;
+    let part_path = part.as_ref().map(|p| p.path().to_path_buf());
     let rt = runtime();
     let mut session = crate::connect(&rt, &env, &conn)?;
     let history = history(&env);
@@ -707,7 +716,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     let mut writer = Writer::new(sink, format);
     let progress = std::sync::atomic::AtomicU64::new(0);
     let page = Page::default();
-    let result = rt.block_on(cancellable(session.export(&job.text, job.kind, &page, &mut writer, &progress), &cancel, &mut signals, &mut false));
+    let result = rt.block_on(cancellable(session.export(&job.text, job.kind, &page, &mut writer, &progress), &cancel, &mut signals, &mut false, part_path.as_deref()));
     let result = result.and_then(|()| writer.finish().map(|(sink, rows)| { drop(sink); rows }).map_err(ExportError::from));
     // The reader went away (`| head`): not a failure.
     if download.is_none()
@@ -728,7 +737,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
         _ => Ok(rows),
     });
     if let Some(h) = &history {
-        let entry = db_exec::history::Entry { duration_ms: started.elapsed().as_millis() as u64, rows: result.as_ref().ok().copied(), error: result.as_ref().err().map(|e| e.message.clone()), ..entry };
+        let entry = db_exec::history::Entry { duration_ms: started.elapsed().as_millis() as u64, rows: result.as_ref().ok().copied(), error: result.as_ref().err().map(|e| job.bound.scrub(&e.message)), ..entry };
         if let Err(e) = h.record(&history_file, entry) {
             eprintln!("{} history: {e}", paint("warning:", YELLOW, true));
         }

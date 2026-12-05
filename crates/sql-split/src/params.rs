@@ -82,9 +82,16 @@ pub struct Bound {
     pub template: String,
     /// (placeholder in the template, literal in `text`), both relative to the statement.
     map: Vec<(Range<usize>, Range<usize>)>,
+    /// The values of secret-named parameters.
+    secrets: Vec<String>,
 }
 
 impl Bound {
+    /// `text` (a server error that may quote a value) with the secret values as `••••`.
+    pub fn scrub(&self, text: &str) -> String {
+        self.secrets.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), "••••"))
+    }
+
     /// A server error's 1-based character position in `text`, as one in `template`.
     pub fn position(&self, at: usize) -> usize {
         let byte = self.text.char_indices().nth(at.saturating_sub(1)).map_or(self.text.len(), |(i, _)| i);
@@ -170,7 +177,7 @@ pub fn bind(src: &str, st: &Statement, dialect: Dialect, values: &BTreeMap<Strin
 /// [`bind`] for one statement's text with the ranges of its `params` relative to it.
 pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
     if params.is_empty() {
-        return Ok(Bound { text: template.into(), template: template.into(), map: vec![] });
+        return Ok(Bound { text: template.into(), template: template.into(), map: vec![], secrets: vec![] });
     }
     let mut missing: Vec<String> = vec![];
     for p in params {
@@ -211,7 +218,10 @@ pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BT
         }
     }
     let same = outside == before.concat() && within.iter().zip(&inserted).all(|(found, (_, want))| found.as_slice() == *want);
-    if same { Ok(Bound { template: template.into(), text, map }) } else { Err(BindError::Structure) }
+    let mut secrets: Vec<String> = params.iter().filter(|p| is_secret_param(&p.name)).filter_map(|p| values.get(&p.name)).filter(|v| !v.is_empty()).cloned().collect();
+    // Longest first: one secret may be part of another.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    if same { Ok(Bound { template: template.into(), text, map, secrets }) } else { Err(BindError::Structure) }
 }
 
 #[cfg(test)]
@@ -291,5 +301,14 @@ mod tests {
         assert_eq!(b.to_template(b.text.find("nope").unwrap()), sql.find("nope").unwrap());
         assert_eq!(b.to_template(b.text.len()), sql.len());
         assert_eq!(b.position(b.text.find("nope").unwrap() + 1), sql.find("nope").unwrap() + 1);
+    }
+
+    #[test]
+    fn an_error_text_loses_secret_values() {
+        let src = "SELECT :api_token, :name";
+        let st = &crate::split(src, Dialect::Postgres).statements[0];
+        let values = BTreeMap::from([("api_token".to_string(), "hunter2".to_string()), ("name".to_string(), "bob".to_string())]);
+        let bound = bind(src, st, Dialect::Postgres, &values).unwrap();
+        assert_eq!(bound.scrub("invalid input: \"hunter2\" near bob"), "invalid input: \"••••\" near bob");
     }
 }

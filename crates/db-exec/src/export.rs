@@ -172,6 +172,11 @@ impl PartFile {
         Ok(PartFile { part, target: target.to_path_buf(), out: Some(BufWriter::new(file)), left: max_bytes })
     }
 
+    /// The temporary file being written.
+    pub fn path(&self) -> &Path {
+        &self.part
+    }
+
     /// Moves the finished file to its name. Without `overwrite` an existing file (or link) there
     /// is an `AlreadyExists` error, decided atomically by the file system.
     pub fn publish(mut self, overwrite: bool) -> io::Result<()> {
