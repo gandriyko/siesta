@@ -25,11 +25,42 @@ Write a statement, press <kbd>⌘</kbd> <kbd>Enter</kbd>, read the result. No pr
 
 ## Why Siesta
 
+- 🤖 **Ready for AI agents.** [Connect Claude Code or Codex through MCP](#connect-ai-agents-mcp). The same files run in the app, a terminal and CI.
 - 📄 **Files are the source of truth.** A `.sql` file runs unchanged in `psql` and `mysql`. Commit, diff and review it like code.
 - ⚡ **Native and fast.** Rust and [GPUI](https://www.gpui.rs), the UI framework behind Zed. One small binary, no Electron.
 - 🛡️ **Safe around production.** A *production* connection asks before every write. A *read-only* one refuses writes.
-- 🧰 **App, CLI and AI agents.** The same files run in the app, a terminal, CI or an agent through MCP.
 - 🔐 **No plain-text passwords.** Encrypted with a local key, never sent anywhere.
+
+## Install
+
+Siesta targets **macOS**. You need a recent stable Rust toolchain (edition 2024).
+
+```sh
+git clone git@github.com:gandriyko/siesta.git
+cd siesta
+scripts/bundle-macos.sh --install    # Siesta.app in /Applications
+cargo install --path crates/app      # the siesta binary (app + CLI) on PATH
+```
+
+## Connect AI agents (MCP)
+
+MCP is the recommended way to give an agent your databases. `siesta mcp` is a stdio server; register it once, after [Install](#install).
+
+**Claude Code**
+
+```sh
+claude mcp add -s user siesta -- siesta mcp
+claude mcp get siesta     # should say Connected
+```
+
+**Codex**
+
+```sh
+codex mcp add siesta -- siesta mcp
+codex mcp get siesta      # shows the saved command
+```
+
+Start a new agent session to get the tools. The agent can't confirm anything, and on `prod` and `read_only` connections it only reads: see [AI agents](docs/ai-agents.md).
 
 ## Quick start
 
@@ -55,17 +86,6 @@ The same file runs from a terminal:
 siesta run reports.sql users_by_day
 ```
 
-## Install
-
-Siesta targets **macOS**. You need a recent stable Rust toolchain (edition 2024).
-
-```sh
-git clone git@github.com:gandriyko/siesta.git
-cd siesta
-scripts/bundle-macos.sh --install    # Siesta.app in /Applications
-cargo install --path crates/app      # the siesta binary (app + CLI) on PATH
-```
-
 ## Documentation
 
 | Page | What's inside |
@@ -75,7 +95,7 @@ cargo install --path crates/app      # the siesta binary (app + CLI) on PATH
 | [Elasticsearch](docs/elasticsearch.md) | `.es` files in the Kibana console format |
 | [MongoDB](docs/mongodb.md) | `.mongodb.js` files with mongosh calls |
 | [CLI](docs/cli.md) | Commands, flags, output formats, exit codes |
-| [AI agents](docs/ai-agents.md) | The agent skill, the MCP server, what an agent may run |
+| [AI agents](docs/ai-agents.md) | The MCP server, the agent skill, what an agent may run |
 | [Where files live](docs/files.md) | `~/.config/siesta` and `~/.siesta` |
 | [Development](docs/development.md) | Crates, tests, build, design |
 

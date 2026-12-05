@@ -2,13 +2,7 @@
 
 # AI agents
 
-Siesta gives coding agents two ways in: a skill that teaches the CLI, and an MCP server.
-
-## Skill
-
-[`skills/siesta/SKILL.md`](../skills/siesta/SKILL.md) teaches an agent (Claude Code, Codex and others that read Agent Skills) to explore a schema and run queries through the CLI.
-
-Copy the folder into the agent's skills directory, for example `~/.claude/skills/siesta`.
+Siesta gives coding agents two ways in: an MCP server (recommended) and a skill that teaches the CLI.
 
 ## MCP server
 
@@ -23,19 +17,39 @@ Copy the folder into the agent's skills directory, for example `~/.claude/skills
 
 Each tool runs the CLI command with JSON output, so the results, masking and exit codes are the same. Nothing opens on screen.
 
-### Set up in Claude Code
+Install the binary first:
 
 ```sh
 cargo install --path crates/app          # puts `siesta` on PATH
+```
+
+### Set up in Claude Code
+
+```sh
 claude mcp add -s user siesta -- siesta mcp
 claude mcp get siesta                    # should say Connected
 ```
 
 `-s user` makes the server available in every project. The tools appear in a new session.
 
+### Set up in Codex
+
+```sh
+codex mcp add siesta -- siesta mcp
+codex mcp get siesta                     # shows the saved command
+```
+
+Codex keeps the server in `~/.codex/config.toml`. The tools appear in a new session.
+
+## Skill
+
+[`skills/siesta/SKILL.md`](../skills/siesta/SKILL.md) teaches an agent (Claude Code, Codex and others that read Agent Skills) to explore a schema and run queries through the CLI.
+
+Copy the folder into the agent's skills directory, for example `~/.claude/skills/siesta`.
+
 ## What an agent may run
 
-An agent never skips a confirmation. Siesta refuses these before anything runs (exit `4`); the user runs them. The same rules apply to the CLI run from a Claude Code shell (`CLAUDECODE` set): `--yes` and prompts count for nothing there.
+An agent never skips a confirmation. Siesta refuses these before anything runs (exit `4`); the user runs them. The same rules apply to the CLI run from a Claude Code shell (`CLAUDECODE` set): `--yes` and prompts count for nothing there. Siesta does not detect other agents' shells, Codex included, so connect them through MCP.
 
 | Connection | The agent runs |
 |---|---|
