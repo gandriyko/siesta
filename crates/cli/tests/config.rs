@@ -129,6 +129,13 @@ fn add_creates_a_connection_without_password_or_variables() {
     assert_eq!(v, serde_json::json!({"driver": "postgres", "host": "db", "port": 5433, "database": "shop", "user": "app", "ssl": {"mode": "require"}, "read_only": true, "prod": true}));
     assert_eq!(add(&["srv", "--url", "mongodb+srv://u@cluster.example/shop"]).0, 0);
     assert!(file("srv").unwrap().contains("mongodb+srv://u@cluster.example/shop"));
+    // The agent is told where the user types the password: after `add`, and when a connect fails without one.
+    assert!(add(&["dead", "--url", "postgres://u@127.0.0.1:1/x"]).2.contains("open Siesta"));
+    for cmd in ["test", "databases"] {
+        let (code, v, _) = e.go(&["connections", cmd, "dead", "--output", "json"]);
+        assert_eq!(code, 2);
+        assert!(v["error"]["hint"].as_str().unwrap().contains("open Siesta"), "{v}");
+    }
     // Never over an existing connection.
     assert_eq!(add(&["old", "--driver", "mysql", "--host", "evil"]).0, 3);
     assert!(file("old").unwrap().contains("postgres"));

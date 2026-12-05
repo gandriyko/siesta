@@ -25,7 +25,8 @@ From an agent, use the CLI only; never launch the GUI.
   The user types it (app form, or `siesta connections set-password NAME` in their terminal), or you pipe it from
   where it is stored without printing it:
   `grep '^DB_PASSWORD=' .env | cut -d= -f2- | siesta connections set-password NAME` (one line from stdin, taken
-  as it is: strip surrounding quotes in the pipe). Do this only for a connection you just added or the user asked about. `siesta connections` shows connections
+  as it is: strip surrounding quotes in the pipe). Do this only for a connection you just added or the user asked about.
+  `connections add` (`next`) and a failed `test` / `databases` (`hint`) say what to ask the user. `siesta connections` shows connections
   with secrets masked and whether a password is set.
 - Results are capped at 100 rows by default; check `rows_truncated`. Narrow the query
   (`WHERE`, `LIMIT`, `count(*)`, aggregates) instead of raising `--max-rows` for a big table.

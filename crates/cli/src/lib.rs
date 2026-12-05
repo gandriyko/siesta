@@ -188,6 +188,19 @@ fn dispatch(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
     }
 }
 
+/// What to tell the user about a password; an agent reads it in `add` and in a failed `test` / `databases`.
+fn password_advice(name: &str) -> String {
+    format!("If the server needs a password, ask the user to open Siesta, right-click the connection '{name}' under CONNECTIONS, choose Edit… and type it (or run `siesta connections set-password {name}` in their terminal).")
+}
+
+/// Adds [`password_advice`] to a failed connect when a password may be the reason: none is stored,
+/// or the server's message is about authentication.
+fn with_password_advice(e: CliError, conn: &db_conn::Connection) -> CliError {
+    let m = e.message.to_lowercase();
+    let auth = ["password", "authenticat", "access denied", "unauthorized", "401"].iter().any(|w| m.contains(w));
+    if e.code == "connection_failed" && (auth || !conn.has_password()) { e.hint(password_advice(&conn.name)) } else { e }
+}
+
 /// `connections add`: writes a new connection file. It takes no password (an argument is visible to
 /// whoever builds the command, an agent included) and no `${env:…}`: loading would put the variable's
 /// value into a field, and so send it to whatever host the same call names.
@@ -236,9 +249,9 @@ fn add_connection(a: AddArgs, config: Option<&Path>, keys: Option<&Path>, format
     let (Some(dir), Some(keys)) = (config, keys) else { return Err(CliError::new("io_error", "no home directory", 3)) };
     db_conn::save(dir, keys, &form, None).map_err(|e| CliError::new("connection_not_saved", e, 3))?;
     if format.human() {
-        put(out, format!("Added '{}'. If it needs a password: siesta connections set-password {}", a.name, a.name));
+        put(out, format!("Added '{}'. {}", a.name, password_advice(&a.name)));
     } else {
-        put(out, json!({ "connection": a.name, "ok": true, "password": "none", "ignored_url_parameters": parsed.ignored }).to_string());
+        put(out, json!({ "connection": a.name, "ok": true, "password": "none", "ignored_url_parameters": parsed.ignored, "next": password_advice(&a.name) }).to_string());
     }
     Ok(0)
 }
@@ -404,7 +417,8 @@ fn connections(format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
 fn test_connection(name: &str, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
     let env = Env::load();
     let started = std::time::Instant::now();
-    let (rt, mut s, conn) = open_session(&env, name, None)?;
+    let picked = env.pick(name)?;
+    let (rt, mut s, conn) = open_session(&env, name, None).map_err(|e| with_password_advice(e, &picked))?;
     let (query, kind) = match conn.driver {
         db_conn::Driver::Elastic => ("GET /", Kind::Read),
         db_conn::Driver::Mongo => ("db.version()", Kind::Read),
@@ -433,7 +447,7 @@ fn databases(name: &str, format: Format, out: &mut dyn Write) -> Result<u8, CliE
     let env = Env::load();
     let conn = env.pick(name)?;
     let rt = runtime();
-    let names = rt.block_on(db_exec::list_databases(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| CliError::new("connection_failed", format!("connection '{name}': {e}"), 2))?;
+    let names = rt.block_on(db_exec::list_databases(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| with_password_advice(CliError::new("connection_failed", format!("connection '{name}': {e}"), 2), &conn))?;
     let rows: Vec<Value> = names.into_iter().map(|n| json!({ "name": n })).collect();
     emit_objects(out, format, &["name"], &rows);
     Ok(0)
