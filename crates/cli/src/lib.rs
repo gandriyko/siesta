@@ -82,6 +82,12 @@ struct SchemaArgs {
     /// Print the CREATE statement of the table instead of its columns
     #[arg(long)]
     ddl: bool,
+    /// Only the names of tables and views, without columns and indexes
+    #[arg(long, conflicts_with_all = ["table", "ddl"])]
+    names: bool,
+    /// Only tables and views whose name contains this text, case ignored (with a `.`: `schema.table`)
+    #[arg(long, conflicts_with = "table")]
+    filter: Option<String>,
     #[arg(long, value_enum)]
     output: Option<Format>,
 }
@@ -372,6 +378,48 @@ fn table_json(schema: &str, t: &Table) -> Value {
     v
 }
 
+/// Keeps the tables and views whose name contains `text`, case ignored; a `text` with a `.` is
+/// matched against `schema.table`. Schemas left empty go too.
+fn filter_schema(schema: &mut db_exec::Schema, text: &str) {
+    let needle = text.to_lowercase();
+    for n in &mut schema.schemas {
+        let prefix = if needle.contains('.') { format!("{}.", n.name) } else { String::new() };
+        n.tables.retain(|t| format!("{prefix}{}", t.name).to_lowercase().contains(&needle));
+    }
+    schema.schemas.retain(|n| !n.tables.is_empty());
+}
+
+/// The most names `schema --names` prints; past it `truncated` is set.
+const MAX_NAMES: usize = 1000;
+
+/// `schema --names`: `siesta.schema.names/v1` in JSON, one row per table or view otherwise.
+fn emit_names(out: &mut dyn Write, format: Format, connection: &str, schema: &db_exec::Schema) {
+    let total: usize = schema.schemas.iter().map(|n| n.tables.len()).sum();
+    let truncated = total > MAX_NAMES;
+    let mut left = MAX_NAMES;
+    let shown: Vec<(&str, Vec<&Table>)> = schema
+        .schemas
+        .iter()
+        .map(|n| {
+            let tables: Vec<&Table> = n.tables.iter().take(left).collect();
+            left -= tables.len();
+            (n.name.as_str(), tables)
+        })
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
+    if format == Format::Json {
+        let of = |t: &[&Table], kind: db_exec::TableKind| t.iter().filter(|t| t.kind == kind).map(|t| t.name.clone()).collect::<Vec<_>>();
+        let schemas: Vec<Value> = shown.iter().map(|(n, t)| json!({ "name": n, "tables": of(t, db_exec::TableKind::Table), "views": of(t, db_exec::TableKind::View) })).collect();
+        put(out, json!({ "schema": "siesta.schema.names/v1", "connection": connection, "schemas": schemas, "total": total, "truncated": truncated }).to_string());
+        return;
+    }
+    let rows: Vec<Value> = shown.iter().flat_map(|(n, tables)| tables.iter().map(move |t| json!({ "schema": n, "name": t.name, "kind": t.kind }))).collect();
+    emit_objects(out, format, &["schema", "name", "kind"], &rows);
+    if truncated {
+        eprintln!("{} {MAX_NAMES} of {total} names shown: narrow them with --filter", paint("warning:", output::YELLOW, true));
+    }
+}
+
 fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
     if a.ddl && a.table.is_none() {
         return Err(CliError::new("bad_argument", "--ddl needs a table", 3));
@@ -379,9 +427,16 @@ fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliE
     let env = Env::load();
     let name = env.resolve(a.conn.connection.as_deref(), None)?.name;
     let (rt, mut s, _) = open_session(&env, &name, a.conn.database.as_deref())?;
-    let schema = rt.block_on(s.schema()).map_err(|e| db_error(&e))?;
+    let mut schema = rt.block_on(s.schema()).map_err(|e| db_error(&e))?;
+    if let Some(text) = &a.filter {
+        filter_schema(&mut schema, text);
+    }
     let Some(want) = &a.table else {
         rt.block_on(s.close());
+        if a.names {
+            emit_names(out, format, &name, &schema);
+            return Ok(0);
+        }
         let tables: Vec<Value> = schema.schemas.iter().flat_map(|n| n.tables.iter().map(|t| table_json(&n.name, t))).collect();
         match format {
             Format::Json => put(out, json!({ "schema": "siesta.schema/v1", "connection": name, "schemas": schema.schemas }).to_string()),
@@ -463,6 +518,32 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "skills/siesta/SKILL.md misses: {missing:?}");
+    }
+
+    #[test]
+    fn schema_filter_and_names() {
+        let table = |name: &str, kind| Table { name: name.into(), kind, columns: vec![], indexes: vec![] };
+        let node = |name: &str, tables| db_exec::SchemaNode { name: name.into(), tables };
+        use db_exec::TableKind::{Table as T, View as V};
+        let all = db_exec::Schema { schemas: vec![node("app", vec![table("Orders", T), table("order_totals", V), table("users", T)]), node("audit", vec![table("log", T)])] };
+        let filtered = |text: &str| {
+            let mut s = all.clone();
+            filter_schema(&mut s, text);
+            let mut out = vec![];
+            emit_names(&mut out, Format::Json, "dev", &s);
+            serde_json::from_slice::<Value>(&out).unwrap()
+        };
+        let v = filtered("order");
+        assert_eq!(v["schemas"], json!([{ "name": "app", "tables": ["Orders"], "views": ["order_totals"] }]));
+        assert_eq!((v["total"].as_u64(), v["truncated"].as_bool()), (Some(2), Some(false)));
+        // A schema's own name matches only with a `.`.
+        assert_eq!(filtered("audit")["total"], 0);
+        assert_eq!(filtered("audit.")["total"], 1);
+        let many = db_exec::Schema { schemas: vec![node("a", (0..MAX_NAMES + 1).map(|i| table(&format!("t{i}"), T)).collect())] };
+        let mut out = vec![];
+        emit_names(&mut out, Format::Json, "dev", &many);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!((v["schemas"][0]["tables"].as_array().unwrap().len(), v["truncated"].as_bool()), (MAX_NAMES, Some(true)));
     }
 
     #[test]

@@ -101,7 +101,7 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
             "serverInfo": {"name": "siesta", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Query Postgres / MySQL databases, Elasticsearch clusters and MongoDB through Siesta connections. Start with \
                 `connections` (its `driver` tells SQL from `elasticsearch` and `mongodb`; `test_connection` and `databases` \
-                check one; the user creates and edits connections), then `schema` to see tables and columns (Elasticsearch: \
+                check one; the user creates and edits connections), then `schema` for the names of tables, and `schema` with `table` for its columns (Elasticsearch: \
                 indices and mapping fields; MongoDB: collections with fields sampled from documents) before writing a query. On an \
                 Elasticsearch connection `run_sql` takes Kibana console requests instead of SQL: a `METHOD /path` line, then a JSON body. \
                 On a MongoDB connection it takes mongosh calls: `db.<collection>.find({…}).sort({…})`, `aggregate([…])`, `updateOne(…)`, \
@@ -200,12 +200,23 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
         }
         "schema" => {
             v.push("schema".into());
-            v.extend(str_of("table"));
+            let table = str_of("table");
             conn(&mut v);
             if a.get("ddl").and_then(Value::as_bool) == Some(true) {
                 v.push("--ddl".into());
             }
+            // Without a table an agent gets names only: every column of every table is a lot of context.
+            if table.is_none() {
+                if a.get("detail").and_then(Value::as_bool) != Some(true) {
+                    v.push("--names".into());
+                }
+                opt(&mut v, "filter", "--filter");
+            }
             v.extend(json);
+            // After `--`, so a name starting with `-` stays a name.
+            if let Some(t) = table {
+                v.extend(["--".into(), t]);
+            }
         }
         "run_sql" => {
             match (str_of("sql"), str_of("file")) {
@@ -250,9 +261,12 @@ fn tools() -> Value {
         tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",
             json!({"path": s("File or directory (default: current directory)")}), &[], true),
-        tool("schema", "Tables and views with columns and indexes of a connection (Elasticsearch: indices with their mapping fields; MongoDB: collections with fields seen in sample documents); \
-            one table with `table`, its CREATE statement with `ddl` (Elasticsearch: `PUT /index` with the mapping; MongoDB: `db.createCollection` and `createIndex` calls).",
-            json!({"table": s("`table` or `schema.table`; none = every table and view"), "connection": connection, "database": database,
+        tool("schema", "Structure of a connection. Without `table`: only the names of tables and views (Elasticsearch: indices; MongoDB: collections); narrow them with `filter`. \
+            With `table`: its columns and indexes (Elasticsearch: mapping fields; MongoDB: fields seen in sample documents). `detail` gives columns of every listed table at once (use with `filter`). \
+            The CREATE statement of a table with `ddl` (Elasticsearch: `PUT /index` with the mapping; MongoDB: `db.createCollection` and `createIndex` calls).",
+            json!({"table": s("`table` or `schema.table`; none = the list of tables and views"), "connection": connection, "database": database,
+                   "filter": s("Without `table`: only names containing this text, case ignored (with a `.`: `schema.table`)"),
+                   "detail": json!({"type": "boolean", "description": "Without `table`: columns and indexes of every listed table"}),
                    "ddl": json!({"type": "boolean", "description": "Return the table's CREATE statement"})}), &[], true),
         tool("run_sql", "Run SQL (or Elasticsearch requests, or MongoDB calls) and return siesta.run/v1 JSON per statement (columns, rows, rows_truncated, rows_affected, duration_ms). \
             Give `sql` (with `connection`) or a `file` (with optional `statements`). On an Elasticsearch connection `sql` holds \
@@ -301,7 +315,10 @@ mod tests {
         assert_eq!(argv("run_sql", &json!({"sql": "x", "connection": "--yes"})).unwrap().0[2], "--connection=--yes");
         assert!(argv("run_sql", &json!({})).is_err());
         assert!(argv("run_sql", &json!({"sql": "x", "file": "a.sql"})).is_err());
-        assert_eq!(argv("schema", &json!({"table": "t", "ddl": true})).unwrap().0.join(" "), "schema t --ddl --output json");
+        let schema = |a: Value| argv("schema", &a).unwrap().0.join(" ");
+        assert_eq!(schema(json!({"table": "t", "ddl": true, "filter": "x"})), "schema --ddl --output json -- t");
+        assert_eq!(schema(json!({})), "schema --names --output json");
+        assert_eq!(schema(json!({"detail": true, "filter": "--ddl"})), "schema --filter=--ddl --output json");
     }
 
     #[test]

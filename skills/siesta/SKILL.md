@@ -62,6 +62,9 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
 
 - `-c`, `--connection NAME` — required.
 - `-d`, `--database NAME` — read the structure of that database instead of the connection's default.
+- `--names` — only the names of tables and views (`siesta.schema.names/v1`), at most 1000. Start with this on a big database.
+- `--filter TEXT` — only tables and views whose name contains the text, case ignored (with a `.`: `schema.table`);
+  without `--names` their columns and indexes.
 - `--ddl` — print the `CREATE TABLE` / `CREATE VIEW` text of the table (MySQL: `SHOW CREATE TABLE`;
   Postgres: assembled from the catalog, without storage options and ownership).
 
@@ -86,7 +89,7 @@ SIGINT (<kbd>Ctrl</kbd> <kbd>C</kbd>) or SIGTERM while a statement runs cancels 
 ### MCP server
 
 `siesta mcp` serves the commands as MCP tools over stdio, for clients without a shell:
-`connections`, `test_connection` and `databases` (`connection`), `schema` (`table`, `connection`, `database`, `ddl`), `list_statements` (`path`) and
+`connections`, `test_connection` and `databases` (`connection`), `schema` (`table`, `connection`, `database`, `ddl`, `filter`, `detail`; without `table` it returns names only unless `detail`), `list_statements` (`path`) and
 `run_sql` — `sql` (as `exec`) or `file` with `statements` (as `run`), plus `connection`, `database`,
 `max_rows`. On an Elasticsearch connection `run_sql`'s `sql` holds `.es` requests, on a MongoDB connection mongosh calls (see below). Each tool returns the command's JSON output; a non-zero exit code sets `isError` and is
 appended to the text. A cancelled tool call (the client's `notifications/cancelled`, e.g. <kbd>Esc</kbd>
@@ -142,6 +145,7 @@ directory the client starts the server in. Register it, for example in Claude Co
   Read `hint`: it names the fix, for example the available connections.
 
 `schema --output json`: `{"schema": "siesta.schema/v1", "connection", "schemas": [{"name", "tables": [{"name", "kind": "table"|"view", "columns": [{"name", "data_type", "nullable", "primary_key", "ordinal"}], "indexes": [{"name", "columns", "unique", "primary"}]}]}]}`.
+With `--names`: `{"schema": "siesta.schema.names/v1", "connection", "schemas": [{"name", "tables": [..names], "views": [..names]}], "total", "truncated"}`.
 With a table: `{"schema": "siesta.schema/v1", "connection", "table": {"schema", "name", "kind", "columns", "indexes", "ddl"?}}`.
 
 `csv` prints the header and rows of each result (NULL as an empty field), without summaries.
