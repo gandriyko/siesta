@@ -238,6 +238,24 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
                 }
                 _ => return Err("give exactly one of 'sql' or 'file'".into()),
             }
+            match a.get("params") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(o)) => {
+                    for (name, value) in o {
+                        let value = match value {
+                            Value::String(s) => s.clone(),
+                            Value::Number(_) | Value::Bool(_) => value.to_string(),
+                            _ => return Err(format!("parameter '{name}' must be a string, number or boolean")),
+                        };
+                        if !crate::run::is_param_name(name) {
+                            return Err(format!("'{name}' is not a parameter name (letters, digits and _)"));
+                        }
+                        // One argument: nothing in a value can become a flag.
+                        v.push(format!("--param={name}={value}"));
+                    }
+                }
+                Some(_) => return Err("'params' must be an object: {name: value}".into()),
+            }
             conn(&mut v);
             opt(&mut v, "max_rows", "--max-rows");
             v.extend(json);
@@ -277,6 +295,8 @@ fn tools() -> Value {
             destructive ones when `run.confirm_destructive` is `always`) — ask the user to run those.",
             json!({"sql": s("SQL text, Elasticsearch requests or MongoDB calls (by the connection's driver); one or several statements"), "file": s("A .sql / .es / .mongodb.js file to run instead of `sql`"),
                    "statements": json!({"type": "array", "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; none = all"}),
+                   "params": json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]},
+                       "description": "SQL only: values of the statements' `:name` / `:'name'` parameters (`list_statements` shows them); put in as literals, never quote them yourself"}),
                    "connection": connection, "database": database,
                    "max_rows": json!({"type": "integer", "description": "Rows per statement (default 100; 0 = the results.max_rows cap)"})}),
             &[], false),
@@ -310,6 +330,11 @@ mod tests {
         let (v, _) = argv("run_sql", &json!({"file": "a.sql", "statements": ["@users", ":3"]})).unwrap();
         assert_eq!(v.join(" "), "run a.sql @users :3 --output json");
         assert!(!v.contains(&"--yes".to_string()));
+        let (v, _) = argv("run_sql", &json!({"sql": "SELECT :a, :b", "params": {"a": "--yes", "b": 5}})).unwrap();
+        assert_eq!(v.join(" "), "exec - --param=a=--yes --param=b=5 --output json");
+        for bad in [json!({"a=b": 1}), json!({"--yes": 1}), json!({"a": [1]}), json!([1])] {
+            assert!(argv("run_sql", &json!({"sql": "x", "params": bad})).is_err(), "{bad}");
+        }
         // No flag gets in through a value: `--yes` would skip confirmations.
         assert!(argv("run_sql", &json!({"file": "a.sql", "statements": ["--yes"]})).is_err());
         assert_eq!(argv("run_sql", &json!({"sql": "x", "connection": "--yes"})).unwrap().0[2], "--connection=--yes");

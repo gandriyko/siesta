@@ -15,7 +15,7 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 | `databases` | Databases the credentials can access |
 | `schema` | Names of tables and views (filtered on request); columns, indexes and DDL of one table |
 | `list_statements` | Statements of a `.sql` / `.es` / `.mongodb.js` file or folder |
-| `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver |
+| `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver; `params` fills `:name` |
 
 Each tool runs the CLI command with JSON output, so the results, masking and exit codes are the same. Nothing opens on screen.
 
