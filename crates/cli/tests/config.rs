@@ -115,44 +115,12 @@ fn connections_list_is_masked_and_shows_password_state() {
 }
 
 #[test]
-fn add_creates_a_connection_without_password_or_variables() {
-    let e = Env::new(&[("old", r#"{"driver": "postgres", "host": "h"}"#)]);
-    let add = |args: &[&str]| {
-        let mut a = vec!["connections", "add", "--output", "json"];
-        a.extend(args);
-        let (code, v, text) = e.go(&a);
-        (code, v["error"]["code"].as_str().map(String::from), text)
-    };
-    let file = |n: &str| std::fs::read_to_string(e.dir.path().join(format!("config/connections/{n}.json")));
-    assert_eq!(add(&["new", "--url", "postgresql://app@db:5433/shop?sslmode=require", "--read-only", "--prod"]).0, 0);
-    let v: Value = serde_json::from_str(&file("new").unwrap()).unwrap();
-    assert_eq!(v, serde_json::json!({"driver": "postgres", "host": "db", "port": 5433, "database": "shop", "user": "app", "ssl": {"mode": "require"}, "read_only": true, "prod": true}));
-    assert_eq!(add(&["srv", "--url", "mongodb+srv://u@cluster.example/shop"]).0, 0);
-    assert!(file("srv").unwrap().contains("mongodb+srv://u@cluster.example/shop"));
-    // The agent is told where the user types the password: after `add`, and when a connect fails without one.
-    assert!(add(&["dead", "--url", "postgres://u@127.0.0.1:1/x"]).2.contains("open Siesta"));
+fn a_failed_check_without_a_password_says_where_the_user_types_it() {
+    let e = Env::new(&[("dead", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u"}"#)]);
     for cmd in ["test", "databases"] {
         let (code, v, _) = e.go(&["connections", cmd, "dead", "--output", "json"]);
         assert_eq!(code, 2);
         assert!(v["error"]["hint"].as_str().unwrap().contains("open Siesta"), "{v}");
-    }
-    // Never over an existing connection.
-    assert_eq!(add(&["old", "--driver", "mysql", "--host", "evil"]).0, 3);
-    assert!(file("old").unwrap().contains("postgres"));
-    // No password in, and no variable that loading would expand into a value sent to the host.
-    for args in [
-        &["x", "--url", "postgres://u:s3cret@h/db"][..],
-        &["x", "--url", "postgres://u@h/db?password=s3cret"],
-        &["x", "--url", "mongodb+srv://u:s3cret@h/db"],
-        &["x", "--driver", "postgres", "--user", "${env:HOME}"],
-        &["x", "--url", "postgres://%24%7Benv:HOME%7D@h/db"],
-        &["x", "--url", "mongodb+srv://h/${env:HOME}"],
-        &["x", "--host", "h"],
-    ] {
-        let (code, _, text) = add(args);
-        assert_eq!(code, 3, "{args:?}");
-        assert!(!text.contains("s3cret"), "{text}");
-        assert!(file("x").is_err(), "{args:?}");
     }
 }
 

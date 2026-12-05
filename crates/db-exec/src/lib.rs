@@ -284,6 +284,18 @@ fn socket_path(c: &Connection) -> Result<Option<PathBuf>, DbError> {
     }
 }
 
+/// Removes the `PG*` variables sqlx would read into every Postgres connection (password, host
+/// address, TLS mode, client certificate, options): a connection is only what its file says.
+///
+/// # Safety
+/// Changes the process environment: call at the start of `main`, before any thread exists.
+pub unsafe fn forget_pg_env() {
+    let pg: Vec<_> = std::env::vars_os().map(|(k, _)| k).filter(|k| k.to_str().is_some_and(|k| k.starts_with("PG"))).collect();
+    for k in pg {
+        unsafe { std::env::remove_var(k) };
+    }
+}
+
 fn pg_options(c: &Connection) -> Result<PgConnectOptions, DbError> {
     let mut o = match &c.url {
         Some(u) => u.parse::<PgConnectOptions>().map_err(|e| DbError::msg(format!("invalid url: {e}")))?,
@@ -309,6 +321,10 @@ fn pg_options(c: &Connection) -> Result<PgConnectOptions, DbError> {
     }
     if let Some(p) = &c.password {
         o = o.password(p);
+    } else if c.url.as_deref().is_none_or(|u| db_conn::url_passwords(u).is_empty()) {
+        // sqlx has already filled one from `~/.pgpass`, looked up with its default host, not this
+        // one; an empty password replaces it (and is what sqlx sends when it has none).
+        o = o.password("");
     }
     if let Some(m) = c.ssl.mode {
         o = o.ssl_mode(match m {

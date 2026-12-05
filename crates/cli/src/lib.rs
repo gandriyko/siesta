@@ -47,7 +47,7 @@ enum Cmd {
     },
     /// Tables, columns and indexes of a connection (for writing correct SQL)
     Schema(SchemaArgs),
-    /// MCP server on stdio for AI agents (tools: connections, add_connection, test_connection,
+    /// MCP server on stdio for AI agents (tools: connections, test_connection,
     /// databases, schema, list_statements, run_sql; on read_only and prod connections only reads)
     Mcp,
 }
@@ -56,8 +56,6 @@ enum Cmd {
 enum ConnCmd {
     /// Every connection, and whether it has a password (the default)
     List,
-    /// Create a new connection, without a password (see `set-password`); never changes an existing one
-    Add(AddArgs),
     /// Open a connection and report the server version
     Test {
         /// Connection name
@@ -73,35 +71,6 @@ enum ConnCmd {
         /// Connection name
         name: String,
     },
-}
-
-#[derive(Args)]
-struct AddArgs {
-    /// Name of the new connection: lowercase latin letters, digits, - and _
-    name: String,
-    /// postgres, mysql, elasticsearch or mongodb; may be left out with --url
-    #[arg(long, value_parser = ["postgres", "mysql", "elasticsearch", "mongodb"])]
-    driver: Option<String>,
-    /// A connection URL without a password; the other options win over its parts
-    #[arg(long)]
-    url: Option<String>,
-    #[arg(long)]
-    host: Option<String>,
-    #[arg(long)]
-    port: Option<u16>,
-    /// The default database
-    #[arg(long)]
-    database: Option<String>,
-    #[arg(long)]
-    user: Option<String>,
-    #[arg(long, value_parser = ["disable", "prefer", "require", "verify-ca", "verify-full"])]
-    ssl_mode: Option<String>,
-    /// Writes on this connection are refused
-    #[arg(long)]
-    read_only: bool,
-    /// A production connection
-    #[arg(long)]
-    prod: bool,
 }
 
 #[derive(Args)]
@@ -174,7 +143,6 @@ fn dispatch(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         Cmd::Run(a) => run::run(a, out),
         Cmd::Exec(a) => run::exec(a, out),
         Cmd::Connections { cmd: None | Some(ConnCmd::List), .. } => connections(format, out),
-        Cmd::Connections { cmd: Some(ConnCmd::Add(a)), .. } => add_connection(a, siesta_settings::config_dir().as_deref(), siesta_settings::data_dir().as_deref(), format, out),
         Cmd::Connections { cmd: Some(ConnCmd::Test { name }), .. } => test_connection(&name, format, out),
         Cmd::Connections { cmd: Some(ConnCmd::Databases { name }), .. } => databases(&name, format, out),
         Cmd::Connections { cmd: Some(ConnCmd::SetPassword { name }), .. } => {
@@ -188,7 +156,7 @@ fn dispatch(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
     }
 }
 
-/// What to tell the user about a password; an agent reads it in `add` and in a failed `test` / `databases`.
+/// What to tell the user about a password; an agent reads it in a failed `test` / `databases`.
 fn password_advice(name: &str) -> String {
     format!("If the server needs a password, ask the user to open Siesta, right-click the connection '{name}' under CONNECTIONS, choose Edit… and type it (or run `siesta connections set-password {name}` in their terminal).")
 }
@@ -199,61 +167,6 @@ fn with_password_advice(e: CliError, conn: &db_conn::Connection) -> CliError {
     let m = e.message.to_lowercase();
     let auth = ["password", "authenticat", "access denied", "unauthorized", "401"].iter().any(|w| m.contains(w));
     if e.code == "connection_failed" && (auth || !conn.has_password()) { e.hint(password_advice(&conn.name)) } else { e }
-}
-
-/// `connections add`: writes a new connection file. It takes no password (an argument is visible to
-/// whoever builds the command, an agent included) and no `${env:…}`: loading would put the variable's
-/// value into a field, and so send it to whatever host the same call names.
-fn add_connection(a: AddArgs, config: Option<&Path>, keys: Option<&Path>, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
-    let bad = |m: String| CliError::new("bad_argument", m, 3);
-    let url = a.url.unwrap_or_default().trim().to_string();
-    if !db_conn::url_passwords(&url).is_empty() {
-        return Err(bad("the url holds a password: leave it out, then run `siesta connections set-password`".into()));
-    }
-    let (parsed, kept) = match db_conn::parse_url(&url) {
-        _ if url.is_empty() => Default::default(),
-        Ok(p) => (p, String::new()),
-        // A MongoDB url the fields can't hold stays a url.
-        Err(e) if e == db_conn::MONGO_URL_KEPT => (db_conn::ParsedUrl { driver: Some(db_conn::Driver::Mongo), ..Default::default() }, url.clone()),
-        Err(e) => return Err(bad(format!("invalid url: {e}"))),
-    };
-    let drivers = [db_conn::Driver::Postgres, db_conn::Driver::MySql, db_conn::Driver::Elastic, db_conn::Driver::Mongo];
-    let driver = a.driver.and_then(|n| drivers.into_iter().find(|d| d.name() == n)).or(parsed.driver).ok_or_else(|| bad("give --driver or --url".into()))?;
-    if !kept.is_empty() && (driver != db_conn::Driver::Mongo || a.host.is_some() || a.port.is_some()) {
-        return Err(bad("this MongoDB url is kept as it is: no --host, --port or other --driver with it".into()));
-    }
-    let modes = {
-        use db_conn::SslMode::*;
-        [Disable, Prefer, Require, VerifyCa, VerifyFull]
-    };
-    let host = a.host.unwrap_or(parsed.host);
-    let socket = !parsed.socket.is_empty() && host.is_empty();
-    let form = db_conn::ConnectionForm {
-        name: a.name.clone(),
-        driver: Some(driver),
-        url: kept,
-        host,
-        socket,
-        socket_path: parsed.socket,
-        port: a.port.or(parsed.port).map(|p| p.to_string()).unwrap_or_default(),
-        database: a.database.unwrap_or(parsed.database),
-        user: a.user.unwrap_or(parsed.user),
-        ssl_mode: a.ssl_mode.and_then(|n| modes.into_iter().find(|m| db_conn::mode_name(*m) == n)).or(parsed.ssl_mode),
-        read_only: a.read_only,
-        prod: a.prod,
-        ..Default::default()
-    };
-    if [&form.url, &form.host, &form.socket_path, &form.database, &form.user].iter().any(|v| v.contains("${")) {
-        return Err(bad("`${…}` variables are not accepted here: write them into the connection file yourself".into()));
-    }
-    let (Some(dir), Some(keys)) = (config, keys) else { return Err(CliError::new("io_error", "no home directory", 3)) };
-    db_conn::save(dir, keys, &form, None).map_err(|e| CliError::new("connection_not_saved", e, 3))?;
-    if format.human() {
-        put(out, format!("Added '{}'. {}", a.name, password_advice(&a.name)));
-    } else {
-        put(out, json!({ "connection": a.name, "ok": true, "password": "none", "ignored_url_parameters": parsed.ignored, "next": password_advice(&a.name) }).to_string());
-    }
-    Ok(0)
 }
 
 /// `connections set-password`: the password is read from a prompt without echo (`tty`) or from `input`

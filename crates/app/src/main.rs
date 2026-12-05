@@ -1809,6 +1809,8 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
 /// `siesta [path[:line]]`: a folder opens as the workspace, a file opens in its repo's workspace;
 /// no argument reopens the last workspace.
 fn main() -> std::process::ExitCode {
+    // SAFETY: nothing has started a thread yet.
+    unsafe { db_exec::forget_pg_env() };
     let (config, base) = (siesta_settings::config_dir(), siesta_settings::data_dir());
     // Older versions kept the password key among the user's files; it belongs to the data dir.
     if let (Some(c), Some(d)) = (&config, &base)

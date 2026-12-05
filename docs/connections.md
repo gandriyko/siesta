@@ -2,7 +2,7 @@
 
 # Connections
 
-Each connection is one JSON file in `~/.config/siesta/connections/`, named after the connection. The app's connection form writes it, and so does `siesta connections add` (see [CLI](cli.md)); you can also write it by hand.
+Each connection is one JSON file in `~/.config/siesta/connections/`, named after the connection. The app's connection form writes it; you can also write it by hand.
 
 ```jsonc
 // ~/.config/siesta/connections/dev-pg.json
@@ -29,7 +29,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `init_sql` | SQL run when a session opens |
 | `color` | The colour of the connection's dot and banner |
 
-`${env:SHOP_DB_HOST}` in any value reads the environment, which is handy in CI. There is no `password` key: see [Passwords](#passwords).
+`${env:SHOP_DB_HOST}` in any value reads the environment, which is handy in CI. `PG*` names don't resolve (see [Passwords](#passwords)): use another variable name. There is no `password` key: see [Passwords](#passwords).
 
 Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elasticsearch.md) and [MongoDB](mongodb.md).
 
@@ -51,7 +51,7 @@ An open transaction is asked about before a file or the app closes.
 
 ## Passwords
 
-A password is never written in clear.
+A password is never written in clear. Siesta does not read `~/.pgpass` or the `PG*` environment variables (`PGPASSWORD`, `PGHOST`, …): a connection is only what its file says.
 
 1. Type it in the connection form, or run `siesta connections set-password NAME`.
 2. Siesta stores it as `"password_enc": "v1:…"`, encrypted with XChaCha20-Poly1305 and bound to the connection name.

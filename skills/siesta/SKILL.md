@@ -21,13 +21,9 @@ From an agent, use the CLI only; never launch the GUI.
   same rules as the MCP tools (see MCP below): `--yes` and prompts are ignored, and on a `prod`
   connection only reads run.
 - Never write passwords into a connection file; they live only encrypted (`password_enc`, local key in
-  `~/.siesta/key`). Never put a password into a command, an argument or your reply, and never read or print the key.
-  The user types it (app form, or `siesta connections set-password NAME` in their terminal), or you pipe it from
-  where it is stored without printing it:
-  `grep '^DB_PASSWORD=' .env | cut -d= -f2- | siesta connections set-password NAME` (one line from stdin, taken
-  as it is: strip surrounding quotes in the pipe). Do this only for a connection you just added or the user asked about.
-  `connections add` (`next`) and a failed `test` / `databases` (`hint`) say what to ask the user. `siesta connections` shows connections
-  with secrets masked and whether a password is set.
+  `~/.siesta/key`; `siesta connections set-password NAME`, done by the user). Never read or print the key. `siesta connections` shows connections
+  with secrets masked and whether a password is set. A failed `test` / `databases` says in `hint` what to ask the user.
+  `PG*` environment variables and `~/.pgpass` are not read.
 - Results are capped at 100 rows by default; check `rows_truncated`. Narrow the query
   (`WHERE`, `LIMIT`, `count(*)`, aggregates) instead of raising `--max-rows` for a big table.
 
@@ -42,10 +38,9 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
 | `siesta exec [SQL]` | Run SQL from the argument, or from stdin when omitted or `-`; may hold several statements |
 | `siesta connections` | Connections of `~/.config/siesta/connections/`, secrets masked, with `password: set` / `none` |
 | `siesta connections list` | The same as `siesta connections` |
-| `siesta connections add NAME` | Create a new connection without a password (options below); never changes an existing one |
 | `siesta connections test NAME` | Open a connection and report the server version |
 | `siesta connections databases NAME` | Databases on the server of a connection that its credentials can access (`name`); with `-d` / `-- @database` you can run in any of them |
-| `siesta connections set-password NAME` | Store the password of a connection, encrypted, in its file (hidden prompt, or one line from stdin); see the password rule above |
+| `siesta connections set-password NAME` | Store the password of a connection, encrypted, in its file (hidden prompt, or one line from stdin); the user does this, not you |
 | `siesta schema [TABLE]` | Every table and view, or one table (`table` or `schema.table`) with columns and indexes |
 | `siesta mcp` | MCP server on stdio (see below) |
 
@@ -62,15 +57,6 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
 - `--max-rows N` — rows per statement (default 100, `0` = the `results.max_rows` setting, which is also the upper limit).
 - `--read-only` — force the connection read-only.
 - `--yes` — skip the confirmations (`-- @confirm`, destructive statements under the setting; on a `prod` connection only in a terminal, see Safety).
-
-`connections add` options:
-
-- `--driver` — `postgres`, `mysql`, `elasticsearch` or `mongodb`; may be left out with `--url`.
-- `--url` — a connection URL without a password; the options below win over its parts.
-- `--host`, `--port`, `--database`, `--user`.
-- `--ssl-mode` — `disable`, `prefer`, `require`, `verify-ca`, `verify-full`.
-- `--read-only` — refuse writes; `--prod` — a production connection (set it for production servers).
-- `${env:…}` is not accepted (exit `3`).
 
 `schema` options:
 
@@ -100,8 +86,7 @@ SIGINT (<kbd>Ctrl</kbd> <kbd>C</kbd>) or SIGTERM while a statement runs cancels 
 ### MCP server
 
 `siesta mcp` serves the commands as MCP tools over stdio, for clients without a shell:
-`connections`, `add_connection` (`name`, `driver`, `url`, `host`, `port`, `database`, `user`, `ssl_mode`, `read_only`,
-`prod`; no password), `test_connection` and `databases` (`connection`), `schema` (`table`, `connection`, `database`, `ddl`), `list_statements` (`path`) and
+`connections`, `test_connection` and `databases` (`connection`), `schema` (`table`, `connection`, `database`, `ddl`), `list_statements` (`path`) and
 `run_sql` — `sql` (as `exec`) or `file` with `statements` (as `run`), plus `connection`, `database`,
 `max_rows`. On an Elasticsearch connection `run_sql`'s `sql` holds `.es` requests, on a MongoDB connection mongosh calls (see below). Each tool returns the command's JSON output; a non-zero exit code sets `isError` and is
 appended to the text. A cancelled tool call (the client's `notifications/cancelled`, e.g. <kbd>Esc</kbd>
