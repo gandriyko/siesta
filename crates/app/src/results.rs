@@ -216,6 +216,8 @@ pub struct Entry {
     /// Bumped by every new result or local re-sort: the table reloads when it changes.
     pub id: u64,
     pub running: Option<Instant>,
+    /// The run in progress is an export; the rows written so far.
+    pub exporting: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub done: Option<Arc<Done>>,
     /// The page the next run asks for; `done.page` is the one on screen.
     pub page: Page,
@@ -1049,7 +1051,12 @@ impl Siesta {
         let pill = |text: String, color: Hsla| div().flex_none().px_1p5().rounded_sm().bg(color.opacity(0.15)).text_color(color).text_xs().font_weight(FontWeight::BOLD).child(text);
         let mut status = h_flex().min_w_0().gap_2().items_center().text_xs().text_color(muted);
         if let Some(started) = running {
-            status = status.child(div().text_color(warning).child(format!("Running… {:.1} s", started.elapsed().as_secs_f32())));
+            let seconds = started.elapsed().as_secs_f32();
+            let what = match key.as_ref().and_then(|k| self.store.entries.get(k)).and_then(|e| e.exporting.as_ref()) {
+                Some(rows) => format!("Exporting {} rows… {seconds:.1} s", rows.load(std::sync::atomic::Ordering::Relaxed)),
+                None => format!("Running… {seconds:.1} s"),
+            };
+            status = status.child(div().text_color(warning).child(what));
         }
         if let Some(d) = &done {
             status = match &d.result {
@@ -1104,6 +1111,17 @@ impl Siesta {
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_filters(window, cx))),
                 )
                 .child(Button::new("copy-result").icon(IconName::Copy).ghost().xsmall().tooltip("Copy the page as TSV").on_click(cx.listener(|this, _, window, cx| this.copy_result(window, cx))));
+            if let Some(d) = done.clone() {
+                let view = cx.entity().downgrade();
+                actions = actions.child(Button::new("export-result").label("Export").ghost().xsmall().dropdown_caret(true).tooltip(if crate::export::runs_again(&d) { "Every row into a file, with this sort and filters" } else { "The fetched rows into a file" }).dropdown_menu(move |menu, _, _| {
+                    crate::export::formats(&d).iter().fold(menu, |menu, &(format, label)| {
+                        let view = view.clone();
+                        menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.export_result(format, window, cx)).ok();
+                        }))
+                    })
+                }));
+            }
             // Elasticsearch / MongoDB documents change through requests, not cell edits.
             if done.as_ref().is_some_and(|d| d.kind == Kind::Query && matches!(d.driver, db_conn::Driver::Postgres | db_conn::Driver::MySql)) {
                 let editing = self.shown_edit(cx).is_some();

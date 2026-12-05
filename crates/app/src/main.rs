@@ -11,6 +11,7 @@ mod connections_page;
 mod dbtab;
 mod doc;
 mod edit;
+mod export;
 mod format;
 mod highlight;
 mod keymap;
@@ -151,6 +152,8 @@ pub(crate) struct Siesta {
     ui: results::Ui,
     /// The "Running…" clock is ticking.
     ticking: bool,
+    /// Where the last export went: the next save dialog starts there.
+    export_dir: Option<PathBuf>,
     /// The last value typed for a parameter of a file; this run of the app only, secrets never.
     param_values: std::collections::HashMap<(PathBuf, String), String>,
     /// Enter in a field of the open parameters dialog.
@@ -331,6 +334,7 @@ impl Siesta {
             store: results::Store::default(),
             ui: results::Ui::new(cx.entity().downgrade(), window, cx),
             ticking: false,
+            export_dir: None,
             param_values: Default::default(),
             param_subs: vec![],
             settings,
@@ -2012,6 +2016,29 @@ mod tests {
                 this.ui.table.read(cx).delegate().done.as_ref().map(|d| d.text.clone())
             })
         })
+    }
+
+    #[gpui::test]
+    fn a_result_that_cannot_run_again_exports_its_fetched_rows(cx: &mut TestAppContext) {
+        use db_exec::Value::Int;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        let target = base.path().join("out.csv");
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                // `DELETE … RETURNING`: running it again would delete again.
+                let result = crate::results::Done { kind: sql_split::Kind::Other, ..done("SELECT 1", &[("id", "int4")], vec![vec![Int(7)]], false) };
+                let key = (a.clone(), "SELECT 1".to_string());
+                this.store.put(key.clone(), result);
+                let result = this.store.entries[&key].done.clone().unwrap();
+                assert!(!crate::export::runs_again(&result));
+                this.export_to(key.clone(), result, db_exec::ExportFormat::Csv, target.clone(), window, cx);
+                assert!(this.store.entries[&key].running.is_none(), "nothing runs");
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "id\r\n7\r\n");
     }
 
     #[gpui::test]

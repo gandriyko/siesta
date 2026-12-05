@@ -95,7 +95,7 @@ impl Handles {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn valid(&self, token: u64) -> bool {
+    pub(crate) fn valid(&self, token: u64) -> bool {
         self.token() == token
     }
 }
@@ -197,7 +197,7 @@ pub struct Stmt {
 }
 
 #[derive(Clone, Copy)]
-struct Opts {
+pub(crate) struct Opts {
     stop_on_error: bool,
     timeout_ms: Option<u64>,
     connect_timeout_ms: u64,
@@ -216,7 +216,7 @@ pub struct Report {
 
 /// The session of `h`, opened if needed, with the settings applied. `Ok(None)`: the job's
 /// generation was invalidated while it waited for the lock (cancel / close): nothing is opened.
-async fn acquire(h: &Handles, conn: &Connection, opts: Opts, token: u64) -> Result<Option<OwnedMutexGuard<Option<Session>>>, DbError> {
+pub(crate) async fn acquire(h: &Handles, conn: &Connection, opts: Opts, token: u64) -> Result<Option<OwnedMutexGuard<Option<Session>>>, DbError> {
     let mut g = h.session.clone().lock_owned().await;
     if !h.valid(token) {
         return Ok(None);
@@ -371,7 +371,7 @@ fn first_line(s: &str) -> String {
 }
 
 impl Siesta {
-    fn opts(&self, conn: &Connection) -> Opts {
+    pub(crate) fn opts(&self, conn: &Connection) -> Opts {
         let s = &self.settings.settings;
         Opts { stop_on_error: s.run.stop_on_error, timeout_ms: s.run.statement_timeout(conn.prod), connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
     }
@@ -794,7 +794,7 @@ impl Siesta {
     }
 
     /// Ticks the header's `Running… 3.2 s` while anything runs.
-    fn ensure_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ticking {
             return;
         }
@@ -822,7 +822,7 @@ impl Siesta {
     }
 
     /// The session of a result's (file, connection, database), as a job runs on it.
-    fn handles_of(&mut self, path: &Path, name: &str, conn: &Connection) -> (Handles, u64) {
+    pub(crate) fn handles_of(&mut self, path: &Path, name: &str, conn: &Connection) -> (Handles, u64) {
         let handles = self.slots.entry((path.to_path_buf(), name.to_string(), conn.database.clone())).or_insert_with(Slot::new).handles.clone();
         let token = handles.token();
         (handles, token)
@@ -1238,6 +1238,15 @@ mod tests {
         assert_eq!(r.results[0].as_ref().unwrap_err().code.as_deref(), Some("57014"));
         let r = rt.block_on(run_job(h.clone(), conn.clone(), vec![stmt("SELECT 1", Kind::Query)], opts, h.token()));
         assert!(r.results[0].is_ok());
+        // Export: every row into the file, which appears only when complete.
+        let dir = tempfile::tempdir().unwrap();
+        let export = |sql: &str, name: &str| {
+            let job = crate::export::Job { sql: sql.into(), kind: Kind::Query, page: db_exec::Page::default(), format: db_exec::ExportFormat::Csv, target: dir.path().join(name) };
+            rt.block_on(rt.spawn(crate::export::export_job(h.clone(), conn.clone(), opts, job, Default::default(), h.token()))).unwrap()
+        };
+        assert_eq!(export("SELECT g FROM generate_series(1, 20000) g", "all.csv"), Ok(20000));
+        assert!(export("SELECT 1/0", "bad.csv").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         // Esc while a batch runs: the rest of it is not executed.
         let batch = rt.spawn(run_job(h.clone(), conn.clone(), vec![stmt("SELECT pg_sleep(1)", Kind::Other), stmt("SELECT 2", Kind::Query)], Opts { timeout_ms: None, ..opts }, h.token()));
         rt.block_on(async {

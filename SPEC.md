@@ -88,7 +88,7 @@ Respite (`/Users/andrew/Projects/respite`) is the reference implementation. Sies
 - **Large values:** the row arrives whole, the table paints only a preview prefix (`results.cell_preview_kb`); the popup takes the full value from the already fetched row without another query. JSON cells can show a multi-line preview and a formatted, highlighted tooltip with the whole document.
 - **Views of the rows: Table, JSON, Raw** (tabs beside Messages / Query; paging works in all). JSON is the page as an array of objects in the popup's viewer (folding, JSONPath), because nested documents don't fit cells; Raw is the server's JSON, kept for Elasticsearch (the whole response) and MongoDB (documents as extended JSON, with the types JSON loses). Elasticsearch and MongoDB open in JSON, SQL in Table; the pick is remembered per file (in memory).
 - **Full value popup** is the main feature for JSON columns: formatted, highlighted, foldable, with a JSONPath filter; other text as is; binary as a hex dump with save-to-file; a row can be shown as a JSON object. A single click only selects (so cells can be copied); double click / Enter / Space opens.
-- **Copy and export:** TSV copy, copy as JSON / INSERT; export to CSV / TSV / JSON / Markdown / INSERT (the whole result re-runs without paging and streams to a file) is specified but not implemented yet.
+- **Copy and export:** TSV copy, copy as JSON / INSERT; export to CSV / JSON / JSON Lines (the whole result re-runs without paging and streams to a file, see CLI and agent). TSV / Markdown / INSERT files and a full Elasticsearch export are not implemented yet.
 - **Cell editing** is a separate Edit mode on `SELECT`-like results:
   - **The server, not a parser, says where columns come from:** the statement is prepared (not executed) on the file's session and the row description names table and column per field, then primary keys are read from the catalog. So aliases and joins work; expressions and aggregates are read-only.
   - A table is editable only if its whole primary key is in the result; otherwise the strip says why ("can't edit: …") instead of guessing.
@@ -148,9 +148,9 @@ Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) →
 
 ## Roadmap
 
-**Phase 1 — MVP (done except export):** statement splitting, connections with `read_only` / `prod` and the form, execution on `sqlx` with sessions and cancel, GUI shell from Respite, result table (types, paging, sort, column filters, copy), full-value popup, DB tab and completion, CLI and skill, history. Open: result export.
+**Phase 1 — MVP (done):** statement splitting, connections with `read_only` / `prod` and the form, execution on `sqlx` with sessions and cancel, GUI shell from Respite, result table (types, paging, sort, column filters, copy), full-value popup, DB tab and completion, CLI and skill, history, result export.
 
-**Phase 2:** MCP server (done); passwords encrypted with a local key (done). Open: SSH tunnel, streamed export of large results and `EXPLAIN` as a tree, query parameters (`:name` / `{{var}}` with a prompt).
+**Phase 2:** MCP server (done); passwords encrypted with a local key (done). Query parameters and streamed export of large results (done). Open: SSH tunnel and `EXPLAIN` as a tree.
 
 **Phase 3:** cell editing with `UPDATE` by primary key (done). Open: SQLite, ClickHouse, MSSQL.
 

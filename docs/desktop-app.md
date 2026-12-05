@@ -39,6 +39,7 @@ Open tabs and cursors come back on the next launch.
 - **Raw** shows the server's own JSON (Elasticsearch and MongoDB only).
 - **Cell values:** JSON / JSONB is shown as JSON, with a preview on hover; a double click opens the value with search.
 - **Copy** the page as TSV, JSON or `INSERT`.
+- **Export** writes every row to a CSV, JSON or JSON Lines file: the read runs again on the same session, with the shown sort and filters, and rows stream to disk. **Stop** cancels it and leaves no file. The statement timeout applies. What can't run again (rows returned by a write, Elasticsearch responses) exports as fetched. MongoDB exports as JSON / JSON Lines. A CSV opened in a spreadsheet may read a cell starting with `=` as a formula.
 - **Edit** changes cells of a Postgres / MySQL table and writes `UPDATE … WHERE <primary key>` after you confirm.
 
 ## History
