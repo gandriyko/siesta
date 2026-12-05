@@ -717,6 +717,95 @@ impl Session {
         }
     }
 
+    /// Every row of a read (`Kind::Query` / `Kind::Read`) into `w`, one at a time, with the
+    /// page's sort and filters (its offset and size don't apply). `progress` counts the rows.
+    /// Cancel with [`CancelHandle`]. Never retried on a lost connection: rows are already out.
+    /// The caller calls `w.finish()` on success.
+    pub async fn export<W: std::io::Write + Send>(&mut self, sql: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        if kind == Kind::Other {
+            return Err(DbError::msg("Only reads can be exported: this statement would run again").into());
+        }
+        if self.spec.read_only {
+            read_only_check(sql, self.dialect())?;
+        }
+        let r = match &self.conn {
+            Conn::Es(_) => Err(DbError::msg("Export of Elasticsearch results is not supported yet").into()),
+            Conn::Mongo(m) => m.export(sql, kind, page, w, progress, &self.spec).await,
+            Conn::Pg(_) | Conn::My(_) => self.export_sql(sql, page, w, progress).await,
+        };
+        r.map_err(|e| match e {
+            ExportError::Db(mut e) if timed_out(&e) => {
+                e.message = format!("{} (stopped after {} rows: raise `run.statement_timeout_ms` / `run.prod_statement_timeout_ms` or narrow the query)", e.message, w.rows());
+                ExportError::Db(e)
+            }
+            e => e,
+        })
+    }
+
+    async fn export_sql<W: std::io::Write + Send>(&mut self, sql: &str, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        self.guard(sql).await?;
+        let d = self.dialect();
+        let shaped = wrap::has_filters(page) || !page.sort.is_empty();
+        // Postgres: always, for the header and the types of an empty or text-cast result.
+        let cols = if shaped || d == Dialect::Postgres { self.columns_of(strip(sql)).await? } else { Vec::new() };
+        if let Some(c) = wrap::duplicate_column(&cols, d).filter(|_| shaped) {
+            return Err(DbError::msg(format!("Cannot export with sort or filters: the column name `{c}` repeats; alias the columns of the statement")).into());
+        }
+        let q = wrap::build_export(sql, d, page, &cols);
+        let (prefix, len) = (q.prefix_chars, q.inner_chars);
+        let db = move |e| ExportError::Db(DbError::from_sqlx(e, prefix, len));
+        let result = match &mut self.conn {
+            Conn::Pg(c) => {
+                w.columns(&cols)?;
+                let mut s = if q.params.is_empty() {
+                    sqlx::raw_sql(AssertSqlSafe(q.sql.clone())).fetch_many(&mut *c)
+                } else {
+                    q.params.iter().fold(sqlx::query(AssertSqlSafe(q.sql.clone())), |s, p| s.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
+                };
+                each_row(&mut s, db, |r: &PgRow| {
+                    let row: Vec<Value> = cols.iter().enumerate().map(|(i, c)| pg_cell(r, i).map_or(Value::Null, |s| value::from_pg_text(&c.type_name, &s))).collect();
+                    w.row(&row)?;
+                    progress.store(w.rows(), Ordering::Relaxed);
+                    Ok(())
+                })
+                .await
+            }
+            Conn::My(c) => {
+                let mut s = if q.params.is_empty() {
+                    sqlx::raw_sql(AssertSqlSafe(q.sql.clone())).fetch_many(&mut *c)
+                } else {
+                    q.params.iter().fold(sqlx::query(AssertSqlSafe(q.sql.clone())), |s, p| s.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
+                };
+                let mut header: Option<Vec<Column>> = None;
+                each_row(&mut s, db, |r: &MySqlRow| {
+                    if header.is_none() {
+                        let cols: Vec<Column> = r.columns().iter().map(|c| Column { name: c.name().to_string(), type_name: c.type_info().name().to_string() }).collect();
+                        w.columns(&cols)?;
+                        header = Some(cols);
+                    }
+                    let cols = header.as_deref().unwrap_or_default();
+                    let row: Vec<Value> = cols.iter().enumerate().map(|(i, c)| my_value(r, i, &c.type_name)).collect();
+                    w.row(&row)?;
+                    progress.store(w.rows(), Ordering::Relaxed);
+                    Ok(())
+                })
+                .await
+            }
+            Conn::Es(_) | Conn::Mongo(_) => Ok(()),
+        };
+        if let Err(ExportError::Write(_)) = &result {
+            // The server is still sending: stop it, so the session's next use needn't drain it all.
+            let _ = self.cancel_handle().cancel().await;
+        }
+        result?;
+        // MySQL, no rows: the header still names the columns, when the statement can be prepared.
+        if d == Dialect::MySql && w.rows() == 0 {
+            let cols = self.columns_of(strip(sql)).await.unwrap_or_default();
+            w.columns(&cols)?;
+        }
+        Ok(())
+    }
+
     /// `SELECT count(*)` over the same statement and filters (no paging).
     pub async fn count(&mut self, sql: &str, filters: &[(String, String)]) -> Result<u64, DbError> {
         if let Conn::Es(es) = &self.conn {
@@ -973,6 +1062,28 @@ async fn drain<Q, R>(mut s: impl Stream<Item = SqlxResult<Either<Q, R>>> + Unpin
         }
     }
     Ok((rows, n, truncated, extra))
+}
+
+/// Calls `row` for every row of the first result set.
+async fn each_row<Q, R>(s: &mut (impl Stream<Item = SqlxResult<Either<Q, R>>> + Unpin), db: impl Fn(sqlx::Error) -> ExportError, mut row: impl FnMut(&R) -> Result<(), ExportError>) -> Result<(), ExportError> {
+    let (mut seen, mut done) = (false, false);
+    while let Some(item) = s.next().await {
+        match item.map_err(&db)? {
+            Either::Left(_) => done |= seen,
+            Either::Right(r) if !done => {
+                seen = true;
+                row(&r)?;
+            }
+            Either::Right(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The server (or, for MongoDB, the client) stopped the statement at its timeout.
+fn timed_out(e: &DbError) -> bool {
+    let m = e.message.to_ascii_lowercase();
+    ["statement timeout", "max_statement_time", "maximum statement execution time"].iter().any(|w| m.contains(w)) || e.code.as_deref() == Some("MaxTimeMSExpired")
 }
 
 fn pg_name(t: &sqlx::postgres::PgTypeInfo) -> String {

@@ -12,6 +12,7 @@
 // ponytail: client-side cancel; `killOp` by `comment` if long commands must stop on the server too.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bson::{Bson, Document, doc, oid::ObjectId};
@@ -20,7 +21,7 @@ use mongodb::options::{ClientOptions, ServerAddress, Tls, TlsOptions};
 use serde_json::Value as J;
 use sql_split::{Kind, MongoCall};
 
-use crate::{Column, DbError, Outcome, Page, Value, wrap::{Cond, Op, parse_filter}};
+use crate::{Column, DbError, ExportError, ExportFormat, Outcome, Page, Value, Writer, wrap::{Cond, Op, parse_filter}};
 
 pub(crate) struct Mongo {
     client: mongodb::Client,
@@ -508,6 +509,67 @@ impl Mongo {
             }
             None => Ok((None, self.guarded(db.run_command(cmd), c).await?)),
         }
+    }
+
+    /// [`crate::Session::export`]: documents of `find` / `aggregate` stream from the cursor without
+    /// the page's `skip` / `limit` (the statement's own stay); other reads write their result.
+    pub(crate) async fn export<W: std::io::Write + Send>(&self, text: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64, c: &Connection) -> Result<(), ExportError> {
+        if w.format() == ExportFormat::Csv {
+            return Err(DbError::msg("MongoDB documents have no fixed columns: export them as JSON or JSON Lines").into());
+        }
+        let call = sql_split::mongo_parse(text).map_err(|(_, m)| DbError::msg(m))?;
+        if sql_split::mongo_kind(&call) != kind || kind == Kind::Other {
+            return Err(DbError { message: format!("Refused: {} is not the read it was checked as", call.label()), refused: true, ..Default::default() }.into());
+        }
+        let all = Page { offset: 0, size: i64::MAX as u64 - 1, ..page.clone() };
+        let mut p = plan(&call, kind, &all, usize::MAX - 1)?;
+        if !matches!(p.shape, Shape::Cursor(_)) {
+            let o = self.run(text, kind, &all, usize::MAX - 1, c).await?;
+            w.columns(&o.columns)?;
+            for row in &o.rows {
+                w.row(row)?;
+                progress.store(w.rows(), Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        if p.paged {
+            if p.cmd.contains_key("find") {
+                p.cmd.remove("limit");
+                p.cmd.remove("skip");
+            } else if let Ok(stages) = p.cmd.get_array_mut("pipeline") {
+                // The page's own `$limit`, appended last.
+                stages.pop();
+            }
+        }
+        if let (Some(t), Some(name)) = (self.timeout, p.cmd.keys().next().cloned())
+            && ["find", "aggregate"].contains(&name.as_str())
+        {
+            p.cmd.entry("maxTimeMS".to_string()).or_insert(Bson::Int64(t.as_millis() as i64));
+        }
+        let db = self.database(p.admin);
+        let cmd = p.cmd;
+        let mut failed = None;
+        let r = self
+            .guarded(
+                async {
+                    let mut cur = db.run_cursor_command(cmd).await?;
+                    while cur.advance().await? {
+                        let doc = Bson::Document(cur.deserialize_current()?).into_relaxed_extjson();
+                        if let Err(e) = w.document(&doc) {
+                            failed = Some(e);
+                            break;
+                        }
+                        progress.store(w.rows(), Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+                c,
+            )
+            .await;
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
+        Ok(r?)
     }
 
     pub(crate) async fn run(&self, text: &str, kind: Kind, page: &Page, max_rows: usize, c: &Connection) -> Result<Outcome, DbError> {

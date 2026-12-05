@@ -189,6 +189,21 @@ pub(crate) fn build(sql: &str, d: Dialect, page: &Page, cols: &[Column]) -> Wrap
         let sql = format!("{inner}\nLIMIT {} OFFSET {}", page.size + 1, page.offset);
         return Wrapped { sql, params: Vec::new(), prefix_chars: 0, inner_chars: inner.chars().count() };
     }
+    derived(inner, d, page, cols, Some(format!("\nLIMIT {} OFFSET {}", page.size + 1, page.offset)))
+}
+
+/// The statement for an export: every row, with the page's sort and filters (its offset and size
+/// don't apply). Without either, the statement as written: a wrapper would only lose its order or
+/// trip over repeated column names.
+pub(crate) fn build_export(sql: &str, d: Dialect, page: &Page, cols: &[Column]) -> Wrapped {
+    if !has_filters(page) && page.sort.is_empty() {
+        return Wrapped { sql: sql.to_string(), params: Vec::new(), prefix_chars: 0, inner_chars: sql.chars().count() };
+    }
+    derived(strip(sql), d, page, cols, None)
+}
+
+/// `SELECT … FROM (<inner>) AS q` with the filters, the sort and `limit`.
+fn derived(inner: &str, d: Dialect, page: &Page, cols: &[Column], limit: Option<String>) -> Wrapped {
     let mut params = Vec::new();
     let wh = where_clause(d, &page.filters, cols, &mut params);
     let list = if d == Dialect::Postgres && !params.is_empty() { pg_text_list(cols) } else { "*".into() };
@@ -207,7 +222,7 @@ pub(crate) fn build(sql: &str, d: Dialect, page: &Page, cols: &[Column]) -> Wrap
     };
     let keep = if keep_order { "\nLIMIT 18446744073709551615" } else { "" };
     // The newline keeps a trailing `-- comment` in the statement from swallowing `)`.
-    let sql = format!("{prefix}{inner}{keep}\n) AS q{wh}{order}\nLIMIT {} OFFSET {}", page.size + 1, page.offset);
+    let sql = format!("{prefix}{inner}{keep}\n) AS q{wh}{order}{}", limit.unwrap_or_default());
     Wrapped { sql, params, prefix_chars: prefix.chars().count(), inner_chars: inner.chars().count() }
 }
 
@@ -236,6 +251,21 @@ mod tests {
     }
     fn f(c: &str, t: &str) -> (String, String) {
         (c.into(), t.into())
+    }
+
+    #[test]
+    fn export_has_no_limit() {
+        let all = Page { size: u64::MAX, offset: 7, ..Page::default() };
+        let plain = "SELECT * FROM t ORDER BY id; ";
+        assert_eq!(build_export(plain, Dialect::MySql, &all, &[]).sql, plain);
+        let sorted = Page { sort: vec![("id".into(), true)], filters: vec![f("name", "a")], ..all };
+        let w = build_export("SELECT * FROM t;", Dialect::Postgres, &sorted, &[col("id", "int4"), col("name", "text")]);
+        assert_eq!(w.sql, "SELECT q.\"id\"::text AS \"id\", q.\"name\"::text AS \"name\" FROM (SELECT * FROM t\n) AS q\nWHERE q.\"name\"::text ILIKE $1 ESCAPE '|'\nORDER BY q.\"id\" DESC");
+        assert_eq!(w.params, vec!["%a%".to_string()]);
+        // MariaDB keeps the inner order of a filtered, unsorted export.
+        let filtered = Page { sort: vec![], ..sorted };
+        let w = build_export("SELECT * FROM t ORDER BY id", Dialect::MySql, &filtered, &[col("name", "VARCHAR")]);
+        assert!(w.sql.contains("ORDER BY id\nLIMIT 18446744073709551615\n) AS q\nWHERE") && !w.sql.contains("OFFSET"), "{}", w.sql);
     }
 
     #[test]
