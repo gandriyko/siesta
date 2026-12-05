@@ -55,8 +55,16 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
   `-- @database` (`run` only), then the connection's `database` (the default; none = the server's default).
   Run `siesta connections databases NAME` to see what is available.
 - `--max-rows N` — rows per statement (default 100, `0` = the `results.max_rows` setting, which is also the upper limit).
+- `--param NAME=VALUE` — the value of a query parameter (repeatable), see below. A missing one is exit `3`
+  (`missing_param`); a person in a terminal is asked instead.
 - `--read-only` — force the connection read-only.
 - `--yes` — skip the confirmations (`-- @confirm`, destructive statements under the setting; on a `prod` connection only in a terminal, see Safety).
+
+Query parameters: `:name` or `:'name'` in an SQL statement (psql variables: `psql -v name=…` runs the same
+file). Values are put in as literals — never quote them yourself, never paste them into the SQL. `:'name'`
+is always a string; `:name` writes an unsigned number bare (`LIMIT :n`), anything else as a string. Not
+parameters: `::` casts, `:=`, array slices `a[lo:hi]`, text in strings and comments; `:"name"` is refused.
+`.es` / `.mongodb.js` have none (`params_unsupported`). `list` shows each statement's `params`.
 
 `schema` options:
 

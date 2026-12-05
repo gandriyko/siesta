@@ -39,8 +39,22 @@ siesta schema -c dev-pg users                             # columns before writi
 | `-d`, `--database NAME` | Another database on that server |
 | `--output` | `table`, `json`, `jsonl` or `csv` |
 | `--max-rows N` | Rows per statement (default 100) |
+| `--param NAME=VALUE` | Value of a query parameter (repeatable) |
 | `--read-only` | Refuse writes |
 | `--yes` | Skip confirmations; on a `prod` connection only in a terminal |
+
+## Query parameters
+
+```sql
+-- @name orders
+SELECT * FROM orders WHERE status = :'status' AND total > :min LIMIT :n;
+```
+
+```sh
+siesta run shop.sql orders --param status=new --param min=100 --param n=20
+```
+
+The syntax is psql's, so `psql -v status=new -v min=100 -v n=20 -f shop.sql` runs the same file (the `mysql` client has no such variables). Siesta puts each value in as a literal that can't add code. In a terminal a missing value is asked for.
 
 JSON follows the `siesta.run/v1` shape; JSON / JSONB values stay nested.
 

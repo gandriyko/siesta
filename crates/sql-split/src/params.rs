@@ -78,11 +78,19 @@ impl std::fmt::Display for BindError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     pub text: String,
+    /// The statement as written.
+    pub template: String,
     /// (placeholder in the template, literal in `text`), both relative to the statement.
     map: Vec<(Range<usize>, Range<usize>)>,
 }
 
 impl Bound {
+    /// A server error's 1-based character position in `text`, as one in `template`.
+    pub fn position(&self, at: usize) -> usize {
+        let byte = self.text.char_indices().nth(at.saturating_sub(1)).map_or(self.text.len(), |(i, _)| i);
+        self.template[..self.to_template(byte).min(self.template.len())].chars().count() + 1
+    }
+
     /// The byte offset in the template that matches offset `at` of `text`; inside a value: its
     /// placeholder.
     pub fn to_template(&self, at: usize) -> usize {
@@ -109,6 +117,18 @@ pub fn param_names<'a>(statements: impl IntoIterator<Item = &'a Statement>) -> V
         }
     }
     out
+}
+
+/// A name that says its value is a secret (Respite's rule): masked when typed, in history, and
+/// not remembered.
+pub fn is_secret_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["pass", "pwd", "secret", "token", "key", "credential"].iter().any(|s| lower.contains(s))
+}
+
+/// The values to keep in history: secrets as `••••`.
+pub fn shown_params(st: &Statement, values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    st.params.iter().filter_map(|p| values.get(&p.name).map(|v| (p.name.clone(), if is_secret_param(&p.name) { "••••".into() } else { v.clone() }))).collect()
 }
 
 /// A number written bare for `:name` (MySQL's `LIMIT :n` takes no string). Unsigned only: `-:n`
@@ -145,7 +165,7 @@ fn literal(value: &str, quoted: bool, dialect: Dialect) -> (String, &'static [&'
 pub fn bind(src: &str, st: &Statement, dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
     let template = st.text(src);
     if st.params.is_empty() {
-        return Ok(Bound { text: template.into(), map: vec![] });
+        return Ok(Bound { text: template.into(), template: template.into(), map: vec![] });
     }
     let mut missing = param_names([st]);
     missing.retain(|n| !values.contains_key(n));
@@ -182,7 +202,7 @@ pub fn bind(src: &str, st: &Statement, dialect: Dialect, values: &BTreeMap<Strin
         }
     }
     let same = outside == before.concat() && within.iter().zip(&inserted).all(|(found, (_, want))| found.as_slice() == *want);
-    if same { Ok(Bound { text, map }) } else { Err(BindError::Structure) }
+    if same { Ok(Bound { template: template.into(), text, map }) } else { Err(BindError::Structure) }
 }
 
 #[cfg(test)]
@@ -261,5 +281,6 @@ mod tests {
         assert_eq!(b.to_template(10), 7);
         assert_eq!(b.to_template(b.text.find("nope").unwrap()), sql.find("nope").unwrap());
         assert_eq!(b.to_template(b.text.len()), sql.len());
+        assert_eq!(b.position(b.text.find("nope").unwrap() + 1), sql.find("nope").unwrap() + 1);
     }
 }

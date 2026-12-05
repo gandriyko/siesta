@@ -158,6 +158,7 @@ Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) →
 ## Decisions and open questions
 
 - **Connections are files in the config dir, passwords only encrypted in them** (see Connections).
+- **Query parameters are `:name` / `:'name'`, substituted as literals** (decided 2026-12-05). The syntax is psql's, so a Postgres file still runs unchanged; MySQL files with parameters run in Siesta only. Not bound: binding answers in binary where Siesta reads text, takes one statement and would have to follow the statement through the page wrapper, editing and export. With substitution every check (`read_only`, `prod`, confirmation) sees exactly the SQL that runs; the literals don't depend on session settings, and the result is split again to prove a value added no code. Identifiers can't be parameters. SQL only. History keeps the statement as written plus the values, secrets masked.
 - **Pagination, sorting and filters on the server** through a wrapper; the client never holds the whole result.
 - **Session per file + connection + database**, so `SET` and transactions behave like in a console client.
 - **The editor is clean**, as in Respite: no statuses in lines, the only button is the gutter ▶.

@@ -22,7 +22,11 @@ pub struct Entry {
     /// The database it ran on (`None`: the connection's default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// As written; the values of its `:name` parameters are in `params`.
     pub sql: String,
+    /// Parameter values it ran with; secret-looking names hold `••••`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, String>,
     pub duration_ms: u64,
     /// Rows returned (the first page for paged queries).
     #[serde(default, skip_serializing_if = "Option::is_none")]

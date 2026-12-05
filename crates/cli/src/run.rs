@@ -1,5 +1,6 @@
 //! `siesta run` / `siesta exec`: pick statements, resolve the connection, confirm, execute, print.
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use db_conn::{Connection, Connections, Driver};
 use db_exec::{DbError, Page};
 use serde_json::Value;
 use siesta_settings::{ConfirmDestructive, Settings};
-use sql_split::{Dialect, Kind, Severity, SqlFile};
+use sql_split::{Bound, Dialect, Kind, Severity, SqlFile};
 
 use crate::output::{Format, Item, YELLOW, item_json, item_text, paint, print_sql_error, put};
 use crate::{CliError, runtime};
@@ -46,6 +47,17 @@ pub struct ExecOpts {
     /// for real protection
     #[arg(long)]
     pub read_only: bool,
+    /// Value of a `:name` / `:'name'` parameter of an SQL statement (repeatable)
+    #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+    pub params: Vec<(String, String)>,
+}
+
+fn parse_param(s: &str) -> Result<(String, String), String> {
+    s.split_once('=').filter(|(n, _)| is_param_name(n)).map(|(n, v)| (n.to_string(), v.to_string())).ok_or_else(|| "expected NAME=VALUE; a name is letters, digits and _".into())
+}
+
+pub(crate) fn is_param_name(n: &str) -> bool {
+    n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[derive(Args)]
@@ -141,8 +153,12 @@ pub(crate) struct Job {
     pub name: Option<String>,
     pub line: usize,
     pub kind: Kind,
+    /// What runs: the parameters' values are in.
     pub text: String,
     pub confirm: bool,
+    pub bound: Bound,
+    /// Parameter values as history keeps them.
+    pub params: BTreeMap<String, String>,
 }
 
 pub(crate) fn kind_name(k: Kind) -> &'static str {
@@ -351,7 +367,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
     for (n, j) in jobs.iter().enumerate() {
         // Shown as running in the app's History until this iteration ends (after `record`).
         let _running = history.as_ref().and_then(|h| {
-            let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.text.clone(), ..Default::default() };
+            let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.bound.template.clone(), params: j.params.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
         let result = rt.block_on(async {
@@ -371,6 +387,11 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
                 }
             }
         });
+        // An error position counts in the text that ran: give it in the text as written.
+        let result = result.map_err(|mut e| {
+            e.position = e.position.map(|p| j.bound.position(p));
+            e
+        });
         let item = Item { file: file_name.as_deref(), name: j.name.as_deref(), line: j.line, connection: &conn.name, database: conn.database.as_deref(), result: &result, max_rows: cap };
         if let Err(e) = &result {
             exit = first_exit(exit, e);
@@ -381,7 +402,8 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
                 line: j.line,
                 connection: conn.name.clone(),
                 database: conn.database.clone(),
-                sql: j.text.clone(),
+                sql: j.bound.template.clone(),
+                params: j.params.clone(),
                 duration_ms: result.as_ref().map_or(0, |o| o.duration.as_millis() as u64),
                 rows: result.as_ref().ok().filter(|o| o.rows_affected.is_none()).map(|o| o.rows.len() as u64),
                 affected: result.as_ref().ok().and_then(|o| o.rows_affected),
@@ -394,7 +416,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
         }
         match format {
             Format::Table | Format::Csv => {
-                let heading = (jobs.len() > 1).then(|| format!("-- {} (line {})", j.name.as_deref().unwrap_or_else(|| j.text.lines().next().unwrap_or("")), j.line));
+                let heading = (jobs.len() > 1).then(|| format!("-- {} (line {})", j.name.as_deref().unwrap_or_else(|| j.bound.template.lines().next().unwrap_or("")), j.line));
                 if n > 0 {
                     put(out, "");
                 }
@@ -452,13 +474,54 @@ pub(crate) fn run(a: RunArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     if picked.is_empty() {
         return Err(CliError::new("no_statements", "no statements in file", 3).at(&a.file, None));
     }
-    let jobs = picked.into_iter().map(|i| job(&src, &file, i)).collect();
+    let jobs = jobs(&src, &file, &picked, dialect_of(conn.driver), &a.opts, Some(&a.file))?;
     execute(&env, conn, Some(&a.file), jobs, &a.opts, format, out)
 }
 
-fn job(src: &str, file: &SqlFile, i: usize) -> Job {
-    let st = &file.statements[i];
-    Job { name: st.name.clone(), line: st.line, kind: st.kind, text: st.text(src).to_string(), confirm: st.confirm }
+/// The statements to run, with `--param` values (in a terminal, missing ones are asked for) put
+/// in: everything after this — the read-only check, the confirmation — sees what will run.
+fn jobs(src: &str, file: &SqlFile, picked: &[usize], dialect: Dialect, o: &ExecOpts, path: Option<&Path>) -> Result<Vec<Job>, CliError> {
+    let at = |e: CliError, line: usize| match path {
+        Some(p) => e.at(p, Some(line)),
+        None => e.at_line(line),
+    };
+    if !o.params.is_empty() && !dialect.is_sql() {
+        return Err(CliError::new("params_unsupported", "--param works with SQL statements only", 3));
+    }
+    let mut values: BTreeMap<String, String> = o.params.iter().cloned().collect();
+    let statements: Vec<_> = picked.iter().map(|&i| &file.statements[i]).collect();
+    let names = sql_split::param_names(statements.iter().copied());
+    for n in values.keys().filter(|n| !names.contains(n)) {
+        eprintln!("{} --param {n}: no statement here has :{n}", paint("warning:", YELLOW, true));
+    }
+    let missing: Vec<&String> = names.iter().filter(|n| !values.contains_key(*n)).collect();
+    if !missing.is_empty() {
+        if agent() || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            let line = statements.iter().find(|s| s.params.iter().any(|p| &p.name == missing[0])).map_or(1, |s| s.line);
+            let err = CliError::new("missing_param", format!("no value for :{}", missing[0]), 3);
+            let hint = missing.iter().map(|n| format!("--param {n}=…")).collect::<Vec<_>>().join(" ");
+            return Err(at(err, line).hint(format!("pass {hint}")));
+        }
+        for n in missing {
+            let label = format!("{n}: ");
+            let answer = if sql_split::is_secret_param(n) {
+                rpassword::prompt_password(label)
+            } else {
+                eprint!("{label}");
+                let mut s = String::new();
+                std::io::stdin().read_line(&mut s).map(|_| s.trim_end_matches(['\r', '\n']).to_string())
+            };
+            values.insert(n.clone(), answer.map_err(|e| CliError::new("io_error", e.to_string(), 3))?);
+        }
+    }
+    statements
+        .into_iter()
+        .map(|st| {
+            let bound = sql_split::bind(src, st, dialect, &values).map_err(|e| at(CliError::new("param_rejected", e.to_string(), 3), st.line))?;
+            let params = sql_split::shown_params(st, &values);
+            Ok(Job { name: st.name.clone(), line: st.line, kind: st.kind, text: bound.text.clone(), confirm: st.confirm, bound, params })
+        })
+        .collect()
 }
 
 /// `siesta exec`.
@@ -477,7 +540,8 @@ pub(crate) fn exec(a: ExecArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let conn = env.resolve(a.opts.conn.connection.as_deref(), None)?.with_database(a.opts.conn.database.as_deref());
     let file = sql_split::split(&sql, dialect_of(conn.driver));
     check_parse(&sql, &file, None)?;
-    let jobs = (0..file.statements.len()).map(|i| job(&sql, &file, i)).collect();
+    let all: Vec<usize> = (0..file.statements.len()).collect();
+    let jobs = jobs(&sql, &file, &all, dialect_of(conn.driver), &a.opts, None)?;
     execute(&env, conn, None, jobs, &a.opts, format, out)
 }
 
@@ -540,7 +604,9 @@ mod tests {
     }
 
     fn job_of(sql: &str, confirm: bool) -> Job {
-        Job { name: None, line: 1, kind: Kind::Other, text: sql.into(), confirm }
+        let file = sql_split::split(sql, PG);
+        let bound = sql_split::bind(sql, &file.statements[0], PG, &BTreeMap::new()).unwrap();
+        Job { name: None, line: 1, kind: Kind::Other, text: sql.into(), confirm, bound, params: BTreeMap::new() }
     }
 
     #[test]

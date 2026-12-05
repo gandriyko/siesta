@@ -308,10 +308,14 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
             eprintln!("{} {}:{}: {}", paint("warning:", output::YELLOW, true), f.display(), line_of(&src, d.range.start), d.message);
         }
         for st in &file.statements {
-            rows.push(json!({ "file": f.display().to_string(), "line": st.line, "name": st.name, "statement": st.label(&src), "kind": kind_name(st.kind) }));
+            let mut row = json!({ "file": f.display().to_string(), "line": st.line, "name": st.name, "statement": st.label(&src), "kind": kind_name(st.kind) });
+            if !st.params.is_empty() {
+                row["params"] = json!(sql_split::param_names([st]));
+            }
+            rows.push(row);
         }
     }
-    emit_objects(out, format, &["file", "line", "name", "statement", "kind"], &rows);
+    emit_objects(out, format, &["file", "line", "name", "statement", "kind", "params"], &rows);
     Ok(0)
 }
 

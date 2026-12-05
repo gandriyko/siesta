@@ -85,6 +85,28 @@ fn agent_on_prod_runs_only_reads() {
 }
 
 #[test]
+fn params_are_put_in_before_every_check() {
+    let e = Env::new(&[("ro", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "read_only": true}"#), ("es", r#"{"driver": "elasticsearch", "host": "127.0.0.1", "port": 1}"#)]);
+    let f = e.dir.path().join("a.sql");
+    std::fs::write(&f, "-- @connection ro\n-- @name q\nSELECT * FROM t WHERE a = :a AND b = :'b';\nDELETE FROM t WHERE a = :a;\n").unwrap();
+    let file = f.to_str().unwrap();
+    let code_of = |args: &[&str]| {
+        let mut a = args.to_vec();
+        a.extend(["--output", "json"]);
+        let (code, v, _) = e.go(&a);
+        (code, v["error"]["code"].as_str().unwrap_or_default().to_string())
+    };
+    assert_eq!(code_of(&["run", file, "q", "--param", "a=1"]), (3, "missing_param".into()));
+    // Values in, it gets as far as the dead server; the write is refused on read_only.
+    assert_eq!(code_of(&["run", file, "q", "--param", "a=1", "--param", "b='; DROP TABLE t"]), (2, "connection_failed".into()));
+    assert_eq!(code_of(&["run", file, "#2", "--param", "a=1"]), (4, "read_only_refused".into()));
+    assert_eq!(code_of(&["exec", "-c", "es", "--param", "a=1", "GET /"]), (3, "params_unsupported".into()));
+    assert_eq!(e.go(&["run", file, "--param", "a b=1"]).0, 3);
+    let (_, v, _) = e.go(&["list", file, "--output", "json"]);
+    assert_eq!(v[0]["params"], serde_json::json!(["a", "b"]));
+}
+
+#[test]
 fn list_prints_statements() {
     let e = Env::new(&[]);
     std::fs::write(e.dir.path().join("a.sql"), "-- @name one\nSELECT 1;\nDELETE FROM t;\n").unwrap();
