@@ -147,6 +147,46 @@ fn a_failed_check_without_a_password_says_where_the_user_types_it() {
 }
 
 #[test]
+fn export_refuses_before_connecting() {
+    let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "prod": true}"#)]);
+    let home = std::env::var_os("HOME");
+    unsafe { std::env::set_var("HOME", e.dir.path()) };
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let downloads = e.dir.path().join("Downloads");
+    let code = |args: &[&str]| {
+        let mut a = vec!["export", "-c", "live"];
+        a.extend(args);
+        e.go(&a).0
+    };
+    // File names that would leave ~/Downloads, hide, or become something else than data.
+    for name in ["../x.csv", "/tmp/x.csv", "a/b.csv", ".x.csv", "x.sh", "x", "", "a\nb.csv"] {
+        assert_eq!(code(&[&format!("--download={name}"), "--sql=SELECT 1"]), 3, "{name:?}");
+    }
+    assert!(!downloads.exists());
+    assert_eq!(code(&["--download=x.csv", "--format=json", "--sql=SELECT 1"]), 3);
+    // Writes never run again; on prod an agent can't confirm.
+    assert_eq!(code(&["--sql=DELETE FROM t"]), 3);
+    assert_eq!(code(&["--sql=SELECT 1; SELECT 2"]), 3);
+    assert_eq!(code(&["--yes", "--sql=-- @confirm\nSELECT 1"]), 4);
+    // An existing file, or a link, is refused before the query runs.
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(downloads.join("old.csv"), "keep").unwrap();
+    std::os::unix::fs::symlink(e.dir.path().join("nowhere"), downloads.join("link.csv")).unwrap();
+    for name in ["old.csv", "link.csv"] {
+        assert_eq!(code(&[&format!("--download={name}"), "--sql=SELECT 1"]), 3);
+    }
+    assert_eq!(std::fs::read_to_string(downloads.join("old.csv")).unwrap(), "keep");
+    // A failed export leaves no file behind.
+    assert_eq!(code(&["--download=new.csv", "--sql=SELECT 1"]), 2);
+    assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 2);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    match home {
+        Some(h) => unsafe { std::env::set_var("HOME", h) },
+        None => unsafe { std::env::remove_var("HOME") },
+    }
+}
+
+#[test]
 fn undecryptable_password_exits_2_with_a_clear_message() {
     let e = Env::new(&[("cfg-enc", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "password_enc": "v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#)]);
     let (code, _, text) = e.go(&["connections", "test", "cfg-enc", "--output", "json"]);

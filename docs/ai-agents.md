@@ -6,13 +6,14 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 
 ## MCP server
 
-`siesta mcp` is a stdio MCP server with six tools:
+`siesta mcp` is a stdio MCP server with seven tools:
 
 | Tool | What it does |
 |---|---|
 | `connections` | Connections, secrets masked |
 | `test_connection` | Opens a connection, reports the server version |
 | `databases` | Databases the credentials can access |
+| `export` | Every row of one read into a new file in `~/Downloads`; only the path and row count come back |
 | `schema` | Names of tables and views (filtered on request); columns, indexes and DDL of one table |
 | `list_statements` | Statements of a `.sql` / `.es` / `.mongodb.js` file or folder |
 | `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver; `params` fills `:name` |

@@ -36,6 +36,7 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
 | `siesta list [PATH]` | Statements in a `.sql` / `.es` / `.mongodb.js` file or directory: file, line, name, first line, kind |
 | `siesta run FILE [STATEMENTS]...` | Run statements of a file (none named = all, in file order) |
 | `siesta exec [SQL]` | Run SQL from the argument, or from stdin when omitted or `-`; may hold several statements |
+| `siesta export [FILE] [STATEMENT]` | Every row of one read as CSV / JSON / JSON Lines, to stdout or a new file in `~/Downloads` (options below) |
 | `siesta connections` | Connections of `~/.config/siesta/connections/`, secrets masked, with `password: set` / `none` |
 | `siesta connections list` | The same as `siesta connections` |
 | `siesta connections test NAME` | Open a connection and report the server version |
@@ -66,6 +67,16 @@ is always a string; `:name` writes an unsigned number bare (`LIMIT :n`), anythin
 parameters: `::` casts, `:=`, array slices `a[lo:hi]`, text in strings and comments; `:"name"` is refused.
 `.es` / `.mongodb.js` have none (`params_unsupported`). `list` shows each statement's `params`.
 The app asks for the values in a dialog.
+
+`export` options (one statement, a read; `run` / `exec` stay capped by `--max-rows`, `export` is not):
+
+- `siesta export report.sql @users --format jsonl > users.jsonl`, or `siesta export -c dev --sql 'SELECT …'`.
+- `--sql SQL` — one statement instead of a file (`-` = stdin); needs `-c`.
+- `--format csv|json|jsonl` — default `csv`; MongoDB: `json` / `jsonl`. Elasticsearch: not supported yet.
+- `--download NAME` — write `~/Downloads/NAME` (`.csv`, `.json`, `.jsonl`; a plain name; never overwrites; at most
+  1 GiB) and print `{"path", "rows"}`.
+- `-c`, `-d`, `--param`, `--read-only`, `--yes` as for `run`. Errors go to stderr; stdout carries only data.
+- The statement timeout applies (30 s on `prod` by default).
 
 `schema` options:
 
@@ -99,7 +110,8 @@ SIGINT (<kbd>Ctrl</kbd> <kbd>C</kbd>) or SIGTERM while a statement runs cancels 
 
 `siesta mcp` serves the commands as MCP tools over stdio, for clients without a shell:
 `connections`, `test_connection` and `databases` (`connection`), `schema` (`table`, `connection`, `database`, `ddl`, `filter`, `detail`; without `table` it returns names only unless `detail`), `list_statements` (`path`) and
-`run_sql` — `sql` (as `exec`) or `file` with `statements` (as `run`), plus `connection`, `database`,
+`export` (`file_name`, `sql` or `file` + `statement`, `connection`, `database`, `params`; writes a new file in
+`~/Downloads`, returns only its path and row count), `run_sql` — `sql` (as `exec`) or `file` with `statements` (as `run`), plus `connection`, `database`,
 `params` (`{name: value}`, as `--param`), `max_rows`. On an Elasticsearch connection `run_sql`'s `sql` holds `.es` requests, on a MongoDB connection mongosh calls (see below). Each tool returns the command's JSON output; a non-zero exit code sets `isError` and is
 appended to the text. A cancelled tool call (the client's `notifications/cancelled`, e.g. <kbd>Esc</kbd>
 in Claude Code) cancels its statement on the server and gets no reply. `run_sql` never passes `--yes` and cannot answer a prompt. Refused with `4`

@@ -721,7 +721,7 @@ impl Session {
     /// page's sort and filters (its offset and size don't apply). `progress` counts the rows.
     /// Cancel with [`CancelHandle`]. Never retried on a lost connection: rows are already out.
     /// The caller calls `w.finish()` on success.
-    pub async fn export<W: std::io::Write + Send>(&mut self, sql: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+    pub async fn export<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         if kind == Kind::Other {
             return Err(DbError::msg("Only reads can be exported: this statement would run again").into());
         }
@@ -742,7 +742,7 @@ impl Session {
         })
     }
 
-    async fn export_sql<W: std::io::Write + Send>(&mut self, sql: &str, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+    async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         self.guard(sql).await?;
         let d = self.dialect();
         let shaped = wrap::has_filters(page) || !page.sort.is_empty();

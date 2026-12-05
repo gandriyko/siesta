@@ -36,6 +36,9 @@ pub struct Entry {
     pub affected: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// An export of every row: `csv → /path` (or `→ stdout`); `rows` is the count written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<String>,
     /// Still executing: read from `history/running/` ([`Store::running`]), not stored.
     #[serde(skip)]
     pub running: bool,
@@ -44,6 +47,9 @@ pub struct Entry {
 impl Entry {
     /// `rows` / `affected` / the error, as one short text.
     pub fn outcome(&self) -> String {
+        if let (Some(x), None, Some(n)) = (&self.export, &self.error, self.rows) {
+            return format!("{n} row{} exported: {x}", if n == 1 { "" } else { "s" });
+        }
         match (&self.error, self.affected, self.rows) {
             (Some(e), ..) => e.lines().next().unwrap_or("").to_string(),
             (None, Some(n), _) => format!("{n} affected"),

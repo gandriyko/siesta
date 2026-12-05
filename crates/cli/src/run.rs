@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use db_conn::{Connection, Connections, Driver};
-use db_exec::{DbError, Page};
+use db_exec::{DbError, ExportError, ExportFormat, Page, PartFile, Writer};
 use serde_json::Value;
 use siesta_settings::{ConfirmDestructive, Settings};
 use sql_split::{Bound, Dialect, Kind, Severity, SqlFile};
@@ -76,6 +76,53 @@ pub struct ExecArgs {
     pub sql: Option<String>,
     #[command(flatten)]
     pub opts: ExecOpts,
+}
+
+#[derive(Args)]
+pub struct ExportArgs {
+    /// Query file; its statement is `STATEMENT`, or its only one
+    #[arg(required_unless_present = "sql")]
+    pub file: Option<PathBuf>,
+    /// `@name`, `:LINE` or `#N`
+    pub statement: Option<String>,
+    /// One statement instead of a file (`-` reads stdin); needs `-c`
+    #[arg(long, conflicts_with = "file", allow_hyphen_values = true)]
+    pub sql: Option<String>,
+    #[command(flatten)]
+    pub conn: ConnArgs,
+    /// [default: by the `--download` name, else csv]; MongoDB: json or jsonl
+    #[arg(long, value_enum)]
+    pub format: Option<FileFormat>,
+    /// Value of a `:name` / `:'name'` parameter of an SQL statement (repeatable)
+    #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+    pub params: Vec<(String, String)>,
+    /// Answer the `-- @confirm` question
+    #[arg(long)]
+    pub yes: bool,
+    /// Force the connection read-only
+    #[arg(long)]
+    pub read_only: bool,
+    /// Write to a new file of this name in ~/Downloads instead of stdout: `.csv`, `.json` or
+    /// `.jsonl`, never over an existing file, at most 1 GiB
+    #[arg(long, value_name = "NAME")]
+    pub download: Option<String>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum FileFormat {
+    Csv,
+    Json,
+    Jsonl,
+}
+
+impl From<FileFormat> for ExportFormat {
+    fn from(f: FileFormat) -> Self {
+        match f {
+            FileFormat::Csv => ExportFormat::Csv,
+            FileFormat::Json => ExportFormat::Json,
+            FileFormat::Jsonl => ExportFormat::Jsonl,
+        }
+    }
 }
 
 /// Settings and connections (both from the config dir).
@@ -310,13 +357,10 @@ pub(crate) fn row_limit(flag: Option<usize>, hard: usize) -> usize {
     }
 }
 
-/// Opens the session, runs the jobs in order and prints one result per statement.
-/// JSON: one object, or an array for several statements; JSON lines: one object per line.
-pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs: Vec<Job>, o: &ExecOpts, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
-    if jobs.is_empty() {
-        return Err(CliError::new("no_statements", "nothing to run", 3));
-    }
-    conn.read_only |= o.read_only;
+/// Everything that can refuse a batch, before anything runs: `read_only` (also what an agent gets
+/// on `prod`) and the confirmations.
+fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>, read_only: bool, yes: bool) -> Result<(), CliError> {
+    conn.read_only |= read_only;
     // An agent on prod only reads: the connection is read-only for it (client check and server
     // session), so data it reads can't talk it into a change; the user runs changes themselves.
     let agent_on_prod = conn.prod && agent();
@@ -324,7 +368,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
     conn.read_only |= agent_on_prod;
     if conn.read_only {
         // Before any confirmation and before anything runs: a refusal never leaves a half-run batch.
-        for j in &jobs {
+        for j in jobs {
             if let Err(e) = db_exec::read_only_check(&j.text, dialect_of(conn.driver)) {
                 let err = if refused == "prod_refused" {
                     let m = e.message.replacen("Read-only connection", "Production connection (an agent only reads)", 1);
@@ -339,7 +383,57 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             }
         }
     }
-    confirm(env, &conn, &jobs, file, o.yes && !agent(), agent_on_prod)?;
+    confirm(env, conn, jobs, file, yes && !agent(), agent_on_prod)
+}
+
+/// The history of this run, marked `cli` / `mcp`; one that cannot be opened only warns.
+fn history(env: &Env) -> Option<db_exec::history::Store> {
+    siesta_settings::data_dir().and_then(|b| db_exec::history::Store::open(&b).inspect_err(|e| eprintln!("{} history disabled: {e}", paint("warning:", YELLOW, true))).ok()).map(|mut h| {
+        h.total = env.settings.history.total;
+        h
+    })
+}
+
+fn source() -> &'static str {
+    if agent_on_mcp() { "mcp" } else { "cli" }
+}
+
+type Signals = Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>;
+
+/// From here SIGINT / SIGTERM cancel the running statement on the server instead of killing the
+/// process (the server would go on running it).
+fn signals(rt: &tokio::runtime::Runtime) -> Signals {
+    use tokio::signal::unix::{SignalKind, signal};
+    let _rt = rt.enter();
+    signal(SignalKind::interrupt()).ok().zip(signal(SignalKind::terminate()).ok())
+}
+
+/// Runs `f`; a signal cancels its statement (setting `stopped`) and waits for it to end. A second
+/// signal exits at once.
+async fn cancellable<T>(f: impl Future<Output = T>, cancel: &db_exec::CancelHandle, signals: &mut Signals, stopped: &mut bool) -> T {
+    tokio::pin!(f);
+    tokio::select! {
+        r = &mut f => return r,
+        _ = stop_signal(signals) => *stopped = true,
+    }
+    // Repeated: a cancel that reaches the server before the statement does is a no-op.
+    loop {
+        let _ = cancel.cancel().await;
+        tokio::select! {
+            r = &mut f => return r,
+            _ = stop_signal(signals) => std::process::exit(130),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+/// Opens the session, runs the jobs in order and prints one result per statement.
+/// JSON: one object, or an array for several statements; JSON lines: one object per line.
+pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs: Vec<Job>, o: &ExecOpts, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
+    if jobs.is_empty() {
+        return Err(CliError::new("no_statements", "nothing to run", 3));
+    }
+    authorize(env, &mut conn, &jobs, file, o.read_only, o.yes)?;
     let cap = row_limit(o.max_rows, env.settings.results.max_rows);
     let rt = runtime();
     let mut session = crate::connect(&rt, env, &conn)?;
@@ -348,20 +442,12 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
     let file_name = file.map(|p| p.display().to_string());
     let (mut exit, mut items) = (0, Vec::new());
     // Every statement that ran is recorded like a GUI run, marked `cli` or `mcp`; SQL from `exec`
-    // has no file. A history that cannot be written only warns.
-    let source = if agent_on_mcp() { "mcp" } else { "cli" };
+    // has no file.
+    let source = source();
     let history_file = file.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())).unwrap_or_default();
-    let history = siesta_settings::data_dir().and_then(|b| db_exec::history::Store::open(&b).inspect_err(|e| eprintln!("{} history disabled: {e}", paint("warning:", YELLOW, true))).ok()).map(|mut h| {
-        h.total = env.settings.history.total;
-        h
-    });
-    // From here SIGINT / SIGTERM cancel the running statement on the server instead of killing the
-    // process (the server would go on running it); the run then stops. A second signal exits at once.
-    let mut signals = {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _rt = rt.enter();
-        signal(SignalKind::interrupt()).ok().zip(signal(SignalKind::terminate()).ok())
-    };
+    let history = history(env);
+    // A signal also stops the run: later statements do not run.
+    let mut signals = signals(&rt);
     let cancel = session.cancel_handle();
     let mut stopped = false;
     for (n, j) in jobs.iter().enumerate() {
@@ -370,23 +456,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.bound.template.clone(), params: j.params.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
-        let result = rt.block_on(async {
-            let run = session.run(&j.text, j.kind, &page);
-            tokio::pin!(run);
-            tokio::select! {
-                r = &mut run => return r,
-                _ = stop_signal(&mut signals) => stopped = true,
-            }
-            // Repeated: a cancel that reaches the server before the statement does is a no-op.
-            loop {
-                let _ = cancel.cancel().await;
-                tokio::select! {
-                    r = &mut run => return r,
-                    _ = stop_signal(&mut signals) => std::process::exit(130),
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-        });
+        let result = rt.block_on(cancellable(session.run(&j.text, j.kind, &page), &cancel, &mut signals, &mut stopped));
         // An error position counts in the text that ran: give it in the text as written.
         let result = result.map_err(|mut e| {
             e.position = e.position.map(|p| j.bound.position(p));
@@ -543,6 +613,132 @@ pub(crate) fn exec(a: ExecArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let all: Vec<usize> = (0..file.statements.len()).collect();
     let jobs = jobs(&sql, &file, &all, dialect_of(conn.driver), &a.opts, None)?;
     execute(&env, conn, None, jobs, &a.opts, format, out)
+}
+
+/// The most `--download` writes.
+const MAX_DOWNLOAD: u64 = 1 << 30;
+
+/// `--download NAME` as a path: a plain, visible file name with an export extension, in
+/// `~/Downloads`. The MCP tool relies on these limits.
+fn download_target(name: &str) -> Result<(PathBuf, ExportFormat), CliError> {
+    let bad = |m: &str| CliError::new("bad_file_name", format!("'{name}': {m}"), 3);
+    if name.is_empty() || name.len() > 200 || name.starts_with('.') || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return Err(bad("give a plain file name: no folders, no leading dot"));
+    }
+    let format = ExportFormat::of(Path::new(name)).ok_or_else(|| bad("the name ends in .csv, .json or .jsonl"))?;
+    let home = std::env::home_dir().ok_or_else(|| CliError::new("io_error", "no home directory", 3))?;
+    Ok((home.join("Downloads").join(name), format))
+}
+
+fn file_error(target: &Path, e: std::io::Error) -> CliError {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        CliError::new("file_exists", format!("{} already exists: files are never overwritten", target.display()), 3).hint("pick another name")
+    } else {
+        CliError::new("io_error", format!("{}: {e}", target.display()), 3)
+    }
+}
+
+/// `siesta export`: every row of one read, to stdout or to a new file in `~/Downloads`.
+pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError> {
+    let download = a.download.as_deref().map(download_target).transpose()?;
+    let format = match (&download, a.format.map(ExportFormat::from)) {
+        (Some((_, by_name)), Some(f)) if *by_name != f => return Err(CliError::new("bad_argument", format!("--format {} does not match the file name", f.name()), 3)),
+        (Some((_, by_name)), _) => *by_name,
+        (None, f) => f.unwrap_or(ExportFormat::Csv),
+    };
+    // Before the query runs; publishing decides again, atomically.
+    if let Some((target, _)) = &download
+        && target.symlink_metadata().is_ok()
+    {
+        return Err(file_error(target, std::io::ErrorKind::AlreadyExists.into()));
+    }
+    let env = Env::load();
+    let path = a.file.as_deref();
+    let src = match (path, a.sql.as_deref()) {
+        (Some(f), _) => std::fs::read_to_string(f).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(f, None))?,
+        (None, Some("-")) => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s).map_err(|e| CliError::new("io_error", e.to_string(), 3))?;
+            s
+        }
+        (None, sql) => sql.unwrap_or_default().to_string(),
+    };
+    let top = path.map(|f| sql_split::split(&src, siesta_workspace::file_dialect(f)));
+    let mut conn = env.resolve(a.conn.connection.as_deref(), top.as_ref().and_then(|t| t.connection.as_deref()))?;
+    if let Some(f) = path
+        && let Some(m) = siesta_workspace::mismatch(f, dialect_of(conn.driver))
+    {
+        return Err(CliError::new("connection_mismatch", format!("connection '{}' can't run this file: {m}", conn.name), 3).at(f, None));
+    }
+    conn = conn.with_database(a.conn.database.as_deref().or(top.as_ref().and_then(|t| t.database.as_deref())));
+    let dialect = dialect_of(conn.driver);
+    let file = sql_split::split(&src, dialect);
+    check_parse(&src, &file, path)?;
+    let picked = match (&a.statement, path) {
+        (Some(s), Some(f)) => find(&src, &file, s, f)?,
+        _ if file.statements.len() == 1 => 0,
+        _ => return Err(CliError::new("one_statement", format!("export takes one statement, there are {}", file.statements.len()), 3).hint("name it: @name, :LINE or #N")),
+    };
+    let o = ExecOpts { params: a.params.clone(), ..Default::default() };
+    let jobs = jobs(&src, &file, &[picked], dialect, &o, path)?;
+    let job = &jobs[0];
+    if job.kind == Kind::Other {
+        return Err(CliError::new("not_a_read", "only reads can be exported: this statement would run again", 3).at_line(job.line));
+    }
+    authorize(&env, &mut conn, &jobs, path, a.read_only, a.yes)?;
+
+    let mut part = download.as_ref().map(|(target, _)| {
+        std::fs::create_dir_all(target.parent().unwrap_or(Path::new("."))).and_then(|()| PartFile::create(target, MAX_DOWNLOAD)).map_err(|e| file_error(target, e))
+    }).transpose()?;
+    let rt = runtime();
+    let mut session = crate::connect(&rt, &env, &conn)?;
+    let history = history(&env);
+    let history_file = path.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())).unwrap_or_default();
+    let to = download.as_ref().map_or("stdout".to_string(), |(t, _)| t.display().to_string());
+    let entry = db_exec::history::Entry { source: source().into(), line: job.line, connection: conn.name.clone(), database: conn.database.clone(), sql: job.bound.template.clone(), params: job.params.clone(), export: Some(format!("{} → {to}", format.name())), ..Default::default() };
+    let _running = history.as_ref().and_then(|h| h.begin(&history_file, entry.clone()).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok());
+    let started = std::time::Instant::now();
+    let mut signals = signals(&rt);
+    let cancel = session.cancel_handle();
+    let sink: Box<dyn Write + '_> = match &mut part {
+        Some(p) => Box::new(p),
+        None => Box::new(std::io::BufWriter::new(&mut *out)),
+    };
+    let mut writer = Writer::new(sink, format);
+    let progress = std::sync::atomic::AtomicU64::new(0);
+    let page = Page::default();
+    let result = rt.block_on(cancellable(session.export(&job.text, job.kind, &page, &mut writer, &progress), &cancel, &mut signals, &mut false));
+    let result = result.and_then(|()| writer.finish().map(|(sink, rows)| { drop(sink); rows }).map_err(ExportError::from));
+    // The reader went away (`| head`): not a failure.
+    if download.is_none()
+        && matches!(&result, Err(ExportError::Write(e)) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    {
+        return Ok(0);
+    }
+    let result = result.map_err(|e| match e {
+        ExportError::Db(mut e) => {
+            e.position = e.position.map(|p| job.bound.position(p));
+            let code = if e.connection_lost { "connection_lost" } else if e.refused { "read_only_refused" } else { "sql_error" };
+            CliError::new(code, e.to_string(), sql_exit(&e))
+        }
+        e => CliError::new("export_failed", e.to_string(), 3),
+    });
+    let result = result.and_then(|rows| match (part.take(), &download) {
+        (Some(p), Some((target, _))) => p.publish(false).map(|()| rows).map_err(|e| file_error(target, e)),
+        _ => Ok(rows),
+    });
+    if let Some(h) = &history {
+        let entry = db_exec::history::Entry { duration_ms: started.elapsed().as_millis() as u64, rows: result.as_ref().ok().copied(), error: result.as_ref().err().map(|e| e.message.clone()), ..entry };
+        if let Err(e) = h.record(&history_file, entry) {
+            eprintln!("{} history: {e}", paint("warning:", YELLOW, true));
+        }
+    }
+    let rows = result?;
+    rt.block_on(session.close());
+    if let Some((target, _)) = &download {
+        put(out, serde_json::json!({ "path": target.display().to_string(), "rows": rows }).to_string());
+    }
+    Ok(0)
 }
 
 #[cfg(test)]

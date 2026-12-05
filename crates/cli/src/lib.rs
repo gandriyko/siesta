@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sql_split::{Dialect, Kind};
 
 use output::{Format, RED, emit_objects, paint, put, render_csv, render_table};
-use run::{ConnArgs, Env, ExecArgs, RunArgs, dialect_of, kind_name, line_of};
+use run::{ConnArgs, Env, ExecArgs, ExportArgs, RunArgs, dialect_of, kind_name, line_of};
 
 #[derive(Parser)]
 #[command(name = "siesta", version, about = "Lightweight SQL client: Postgres, MySQL / MariaDB, Elasticsearch and MongoDB")]
@@ -38,6 +38,8 @@ enum Cmd {
     Run(RunArgs),
     /// Run SQL from an argument or stdin
     Exec(ExecArgs),
+    /// Every row of one read as CSV / JSON / JSON Lines, to stdout or a new file in ~/Downloads
+    Export(ExportArgs),
     /// Connections of the config dir `~/.config/siesta/connections/` (secrets masked)
     Connections {
         #[command(subcommand)]
@@ -48,7 +50,7 @@ enum Cmd {
     /// Tables, columns and indexes of a connection (for writing correct SQL)
     Schema(SchemaArgs),
     /// MCP server on stdio for AI agents (tools: connections, test_connection,
-    /// databases, schema, list_statements, run_sql; on read_only and prod connections only reads)
+    /// databases, schema, list_statements, run_sql, export; on read_only and prod connections only reads)
     Mcp,
 }
 
@@ -99,12 +101,14 @@ impl Cli {
             Cmd::Run(a) => a.opts.output,
             Cmd::Exec(a) => a.opts.output,
             Cmd::Schema(a) => a.output,
+            // stdout carries only data: errors go to stderr as text.
+            Cmd::Export(_) => Some(Format::Table),
             Cmd::Mcp => None,
         })
     }
 }
 
-const COMMANDS: &[&str] = &["list", "run", "exec", "connections", "schema", "mcp", "help", "--help", "-h", "--version", "-V"];
+const COMMANDS: &[&str] = &["list", "run", "exec", "export", "connections", "schema", "mcp", "help", "--help", "-h", "--version", "-V"];
 
 /// Whether these arguments (without the program name) are a CLI call; otherwise they mean
 /// "open the GUI": nothing, `open`, a path.
@@ -148,6 +152,7 @@ fn dispatch(cli: Cli, out: &mut dyn Write) -> Result<u8, CliError> {
         Cmd::List { path, output: _ } => list(&path.unwrap_or_else(|| ".".into()), format, out),
         Cmd::Run(a) => run::run(a, out),
         Cmd::Exec(a) => run::exec(a, out),
+        Cmd::Export(a) => run::export(a, out),
         Cmd::Connections { cmd: None | Some(ConnCmd::List), .. } => connections(format, out),
         Cmd::Connections { cmd: Some(ConnCmd::Test { name }), .. } => test_connection(&name, format, out),
         Cmd::Connections { cmd: Some(ConnCmd::Databases { name }), .. } => databases(&name, format, out),

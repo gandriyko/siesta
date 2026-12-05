@@ -238,31 +238,60 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
                 }
                 _ => return Err("give exactly one of 'sql' or 'file'".into()),
             }
-            match a.get("params") {
-                None | Some(Value::Null) => {}
-                Some(Value::Object(o)) => {
-                    for (name, value) in o {
-                        let value = match value {
-                            Value::String(s) => s.clone(),
-                            Value::Number(_) | Value::Bool(_) => value.to_string(),
-                            _ => return Err(format!("parameter '{name}' must be a string, number or boolean")),
-                        };
-                        if !crate::run::is_param_name(name) {
-                            return Err(format!("'{name}' is not a parameter name (letters, digits and _)"));
-                        }
-                        // One argument: nothing in a value can become a flag.
-                        v.push(format!("--param={name}={value}"));
-                    }
-                }
-                Some(_) => return Err("'params' must be an object: {name: value}".into()),
-            }
+            params(a, &mut v)?;
             conn(&mut v);
             opt(&mut v, "max_rows", "--max-rows");
             v.extend(json);
         }
+        "export" => {
+            // The CLI enforces the limits of `--download`: a plain name, ~/Downloads, no overwrite.
+            v.push(format!("--download={}", str_of("file_name").ok_or("give 'file_name'")?));
+            conn(&mut v);
+            params(a, &mut v)?;
+            match (str_of("sql"), str_of("file"), str_of("statement")) {
+                (Some(sql), None, None) => {
+                    input = Some(sql);
+                    v.push("--sql=-".into());
+                }
+                (None, Some(file), statement) => {
+                    query_file(&file)?;
+                    v.extend(["--".into(), file]);
+                    match statement {
+                        Some(s) if s.starts_with(['@', ':', '#']) => v.push(s),
+                        Some(s) => return Err(format!("statement {s} is not @name, :LINE or #N")),
+                        None => {}
+                    }
+                }
+                _ => return Err("give exactly one of 'sql' or 'file' (with an optional 'statement')".into()),
+            }
+            v.insert(0, "export".into());
+        }
         _ => return Err(format!("unknown tool '{tool}'")),
     }
     Ok((v, input))
+}
+
+/// The `params` object as `--param` arguments.
+fn params(a: &Value, v: &mut Vec<String>) -> Result<(), String> {
+    match a.get("params") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(o)) => {
+            for (name, value) in o {
+                let value = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Number(_) | Value::Bool(_) => value.to_string(),
+                    _ => return Err(format!("parameter '{name}' must be a string, number or boolean")),
+                };
+                if !crate::run::is_param_name(name) {
+                    return Err(format!("'{name}' is not a parameter name (letters, digits and _)"));
+                }
+                // One argument: nothing in a value can become a flag.
+                v.push(format!("--param={name}={value}"));
+            }
+            Ok(())
+        }
+        Some(_) => Err("'params' must be an object: {name: value}".into()),
+    }
 }
 
 fn tools() -> Value {
@@ -300,6 +329,12 @@ fn tools() -> Value {
                    "connection": connection, "database": database,
                    "max_rows": json!({"type": "integer", "description": "Rows per statement (default 100; 0 = the results.max_rows cap)"})}),
             &[], false),
+        tool("export", "Save every row of one read (SELECT, or a MongoDB find / aggregate) as a new file in the user's ~/Downloads; the rows are not returned, only the path and their count. \
+            Existing files are never overwritten; at most 1 GiB. Give `sql` (with `connection`) or a `file` with an optional `statement`. Writes to the database are refused.",
+            json!({"file_name": s("Name only, ending in .csv, .json or .jsonl (MongoDB: .json / .jsonl); no folders"),
+                   "sql": s("One statement"), "file": s("A .sql / .mongodb.js file instead of `sql`"), "statement": s("`@name`, `:LINE` or `#N` of `file`; needed when it holds several"),
+                   "params": json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}, "description": "SQL only: values of `:name` parameters"}),
+                   "connection": connection, "database": database}), &["file_name"], false),
     ])
 }
 
@@ -319,6 +354,7 @@ mod tests {
             let n = t["name"].as_str().unwrap();
             let args = match n {
                 "test_connection" | "databases" => json!({"connection": "dev"}),
+                "export" => json!({"file_name": "a.csv", "sql": "SELECT 1"}),
                 _ => json!({"sql": "SELECT 1"}),
             };
             assert!(argv(n, &args).is_ok(), "{n}");
@@ -330,6 +366,12 @@ mod tests {
         let (v, _) = argv("run_sql", &json!({"file": "a.sql", "statements": ["@users", ":3"]})).unwrap();
         assert_eq!(v.join(" "), "run a.sql @users :3 --output json");
         assert!(!v.contains(&"--yes".to_string()));
+        let (v, input) = argv("export", &json!({"file_name": "--yes", "sql": "SELECT 1", "connection": "dev"})).unwrap();
+        assert_eq!((v.join(" ").as_str(), input.as_deref()), ("export --download=--yes --connection=dev --sql=-", Some("SELECT 1")));
+        assert_eq!(argv("export", &json!({"file_name": "a.csv", "file": "a.sql", "statement": "@u", "params": {"a": 1}})).unwrap().0.join(" "), "export --download=a.csv --param=a=1 -- a.sql @u");
+        assert!(argv("export", &json!({"file_name": "a.csv", "file": "a.sql", "statement": "--yes"})).is_err());
+        assert!(argv("export", &json!({"file_name": "a.csv"})).is_err());
+        assert!(argv("export", &json!({"sql": "x"})).is_err());
         let (v, _) = argv("run_sql", &json!({"sql": "SELECT :a, :b", "params": {"a": "--yes", "b": 5}})).unwrap();
         assert_eq!(v.join(" "), "exec - --param=a=--yes --param=b=5 --output json");
         for bad in [json!({"a=b": 1}), json!({"--yes": 1}), json!({"a": [1]}), json!([1])] {

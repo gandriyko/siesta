@@ -11,6 +11,7 @@ The desktop app and the CLI are one binary: `siesta` with no arguments opens the
 | `siesta list [PATH]` | Statements of a file or folder: file, line, name, first line |
 | `siesta run FILE [STATEMENTS]…` | Run statements of a file (all of them, in order, when none are named) |
 | `siesta exec [SQL]` | Run SQL from an argument or stdin |
+| `siesta export [FILE] [STATEMENT]` | Every row of one read (`--format csv\|json\|jsonl`) to stdout, or with `--download NAME` to a new file in `~/Downloads`; `--sql` instead of a file |
 | `siesta schema [TABLE]` | Tables, columns and indexes; `--names` lists names only, `--filter TEXT` narrows them, `--ddl` prints `CREATE TABLE` |
 | `siesta connections` | Connections, secrets masked |
 | `siesta connections test NAME` | Open a connection and show the server version |

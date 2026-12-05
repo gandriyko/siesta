@@ -513,7 +513,7 @@ impl Mongo {
 
     /// [`crate::Session::export`]: documents of `find` / `aggregate` stream from the cursor without
     /// the page's `skip` / `limit` (the statement's own stay); other reads write their result.
-    pub(crate) async fn export<W: std::io::Write + Send>(&self, text: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64, c: &Connection) -> Result<(), ExportError> {
+    pub(crate) async fn export<W: std::io::Write>(&self, text: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64, c: &Connection) -> Result<(), ExportError> {
         if w.format() == ExportFormat::Csv {
             return Err(DbError::msg("MongoDB documents have no fixed columns: export them as JSON or JSON Lines").into());
         }
