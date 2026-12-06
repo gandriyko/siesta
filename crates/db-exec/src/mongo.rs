@@ -43,7 +43,7 @@ pub(crate) fn target(c: &Connection) -> String {
 
 /// The driver's options: the url (SRV, replica set, `authSource`… all apply), then the fields
 /// over it: host / port, user / password, SSL mode and files.
-async fn options(c: &Connection) -> Result<ClientOptions, DbError> {
+async fn options(c: &Connection, tunnel: Option<u16>) -> Result<ClientOptions, DbError> {
     let mut o = match &c.url {
         Some(u) => ClientOptions::parse(u).await.map_err(|e| error(e, c))?,
         None => ClientOptions::default(),
@@ -76,7 +76,43 @@ async fn options(c: &Connection) -> Result<ClientOptions, DbError> {
         });
     }
     o.app_name = Some("siesta".into());
+    if let Some(local) = tunnel {
+        route(&mut o, local)?;
+    }
     Ok(o)
+}
+
+/// The one TCP host of `o` as `(host, port)` (default port 27017), for a tunnel; refuses what one
+/// tunnel can't carry: several hosts (a replica set's members), a Unix socket, TLS that checks the
+/// host name against `127.0.0.1`.
+fn single_host(o: &ClientOptions) -> Result<(String, u16), DbError> {
+    let [ServerAddress::Tcp { host, port }] = o.hosts.as_slice() else {
+        return Err(DbError::msg("An SSH tunnel carries one MongoDB host: use a single `host:port`, not a replica set list or a Unix socket"));
+    };
+    // The driver's rustls build has no `tlsAllowInvalidHostnames`: only skipping verification passes.
+    if let Some(Tls::Enabled(t)) = &o.tls
+        && t.allow_invalid_certificates != Some(true)
+    {
+        return Err(DbError::msg("MongoDB TLS checks the server name, which is `127.0.0.1` through an SSH tunnel: use `ssl.mode = require` (TLS without verification) or `ssl.mode = disable`"));
+    }
+    Ok((host.clone(), port.unwrap_or(27017)))
+}
+
+/// Points `o` at the tunnel on `127.0.0.1:local`: one host, no discovery of other members.
+fn route(o: &mut ClientOptions, local: u16) -> Result<(), DbError> {
+    single_host(o)?;
+    o.hosts = vec![ServerAddress::Tcp { host: "127.0.0.1".into(), port: Some(local) }];
+    o.direct_connection = Some(true);
+    Ok(())
+}
+
+/// `(host, port)` the SSH server must reach. Refuses `mongodb+srv://` (its hosts come from DNS
+/// and can be several) and what [`single_host`] refuses.
+pub(crate) async fn remote(c: &Connection) -> Result<(String, u16), DbError> {
+    if c.url.as_deref().is_some_and(|u| u.trim_start().to_ascii_lowercase().starts_with("mongodb+srv://")) {
+        return Err(DbError::msg("An SSH tunnel does not work with `mongodb+srv://`: its hosts come from DNS. Use a `mongodb://host:port` url"));
+    }
+    single_host(&options(c, None).await?)
 }
 
 /// The driver's error as a [`DbError`]: server errors keep their code name.
@@ -453,8 +489,9 @@ fn plan(c: &MongoCall, kind: Kind, page: &Page, max_rows: usize) -> Result<Plan,
 
 impl Mongo {
     /// Builds the client and checks the server answers `ping` (address, TLS, credentials).
-    pub(crate) async fn open(c: &Connection) -> Result<Mongo, DbError> {
-        let o = options(c).await?;
+    /// `tunnel` is the local port of an SSH tunnel to the server.
+    pub(crate) async fn open(c: &Connection, tunnel: Option<u16>) -> Result<Mongo, DbError> {
+        let o = options(c, tunnel).await?;
         let db = c.database.clone().filter(|d| !d.is_empty()).or_else(|| o.default_database.clone()).unwrap_or_else(|| "test".into());
         let client = mongodb::Client::with_options(o).map_err(|e| error(e, c))?;
         let m = Mongo { client, db, abort: Arc::default(), timeout: None };
@@ -876,6 +913,44 @@ impl Shaped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn conn(url: Option<&str>, host: Option<&str>, port: Option<u16>) -> Connection {
+        Connection { name: "m".into(), driver: db_conn::Driver::Mongo, url: url.map(Into::into), host: host.map(Into::into), socket: None, port, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None }
+    }
+
+    #[tokio::test]
+    async fn tunnel_remote_is_the_single_host() {
+        assert_eq!(remote(&conn(None, None, None)).await.unwrap(), ("localhost".into(), 27017));
+        assert_eq!(remote(&conn(None, Some("db1"), Some(27018))).await.unwrap(), ("db1".into(), 27018));
+        assert_eq!(remote(&conn(Some("mongodb://u:p@db2:27019/x"), None, None)).await.unwrap(), ("db2".into(), 27019));
+        assert_eq!(remote(&conn(Some("mongodb://db2"), None, None)).await.unwrap(), ("db2".into(), 27017));
+    }
+
+    #[tokio::test]
+    async fn tunnel_refuses_srv_replica_sets_and_name_checking_tls() {
+        let msg = |c: Connection| async move { remote(&c).await.unwrap_err().message };
+        assert!(msg(conn(Some("mongodb+srv://cluster.example.com/x"), None, None)).await.contains("mongodb+srv"));
+        assert!(msg(conn(Some("mongodb://a:1,b:2/?replicaSet=rs"), None, None)).await.contains("one MongoDB host"));
+        assert!(msg(conn(Some("mongodb://a/?tls=true"), None, None)).await.contains("ssl.mode = require"));
+        let mut verify = conn(None, Some("a"), None);
+        verify.ssl.mode = Some(SslMode::VerifyCa);
+        assert!(msg(verify).await.contains("ssl.mode = require"));
+        // Explicit choices of the user pass.
+        let mut require = conn(None, Some("a"), None);
+        require.ssl.mode = Some(SslMode::Require);
+        assert!(remote(&require).await.is_ok());
+        assert!(remote(&conn(Some("mongodb://a/?tls=true&tlsInsecure=true"), None, None)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn tunnel_rewrites_to_one_direct_local_host() {
+        let o = options(&conn(None, Some("db1"), Some(27018)), Some(4711)).await.unwrap();
+        assert_eq!(o.hosts, vec![ServerAddress::Tcp { host: "127.0.0.1".into(), port: Some(4711) }]);
+        assert_eq!(o.direct_connection, Some(true));
+        let o = options(&conn(None, Some("db1"), None), None).await.unwrap();
+        assert_eq!(o.hosts, vec![ServerAddress::Tcp { host: "db1".into(), port: Some(27017) }]);
+        assert_ne!(o.direct_connection, Some(true));
+    }
 
     fn call(text: &str) -> MongoCall {
         sql_split::mongo_parse(text).unwrap()

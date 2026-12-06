@@ -10,6 +10,7 @@
 // ponytail: client-side cancel; send an `X-Opaque-Id` and `POST _tasks/<id>/_cancel` if long
 // searches must stop on the server too.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,31 @@ pub(crate) fn base_url(c: &Connection) -> Result<String, DbError> {
     Ok(format!("{}://{host}:{port}", if tls { "https" } else { "http" }))
 }
 
+/// `(host, port)` of a base url as the SSH server must reach it (an IPv6 host without brackets).
+pub(crate) fn remote(base: &str) -> Result<(String, u16), DbError> {
+    let url = reqwest::Url::parse(base).map_err(|e| DbError::msg(format!("invalid url {base}: {e}")))?;
+    let host = url.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string()).filter(|h| !h.is_empty());
+    match (host, url.port_or_known_default()) {
+        (Some(h), Some(p)) => Ok((h, p)),
+        _ => Err(DbError::msg(format!("no host or port in {base}"))),
+    }
+}
+
+/// Where a request goes through a tunnel on `127.0.0.1:local`. A host name stays in the url (TLS
+/// name check and SNI stay right) and `resolve` sends it to the tunnel; reqwest always takes the
+/// port from the url, so the url carries the local port. An IP address can't be resolved: the
+/// url itself points at the tunnel.
+fn through_tunnel(base: &str, local: u16) -> Result<(String, Option<(String, SocketAddr)>), DbError> {
+    let (host, _) = remote(base)?;
+    let to = SocketAddr::from(([127, 0, 0, 1], local));
+    let scheme = base.split("://").next().unwrap_or("http");
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Ok((format!("{scheme}://{to}"), None))
+    } else {
+        Ok((format!("{scheme}://{host}:{local}"), Some((host, to))))
+    }
+}
+
 fn auth(c: &Connection) -> Auth {
     let parsed = c.url.as_deref().and_then(|u| db_conn::parse_url(u).ok()).unwrap_or_default();
     let user = c.user.clone().or((!parsed.user.is_empty()).then_some(parsed.user));
@@ -57,9 +83,12 @@ fn auth(c: &Connection) -> Auth {
     }
 }
 
-fn client(c: &Connection) -> Result<reqwest::Client, DbError> {
+fn client(c: &Connection, resolve: Option<&(String, SocketAddr)>) -> Result<reqwest::Client, DbError> {
     let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| DbError::msg(format!("{}: {e}", p.display())));
     let mut b = reqwest::Client::builder().danger_accept_invalid_certs(c.ssl.mode == Some(SslMode::Require) || c.ssl.mode == Some(SslMode::Prefer));
+    if let Some((host, to)) = resolve {
+        b = b.resolve(host, *to);
+    }
     if let Some(ca) = &c.ssl.ca {
         for cert in reqwest::Certificate::from_pem_bundle(&read(ca)?).map_err(|e| DbError::msg(format!("{}: {e}", ca.display())))? {
             b = b.add_root_certificate(cert);
@@ -89,8 +118,13 @@ fn chain(e: &dyn std::error::Error) -> String {
 
 impl Es {
     /// Builds the client and checks the server answers `GET /` (address, TLS, credentials).
-    pub(crate) async fn open(c: &Connection) -> Result<Es, DbError> {
-        let es = Es { client: client(c)?, base: base_url(c)?, auth: auth(c), abort: Arc::default(), timeout: None };
+    /// `tunnel` is the local port of an SSH tunnel to the server.
+    pub(crate) async fn open(c: &Connection, tunnel: Option<u16>) -> Result<Es, DbError> {
+        let (base, resolve) = match tunnel {
+            Some(local) => through_tunnel(&base_url(c)?, local)?,
+            None => (base_url(c)?, None),
+        };
+        let es = Es { client: client(c, resolve.as_ref())?, base, auth: auth(c), abort: Arc::default(), timeout: None };
         let (status, text) = es.send("GET", "/", "").await?;
         if status == 401 && !c.has_password() {
             let mut e = http_error(status, &text);
@@ -481,9 +515,42 @@ mod tests {
         assert_eq!(base_url(&c).unwrap(), "https://[::1]:9201");
         c.password = Some("key".into());
         assert!(matches!(auth(&c), Auth::ApiKey(k) if k == "key"));
+        assert_eq!(remote("https://es.example.com:9201").unwrap(), ("es.example.com".into(), 9201));
+        assert_eq!(remote("https://[::1]:9201").unwrap(), ("::1".into(), 9201));
+        assert_eq!(remote("http://es").unwrap(), ("es".into(), 80));
         assert_eq!(cat_as_json("/_cat/indices?v"), "/_cat/indices?v&format=json");
         assert_eq!(cat_as_json("/_cat/indices?format=txt"), "/_cat/indices?format=txt");
         assert_eq!(cat_as_json("/i/_search"), "/i/_search");
+    }
+
+    #[test]
+    fn tunnel_keeps_the_host_name_and_resolves_it_to_the_tunnel() {
+        let (base, resolve) = through_tunnel("https://es.example.com:9200", 4711).unwrap();
+        assert_eq!(base, "https://es.example.com:4711");
+        assert_eq!(resolve, Some(("es.example.com".into(), "127.0.0.1:4711".parse().unwrap())));
+        // An IP address has no name to resolve: the url points at the tunnel.
+        assert_eq!(through_tunnel("http://10.0.0.5:9200", 4711).unwrap(), ("http://127.0.0.1:4711".into(), None));
+        assert_eq!(through_tunnel("https://[::1]:9201", 4711).unwrap(), ("https://127.0.0.1:4711".into(), None));
+    }
+
+    #[tokio::test]
+    async fn resolve_override_sends_a_host_name_to_the_local_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            // The Host header keeps the name from the url, not 127.0.0.1.
+            let body = if head.contains(&format!("host: unreachable.invalid:{port}")) { "{}" } else { "wrong host" };
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: Some("unreachable.invalid".into()), socket: None, port: Some(9200), ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None };
+        c.ssh = Some("bastion".into());
+        let es = Es::open(&c, Some(port)).await.unwrap();
+        assert_eq!(es.base, format!("http://unreachable.invalid:{port}"));
     }
 
     #[test]

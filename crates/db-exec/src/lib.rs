@@ -15,7 +15,6 @@ mod mongo;
 mod schema;
 mod source;
 // Used by the session wiring (next step); standalone until then.
-#[allow(dead_code)]
 mod tunnel;
 mod value;
 mod wrap;
@@ -153,6 +152,87 @@ enum Opts {
     Mongo(String, Arc<tokio::sync::Notify>),
 }
 
+/// What a session (and its cancel handles) connect with: the options, the SSH tunnel they go
+/// through (the last `Arc` drop ends it) and how to name the target in messages.
+struct Live {
+    opts: Opts,
+    /// Held for its `Drop`: the last owner ends `ssh`.
+    _tunnel: Option<Arc<tunnel::Tunnel>>,
+    via: Option<Via>,
+}
+
+/// An SSH hop: the destination as typed, and the server `host:port` as the SSH server sees it.
+#[derive(Clone)]
+struct Via {
+    dest: String,
+    remote: String,
+}
+
+impl Live {
+    /// Names the server for messages: `host:port`, with `via SSH <dest>` through a tunnel.
+    fn target(&self) -> Option<String> {
+        match &self.via {
+            Some(v) => Some(format!("{} via SSH {}", v.remote, v.dest)),
+            None => self.opts.target(),
+        }
+    }
+}
+
+/// The cell a [`Session`] shares with its [`CancelHandle`]s: [`Session::reopen`] puts the new
+/// [`Live`] in it, so a handle never connects to the port of a dead tunnel.
+type LiveCell = Arc<Mutex<Arc<Live>>>;
+
+const NO_SOCKET_WITH_SSH: &str = "`ssh` and `socket` can't be combined: an SSH tunnel forwards a TCP port. Remove one of them";
+
+fn verify_name_refusal(mode: &str) -> DbError {
+    DbError::msg(format!("{mode} checks the server name, which is `127.0.0.1` through an SSH tunnel: use `verify-ca` (the certificate is still checked against the CA)"))
+}
+
+/// `(host, port)` an SSH server must reach for a Postgres connection; refuses what a tunnel breaks.
+fn pg_remote(o: &PgConnectOptions) -> Result<(String, u16), DbError> {
+    if o.get_socket().is_some() || o.get_host().starts_with('/') {
+        return Err(DbError::msg(NO_SOCKET_WITH_SSH));
+    }
+    if matches!(o.get_ssl_mode(), PgSslMode::VerifyFull) {
+        return Err(verify_name_refusal("`ssl.mode = verify-full`"));
+    }
+    Ok((o.get_host().to_string(), o.get_port()))
+}
+
+/// [`pg_remote`] for MySQL / MariaDB.
+fn mysql_remote(o: &MySqlConnectOptions) -> Result<(String, u16), DbError> {
+    if o.get_socket().is_some() || o.get_host().starts_with('/') {
+        return Err(DbError::msg(NO_SOCKET_WITH_SSH));
+    }
+    if matches!(o.get_ssl_mode(), MySqlSslMode::VerifyIdentity) {
+        return Err(verify_name_refusal("`ssl.mode = verify-full` (`VERIFY_IDENTITY`)"));
+    }
+    Ok((o.get_host().to_string(), o.get_port()))
+}
+
+impl Opts {
+    /// The server as the SSH server must reach it.
+    async fn remote(&self, c: &Connection) -> Result<(String, u16), DbError> {
+        match self {
+            Opts::Pg(o) => pg_remote(o),
+            Opts::My(o) => mysql_remote(o),
+            Opts::Es(base, _) => es::remote(base),
+            Opts::Mongo(..) => mongo::remote(c).await,
+        }
+    }
+
+    /// The options with the server replaced by the tunnel's local port (Postgres, MySQL); the
+    /// Elasticsearch and MongoDB clients take the port when they open.
+    fn through(self, local: Option<u16>) -> Opts {
+        let Some(port) = local else { return self };
+        match self {
+            Opts::Pg(o) => Opts::Pg(o.host("127.0.0.1").port(port)),
+            Opts::My(o) => Opts::My(o.host("127.0.0.1").port(port)),
+            other => other,
+        }
+    }
+}
+
 /// Default connect timeout (setting `run.connect_timeout_ms`).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(10_000);
 
@@ -183,8 +263,8 @@ fn connect_timeout_error(target: Option<&str>, timeout: Duration) -> DbError {
 }
 
 /// Bounds a whole connection attempt: a server that speaks another protocol never answers the handshake.
-async fn within<T>(opts: &Opts, timeout: Duration, f: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {
-    tokio::time::timeout(timeout, f).await.unwrap_or_else(|_| Err(connect_timeout_error(opts.target().as_deref(), timeout)))
+async fn within<T>(target: Option<String>, timeout: Duration, f: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {
+    tokio::time::timeout(timeout, f).await.unwrap_or_else(|_| Err(connect_timeout_error(target.as_deref(), timeout)))
 }
 
 /// Cancels the running statement of a session from a separate short connection.
@@ -194,7 +274,7 @@ async fn within<T>(opts: &Opts, timeout: Duration, f: impl Future<Output = Resul
 /// It acts only when the server still shows this session's [`Target`] under that id.
 #[derive(Clone)]
 pub struct CancelHandle {
-    opts: std::sync::Arc<Opts>,
+    opts: LiveCell,
     target: Arc<Mutex<Target>>,
     connect_timeout: Duration,
 }
@@ -215,7 +295,9 @@ const MY_TAG: &str = "SELECT CONCAT_WS('/', @@hostname, @@port, @@server_id, HOS
 
 impl CancelHandle {
     pub async fn cancel(&self) -> Result<(), DbError> {
-        if let Opts::Es(_, abort) | Opts::Mongo(_, abort) = &*self.opts {
+        // The session's current options (after a reopen: the new ones, through the new tunnel).
+        let live = self.opts.lock().unwrap().clone();
+        if let Opts::Es(_, abort) | Opts::Mongo(_, abort) = &live.opts {
             abort.notify_waiters();
             return Ok(());
         }
@@ -225,8 +307,8 @@ impl CancelHandle {
         }
         let e = |e| DbError::from_sqlx(e, 0, 0);
         let other = || DbError::msg(format!("Nothing cancelled: server connection {id} no longer belongs to this session (a pooler or load balancer in between?)"));
-        within(&self.opts, self.connect_timeout, async {
-            match &*self.opts {
+        within(live.target(), self.connect_timeout, async {
+            match &live.opts {
                 Opts::Pg(o) => {
                     let mut c = PgConnection::connect_with(o).await.map_err(e)?;
                     // Check and cancel in one statement.
@@ -260,7 +342,8 @@ impl CancelHandle {
 
 pub struct Session {
     conn: Conn,
-    opts: std::sync::Arc<Opts>,
+    /// Shared with the [`CancelHandle`]s; replaced by [`Session::reopen`].
+    opts: LiveCell,
     spec: Connection,
     /// Shared with the [`CancelHandle`]s; id 0 while there is no live connection.
     target: Arc<Mutex<Target>>,
@@ -312,6 +395,9 @@ fn pg_options(c: &Connection) -> Result<PgConnectOptions, DbError> {
         o = o.socket(dir);
     } else if let Some(h) = &c.host {
         o = o.host(h);
+    } else if c.ssh.is_some() && c.url.is_none() {
+        // sqlx's default host is a local socket when one exists; a tunnel needs a TCP host.
+        o = o.host("localhost");
     }
     if let Some(p) = c.port {
         o = o.port(p);
@@ -369,6 +455,8 @@ fn mysql_options(c: &Connection) -> Result<MySqlConnectOptions, DbError> {
         o = o.socket(file);
     } else if let Some(h) = &c.host {
         o = o.host(h);
+    } else if c.ssh.is_some() && c.url.is_none() {
+        o = o.host("localhost");
     }
     if let Some(p) = c.port {
         o = o.port(p);
@@ -467,32 +555,55 @@ impl Session {
             }
             e
         };
-        let opts: Arc<Opts> = match c.driver {
+        let dest = c.ssh.as_deref().map(|s| db_conn::ssh_destination(s).map_err(|e| DbError::msg(format!("invalid ssh `{s}`: {e}")))).transpose()?;
+        if dest.is_some() && c.socket.is_some() {
+            return Err(DbError::msg(NO_SOCKET_WITH_SSH));
+        }
+        let opts = match c.driver {
             Driver::Postgres => Opts::Pg(pg_options(c)?),
             Driver::MySql => Opts::My(mysql_options(c)?),
             Driver::Elastic => Opts::Es(es::base_url(c)?, Arc::default()),
             Driver::Mongo => Opts::Mongo(mongo::target(c), Arc::default()),
-        }
-        .into();
-        // sqlx 0.9 has no connect timeout on the connect options: this one is the guarantee.
-        within(&opts, connect_timeout, async {
-            let conn = match &*opts {
+        };
+        // The server as the SSH server sees it; refusals come before any `ssh` starts.
+        let route = match dest {
+            Some(d) => {
+                let (host, port) = opts.remote(c).await?;
+                let remote = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+                let via = Via { dest: d.destination(), remote };
+                Some((d, host, port, via))
+            }
+            None => None,
+        };
+        let named = route.as_ref().map(|r| format!("{} via SSH {}", r.3.remote, r.3.dest)).or_else(|| opts.target());
+        // sqlx 0.9 has no connect timeout on the connect options: this one is the guarantee, for the tunnel too.
+        within(named, connect_timeout, async {
+            let mut tunnel = None;
+            let mut via = None;
+            if let Some((d, host, port, v)) = &route {
+                // A little under the whole budget: the tunnel's own message wins over the generic one.
+                tunnel = Some(tunnel::open(d, host, *port, connect_timeout.mul_f32(0.9)).await?);
+                via = Some(v.clone());
+            }
+            let local = tunnel.as_ref().map(|t| t.local_port());
+            let live = Arc::new(Live { opts: opts.through(local), _tunnel: tunnel, via });
+            let conn = match &live.opts {
                 Opts::Pg(o) => Conn::Pg(PgConnection::connect_with(o).await.map_err(e)?),
                 Opts::My(o) => Conn::My(MySqlConnection::connect_with(o).await.map_err(e)?),
                 Opts::Es(_, abort) => {
-                    let mut es = es::Es::open(c).await?;
+                    let mut es = es::Es::open(c, local).await?;
                     es.abort = abort.clone();
                     Conn::Es(es)
                 }
                 Opts::Mongo(_, abort) => {
-                    let mut m = mongo::Mongo::open(c).await?;
+                    let mut m = mongo::Mongo::open(c, local).await?;
                     m.abort = abort.clone();
                     Conn::Mongo(m)
                 }
             };
             let mut s = Session {
                 conn,
-                opts: opts.clone(),
+                opts: Arc::new(Mutex::new(live)),
                 spec: c.clone(),
                 target: Arc::default(),
                 in_tx: false,
@@ -669,6 +780,7 @@ impl Session {
     /// Replaces a dead connection with a new one: same settings, same cancel handles.
     async fn reopen(&mut self) -> Result<(), DbError> {
         let shared = self.target.clone();
+        let cell = self.opts.clone();
         *shared.lock().unwrap() = Target::default(); // a cancel must not hit a reused id
         let mut new = Session::open_with(&self.spec.clone(), self.connect_timeout).await?;
         new.max_rows = self.max_rows;
@@ -676,6 +788,9 @@ impl Session {
         new.apply_timeout().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
         *shared.lock().unwrap() = new.target.lock().unwrap().clone();
         new.target = shared;
+        // The handles follow to the new options (and tunnel): the old local port may be dead.
+        *cell.lock().unwrap() = new.opts.lock().unwrap().clone();
+        new.opts = cell;
         *self = new;
         Ok(())
     }
@@ -1269,6 +1384,137 @@ mod tests {
 
     use super::*;
     use Dialect::{MySql as MY, Postgres as PG};
+
+    fn base(driver: Driver) -> Connection {
+        Connection { name: "t".into(), driver, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None }
+    }
+
+    #[test]
+    fn tunnel_remote_target_pg_and_mysql() {
+        let mut c = base(Driver::Postgres);
+        c.ssh = Some("bastion".into());
+        assert_eq!(pg_remote(&pg_options(&c).unwrap()).unwrap(), ("localhost".into(), 5432));
+        c.host = Some("db.internal".into());
+        c.port = Some(6543);
+        assert_eq!(pg_remote(&pg_options(&c).unwrap()).unwrap(), ("db.internal".into(), 6543));
+        c.host = None;
+        c.port = None;
+        c.url = Some("postgres://u@pg.example.com:7000/d".into());
+        assert_eq!(pg_remote(&pg_options(&c).unwrap()).unwrap(), ("pg.example.com".into(), 7000));
+        // The fields win over the url.
+        c.host = Some("other".into());
+        assert_eq!(pg_remote(&pg_options(&c).unwrap()).unwrap(), ("other".into(), 7000));
+
+        let mut m = base(Driver::MySql);
+        m.ssh = Some("bastion".into());
+        assert_eq!(mysql_remote(&mysql_options(&m).unwrap()).unwrap(), ("localhost".into(), 3306));
+        m.url = Some("mysql://u@my.example.com:3307/d".into());
+        assert_eq!(mysql_remote(&mysql_options(&m).unwrap()).unwrap(), ("my.example.com".into(), 3307));
+        m.port = Some(1);
+        assert_eq!(mysql_remote(&mysql_options(&m).unwrap()).unwrap(), ("my.example.com".into(), 1));
+    }
+
+    #[test]
+    fn tunnel_refuses_name_checking_tls_and_sockets() {
+        let mut c = base(Driver::Postgres);
+        c.ssh = Some("bastion".into());
+        c.ssl.mode = Some(SslMode::VerifyFull);
+        assert!(pg_remote(&pg_options(&c).unwrap()).unwrap_err().message.contains("use `verify-ca`"));
+        c.ssl.mode = Some(SslMode::VerifyCa);
+        assert!(pg_remote(&pg_options(&c).unwrap()).is_ok());
+        // From the url too.
+        c.ssl.mode = None;
+        c.url = Some("postgres://u@h/d?sslmode=verify-full".into());
+        assert!(pg_remote(&pg_options(&c).unwrap()).is_err());
+        c.url = Some("postgres://u@h/d?host=/var/run/postgresql".into());
+        assert!(pg_remote(&pg_options(&c).unwrap()).unwrap_err().message.contains("`socket`"));
+
+        let mut m = base(Driver::MySql);
+        m.ssh = Some("bastion".into());
+        m.ssl.mode = Some(SslMode::VerifyFull);
+        assert!(mysql_remote(&mysql_options(&m).unwrap()).unwrap_err().message.contains("use `verify-ca`"));
+        m.ssl.mode = Some(SslMode::VerifyCa);
+        assert!(mysql_remote(&mysql_options(&m).unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_refuses_ssh_combinations_before_connecting() {
+        let msg = |c: Connection| async move { Session::open_with(&c, Duration::from_secs(1)).await.err().unwrap().message };
+        let mut c = base(Driver::Postgres);
+        c.ssh = Some("bastion".into());
+        c.socket = Some(Socket::Auto);
+        assert!(msg(c.clone()).await.contains("can't be combined"));
+        c.socket = None;
+        c.ssl.mode = Some(SslMode::VerifyFull);
+        assert!(msg(c.clone()).await.contains("verify-ca"));
+        c.ssh = Some("-oProxyCommand=x".into());
+        assert!(msg(c.clone()).await.contains("invalid ssh"));
+        let mut es = base(Driver::Elastic);
+        es.ssh = Some("bastion".into());
+        es.socket = Some(Socket::Auto);
+        assert!(msg(es).await.contains("can't be combined"));
+        let mut mongo = base(Driver::Mongo);
+        mongo.ssh = Some("bastion".into());
+        mongo.url = Some("mongodb+srv://c.example.com/x".into());
+        assert!(msg(mongo).await.contains("mongodb+srv"));
+    }
+
+    #[test]
+    fn tunnel_through_replaces_only_the_server() {
+        let mut c = base(Driver::Postgres);
+        c.host = Some("db.internal".into());
+        c.database = Some("app".into());
+        let Opts::Pg(o) = Opts::Pg(pg_options(&c).unwrap()).through(Some(4711)) else { panic!() };
+        assert_eq!((o.get_host(), o.get_port(), o.get_database()), ("127.0.0.1", 4711, Some("app")));
+        let Opts::My(o) = Opts::My(mysql_options(&base(Driver::MySql)).unwrap()).through(Some(4712)) else { panic!() };
+        assert_eq!((o.get_host(), o.get_port()), ("127.0.0.1", 4712));
+        let Opts::Pg(o) = Opts::Pg(pg_options(&c).unwrap()).through(None) else { panic!() };
+        assert_eq!((o.get_host(), o.get_port()), ("db.internal", 5432));
+    }
+
+    #[test]
+    fn tunnel_names_the_remote_target() {
+        let live = Live { opts: Opts::Es("http://127.0.0.1:4711".into(), Arc::default()), _tunnel: None, via: Some(Via { dest: "deploy@bastion".into(), remote: "es.internal:9200".into() }) };
+        assert_eq!(live.target().as_deref(), Some("es.internal:9200 via SSH deploy@bastion"));
+        let m = connect_timeout_error(live.target().as_deref(), Duration::from_secs(10)).message;
+        assert!(m.starts_with("No response from es.internal:9200 via SSH deploy@bastion within 10 s."));
+    }
+
+    /// A one-line HTTP server that answers every request `200 {}`.
+    async fn stub_es() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_follows_reopen() {
+        let mut c = base(Driver::Elastic);
+        c.host = Some("127.0.0.1".into());
+        c.port = Some(stub_es().await);
+        let mut s = Session::open_with(&c, Duration::from_secs(5)).await.unwrap();
+        let handle = s.cancel_handle();
+        let before = handle.opts.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(&before, &s.opts.lock().unwrap()));
+        s.reopen().await.unwrap();
+        let after = handle.opts.lock().unwrap().clone();
+        assert!(!Arc::ptr_eq(&before, &after), "the handle still holds the options from before the reopen");
+        assert!(Arc::ptr_eq(&after, &s.opts.lock().unwrap()));
+        // A handle made before the reopen and one made after share the cell.
+        assert!(Arc::ptr_eq(&s.cancel_handle().opts, &handle.opts));
+        handle.cancel().await.unwrap();
+    }
 
     #[test]
     fn read_only_guard_refuses_read_write_switches() {
