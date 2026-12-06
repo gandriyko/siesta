@@ -20,6 +20,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `url` | A connection URL; it fills the other keys (no password in it) |
 | `host`, `port` | The server |
 | `socket` | `true` (find the local Unix socket) or its path; Postgres and MySQL only |
+| `ssh` | Reach the server through an SSH tunnel: `bastion`, `user@host`, `user@host:2222` (see [SSH tunnel](#ssh-tunnel)) |
 | `database` | The default database; a file or the CLI can pick another |
 | `user` | The user name |
 | `ssl` | `mode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), `ca`, `cert`, `key` |
@@ -32,6 +33,22 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 `${env:SHOP_DB_HOST}` in any value reads the environment, which is handy in CI. `PG*` names don't resolve (see [Passwords](#passwords)): use another variable name. There is no `password` key: see [Passwords](#passwords).
 
 Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elasticsearch.md) and [MongoDB](mongodb.md).
+
+## SSH tunnel
+
+`"ssh"` reaches a server that only the SSH host can see. Siesta runs the system `ssh` and connects through it.
+
+```jsonc
+{ "driver": "postgres", "host": "db.internal", "port": 5432, "database": "app", "user": "app", "ssh": "deploy@bastion.example.com" }
+```
+
+- **Forms.** A `Host` from `~/.ssh/config` (`"bastion"`), `"user@host"`, `"user@host:2222"` or `"[2001:db8::1]:2222"`. `${env:NAME}` works. An empty value means no tunnel.
+- **`host` and `port` are as the SSH server sees them.** `host` defaults to `localhost`, which is the SSH server itself.
+- **Your SSH setup applies.** Keys, `ssh-agent`, hardware keys, `ProxyJump`, `IdentityFile` and `known_hosts` work as in a terminal. Siesta has no SSH code of its own.
+- **No SSH password.** `ssh` runs with `BatchMode`, so it never asks. Use a key or the agent.
+- **An unknown host key is an error.** Run `ssh <host>` once in a terminal and accept the key. Siesta never accepts a host key for you.
+- **One tunnel is shared.** All sessions of one connection (files, the database list, Test, cancel) use one `ssh` process. It ends when the last session closes. The next run reopens a dead tunnel. Each CLI call starts its own.
+- **Refused combinations.** `socket` with `ssh`. Postgres `verify-full` and MySQL `verify-identity`, because the certificate name never matches `127.0.0.1` (use `verify-ca`). MongoDB `mongodb+srv://` and several hosts (one host is fine). Elasticsearch keeps TLS verification.
 
 ## Choosing a connection
 

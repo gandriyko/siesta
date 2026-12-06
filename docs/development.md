@@ -22,6 +22,8 @@ scripts/test-db.sh              # integration tests on Postgres, MariaDB, Elasti
 scripts/test-db.sh --down       # stop the containers
 ```
 
+`scripts/test-db.sh` also starts an sshd for the tunnel tests. `SIESTA_SSH_CONFIG=<file>` makes Siesta run `ssh -F <file>`, so tests use their own SSH config instead of `~/.ssh/config`.
+
 ## Build
 
 ```sh
