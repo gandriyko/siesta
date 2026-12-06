@@ -607,7 +607,7 @@ impl Render for ConnForm {
                 })))
             }
         };
-        // One clipped line under the Database / User row; the whole text is the tooltip.
+        // One clipped line under the Database row; the whole text is the tooltip.
         let db_note = self.db_note.clone().map(|n| {
             let full = n.clone();
             div().id("db-note").w_full().text_xs().text_color(muted).truncate().child(n).tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
@@ -683,9 +683,8 @@ impl Render for ConnForm {
                         })),
                 )
             })
-            .child(if es { h_flex().child(user) } else { h_flex().gap_2().items_start().child(div().flex_1().min_w_0().child(Self::field("Database", muted, database))).child(user) })
-            .when(!es, |f| f.children(db_note))
-            .child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))
+            .when(!es, |f| f.child(Self::field("Database", muted, database)).children(db_note))
+            .child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))))
             .child(h_flex().gap_2().child(div().flex_1().child(Self::field(if es { "SSL mode (https)" } else if sql { "SSL mode" } else { "SSL mode (TLS)" }, muted, ssl))).child(div().flex_1().child(Self::field("Color", muted, color))))
             .children(ssl_note.map(|n| div().text_xs().text_color(danger).child(n)))
             // `search_path` exists only in Postgres; MySQL's schema is the database.
