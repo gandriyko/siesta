@@ -1016,8 +1016,21 @@ impl Siesta {
 
     // ---- the panel ----
 
-    /// The right panel: header (Run / Stop, statement, Pin; status and actions), batch strip,
-    /// tabs, then the tab's content and the page footer.
+    /// Run, or Stop while the shown statement runs: in the file's toolbar over the editor and the result.
+    pub(crate) fn run_button(&self, cx: &mut Context<Self>) -> Button {
+        let running = self.shown_key(cx).and_then(|k| self.entry(&k)).and_then(|e| e.running);
+        let can_run = self.doc().is_some_and(|d| d.sql && d.active_statement().is_some());
+        Button::new("run")
+            .label(if running.is_some() { "◼ Stop" } else { "▶ Run" })
+            .primary()
+            .small()
+            .disabled(running.is_none() && !can_run)
+            .tooltip(if running.is_some() { "Stop (Esc)" } else { "Run the statement (Cmd+Enter)" })
+            .on_click(cx.listener(move |this, _, window, cx| if running.is_some() { this.cancel_run(window, cx) } else { this.run_current(window, cx) }))
+    }
+
+    /// The result panel: header (statement, Pin; status and actions), batch strip, tabs, then the
+    /// tab's content and the page footer.
     pub(crate) fn result_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.sync_results(window, cx);
         let t = cx.theme();
@@ -1030,15 +1043,6 @@ impl Siesta {
         let tab = e.map_or(Tab::Result, |e| e.tab);
         let title = key.as_ref().map(|k| k.1.lines().next().unwrap_or("").trim().to_string());
         let icon = |svg: &'static [u8]| Icon::default().data(svg);
-        let can_run = self.doc().is_some_and(|d| d.sql && d.active_statement().is_some());
-
-        let run = Button::new("run")
-            .label(if running.is_some() { "◼ Stop" } else { "▶ Run" })
-            .primary()
-            .small()
-            .disabled(running.is_none() && !can_run)
-            .tooltip(if running.is_some() { "Stop (Esc)" } else { "Run the statement (Cmd+Enter)" })
-            .on_click(cx.listener(move |this, _, window, cx| if running.is_some() { this.cancel_run(window, cx) } else { this.run_current(window, cx) }));
         let pin = Button::new("pin")
             .icon(icon(include_bytes!("../assets/pin.svg")))
             .ghost()
@@ -1049,7 +1053,6 @@ impl Siesta {
         let line1 = h_flex()
             .gap_3()
             .items_center()
-            .child(run)
             .child(div().min_w_0().flex_1().truncate().text_sm().text_color(muted).children(title))
             .child(pin);
 

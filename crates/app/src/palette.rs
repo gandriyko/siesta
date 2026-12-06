@@ -243,31 +243,6 @@ impl Siesta {
         editor.update(cx, |s, cx| s.set_cursor_position(Position::new(line as u32 - 1, 0), window, cx));
         crate::center_line(editor, line - 1, true, window, cx);
     }
-
-    /// `folder › file › statement` above the editor.
-    pub(crate) fn breadcrumbs(&self, cx: &App) -> Option<impl IntoElement> {
-        let d = self.doc()?;
-        let mut parts: Vec<String> = vec![];
-        match d.path.strip_prefix(self.folder()) {
-            Ok(rel) => parts.extend(rel.iter().map(|c| c.to_string_lossy().into_owned())),
-            Err(_) => parts.push(d.name()),
-        }
-        if let Some(st) = d.active_statement() {
-            let label = st.label(&d.editor.read(cx).value()).to_string();
-            parts.push(label);
-        }
-        let muted = cx.theme().muted_foreground;
-        Some(
-            h_flex()
-                .px_3()
-                .py_1()
-                .gap_1()
-                .text_sm()
-                .text_color(muted)
-                .overflow_hidden()
-                .children(parts.into_iter().enumerate().map(|(i, p)| h_flex().gap_1().when(i > 0, |el| el.child("›")).child(p))),
-        )
-    }
 }
 
 #[cfg(test)]

@@ -28,3 +28,5 @@ themes, state restore, `.app` bundle, CLI, agent skill). Treat it as the referen
 - The editor stays plain text: no CodeLens or inline statuses in editor lines. The only button is
   Respite's gutter ▶ next to the line number (`editor.run_button`), never in the text.
 - UI text is English.
+- No line on a line: before adding a border or divider, check what already draws one there (card, panel,
+  component's own `bordered`). A panel inside a card has no frame of its own.
