@@ -197,6 +197,10 @@ pub fn ssh_destination(spec: &str) -> Result<SshDest, String> {
             if u.starts_with('-') {
                 return Err("user must not start with '-'".into());
             }
+            // No URI or shell metacharacters: a user may reach `%r` / `%u` of a ProxyCommand in ~/.ssh/config.
+            if !u.chars().all(|c| c.is_alphanumeric() || "._-+".contains(c)) {
+                return Err(format!("bad user '{u}'"));
+            }
             (Some(u.to_string()), r)
         }
         None => (None, spec),
@@ -228,7 +232,8 @@ pub fn ssh_destination(spec: &str) -> Result<SshDest, String> {
     if host.starts_with('-') {
         return Err("host must not start with '-'".into());
     }
-    if host.contains(['@', '/', '[', ']']) {
+    // Names, aliases and addresses only (a host may reach `%h` of a ProxyCommand in ~/.ssh/config).
+    if !host.chars().all(|c| c.is_alphanumeric() || "._-:%".contains(c)) {
         return Err(format!("bad host '{host}'"));
     }
     Ok(SshDest { user, host: host.to_string(), port })
@@ -820,7 +825,7 @@ mod tests {
         assert_eq!(d("[2001:db8::1]:2222"), dest(None, "2001:db8::1", Some(2222)));
         assert_eq!(d("[2001:db8::1]:2222").destination(), "ssh://[2001:db8::1]:2222");
         assert_eq!(d("u@[::1]").destination(), "u@::1");
-        for bad in ["", "  ", "-oProxyCommand=x", "a b", "a\tb", "host:0", "host:99999", "host:x", "::1:22", "::1", "user@", "@host", "-u@host", "[::1", "[::1]x", "a@b@", "host/x"] {
+        for bad in ["", "  ", "-oProxyCommand=x", "a b", "a\tb", "host:0", "host:99999", "host:x", "::1:22", "::1", "user@", "@host", "-u@host", "[::1", "[::1]x", "a@b@", "host/x", "ssh://u@h", "a@b@c", "u;x@h", "h$(x)", "h;x", "u:p@h"] {
             assert!(ssh_destination(bad).is_err(), "{bad:?} must be rejected");
         }
     }

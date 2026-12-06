@@ -187,9 +187,9 @@ async fn exit_text(buf: &Mutex<Vec<u8>>, reader: Option<tokio::task::JoinHandle<
 }
 
 /// The `ssh` arguments (without the program), see the plan: no prompts, fail on a failed forward,
-/// keepalive, `-F` when a config file is given, a local-only forward, `--` before the destination.
+/// keepalive, no multiplexing (a ControlMaster from the user's config would outlive the child), `-F` when a config file is given, a local-only forward, `--` before the destination.
 pub(crate) fn argv(dest: &SshDest, remote_host: &str, remote_port: u16, local_port: u16, connect_timeout_secs: u64, config: Option<&str>) -> Vec<String> {
-    let mut a: Vec<String> = ["-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"].map(String::from).into();
+    let mut a: Vec<String> = ["-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "ControlPath=none"].map(String::from).into();
     a.extend(["-o".into(), format!("ConnectTimeout={connect_timeout_secs}")]);
     if let Some(c) = config {
         a.extend(["-F".into(), c.into()]);
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn argv_is_exact() {
         let base = |extra: &[&str], l: &str, d: &str| -> Vec<String> {
-            let mut v: Vec<String> = ["-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10"].map(String::from).into();
+            let mut v: Vec<String> = ["-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "ControlPath=none", "-o", "ConnectTimeout=10"].map(String::from).into();
             v.extend(extra.iter().map(|s| s.to_string()));
             v.extend(["-L".into(), l.into(), "--".into(), d.into()]);
             v
