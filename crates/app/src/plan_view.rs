@@ -53,6 +53,35 @@ impl Siesta {
             );
 
         let indent = fs * 1.2;
+        let has_actual = plan.nodes.iter().any(|n| n.actual.is_some());
+        let has_share = plan.basis != Basis::None;
+        // Column widths in font sizes; rows and headings share them.
+        const EST_W: f32 = 4.5;
+        const TIME_W: f32 = 7.5;
+        const ROWS_W: f32 = 4.5;
+        const SHARE_W: f32 = 3.0;
+        const BAR_W: f32 = 4.0;
+        let (skipped_w, skipped_cols) = if has_actual { (EST_W + TIME_W + ROWS_W, 3.0) } else { (EST_W, 1.0) };
+        let skipped_w = fs * skipped_w + px(12.0) * (skipped_cols - 1.0);
+        let heading = |text: &'static str, w: f32| div().w(fs * w).flex_none().text_right().child(text);
+        let columns = h_flex()
+            .flex_none()
+            .px_3()
+            .py_0p5()
+            .gap_2()
+            .text_xs()
+            .text_color(muted)
+            .border_b_1()
+            .border_color(border)
+            .child(div().flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_3()
+                    .child(heading("Est. rows", EST_W))
+                    .when(has_actual, |d| d.child(heading("Time", TIME_W)).child(heading("Rows", ROWS_W)))
+                    .when(has_share, |d| d.child(heading("Share", SHARE_W)).child(div().w(fs * BAR_W).flex_none())),
+            );
         let rows = plan.visible(folded).into_iter().map(|i| {
             let n = &plan.nodes[i];
             let has_children = plan.has_children(i);
@@ -68,14 +97,14 @@ impl Siesta {
             let rows_text = n.actual.map(|a| num(a.rows)).unwrap_or_default();
             let metric = |text: String, w: f32, color: Hsla| div().w(fs * w).flex_none().text_right().text_color(color).child(text);
             let rows_el = {
-                let el = div().id(("plan-rows", i)).w(fs * 4.5).flex_none().text_right().child(rows_text);
+                let el = div().id(("plan-rows", i)).w(fs * ROWS_W).flex_none().text_right().child(rows_text);
                 match misestimate {
                     Some((e, a)) => el.text_color(warning).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Estimated {} rows, got {}", num(e), num(a))).build(window, cx)).into_any_element(),
                     None => el.into_any_element(),
                 }
             };
             let weight = if n.never_executed || plan.basis == Basis::None { None } else { Some(n.share) };
-            let bar = div().w(fs * 4.0).h(fs * 0.4).flex_none().rounded_full().bg(muted.opacity(0.15)).child(div().h_full().w(relative(weight.unwrap_or(0.0).clamp(0.0, 1.0) as f32)).rounded_full().bg(primary));
+            let bar = div().w(fs * BAR_W).h(fs * 0.4).flex_none().rounded_full().bg(muted.opacity(0.15)).child(div().h_full().w(relative(weight.unwrap_or(0.0).clamp(0.0, 1.0) as f32)).rounded_full().bg(primary));
             let first = div()
                 .id(("plan-row", i))
                 .w_full()
@@ -98,22 +127,21 @@ impl Siesta {
                         .text_size(mono_size)
                         .text_color(muted)
                         .child(if n.never_executed {
-                            div().child("never executed").into_any_element()
+                            div().w(skipped_w).flex_none().text_right().child("never executed").into_any_element()
                         } else {
                             h_flex()
                                 .gap_3()
-                                .child(metric(est, 4.5, muted))
-                                .child(metric(time_text(n), 7.5, muted))
-                                .child(rows_el)
+                                .child(metric(est, EST_W, muted))
+                                .when(has_actual, |d| d.child(metric(time_text(n), TIME_W, muted)).child(rows_el))
                                 .into_any_element()
                         })
-                        .child(metric(if weight.is_some() { format!("{:.0}%", n.share * 100.0) } else { String::new() }, 3.0, share_color))
-                        .child(bar),
+                        .when(has_share, |d| d.child(metric(if weight.is_some() { format!("{:.0}%", n.share * 100.0) } else { String::new() }, SHARE_W, share_color)).child(bar)),
                 );
             let details = n.details.iter().map(|d| {
                 div()
-                    .pl(px(12.0) + indent * (n.depth + 1) as f32 + px(crate::sidebar::CHEVRON))
-                    .px_3()
+                    // px_3 + indent + chevron + two gap_2: the label's left edge.
+                    .pl(px(12.0 + 16.0) + indent * n.depth as f32 + px(crate::sidebar::CHEVRON))
+                    .pr_3()
                     .font_family(mono.clone())
                     .text_size(mono_size)
                     .text_color(muted)
@@ -127,6 +155,7 @@ impl Siesta {
             .min_h_0()
             .text_sm()
             .child(header)
+            .child(columns)
             .child(v_flex().id("plan").flex_1().min_h_0().overflow_y_scroll().py_1().children(rows).child(summary))
             .into_any_element()
     }

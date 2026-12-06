@@ -1083,13 +1083,13 @@ impl Siesta {
     }
 }
 
-/// The prompt's answer (`Commit`, `Rollback`, `Cancel`) as the statement that ends the transaction.
 /// The tab a finished statement shows: a fresh run with a parsed plan opens in Plan, unless the
 /// user is on Messages / Query. Plan is not a view, so it never reaches `Store::views`.
 pub(crate) fn opening_tab(current: Tab, fresh: bool, has_plan: bool) -> Tab {
     if fresh && has_plan && current.is_view() { Tab::Plan } else { current }
 }
 
+/// The prompt's answer (`Commit`, `Rollback`, `Cancel`) as the statement that ends the transaction.
 fn finish_statement(answer: usize) -> Option<&'static str> {
     match answer {
         0 => Some("COMMIT"),
