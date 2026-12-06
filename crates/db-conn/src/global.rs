@@ -404,6 +404,20 @@ mod tests {
     }
 
     #[test]
+    fn ssh_survives_form_save_and_test() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
+        fs::create_dir_all(connections_dir(d)).unwrap();
+        fs::write(path_of(d, "t"), r#"{"driver": "postgres", "host": "db", "ssh": "deploy@bastion:2222"}"#).unwrap();
+        let mut f = read_form(d, "t").unwrap();
+        f.host = "db2".into();
+        assert_eq!(f.to_connection(d, keys, Some("t")).unwrap().ssh.as_deref(), Some("deploy@bastion:2222"));
+        save(d, keys, &f, Some("t")).unwrap();
+        assert_eq!(json(d, "t")["ssh"], "deploy@bastion:2222");
+        assert_eq!(crate::Connections::load(d).connections["t"].ssh.as_deref(), Some("deploy@bastion:2222"));
+    }
+
+    #[test]
     fn socket_roundtrips_through_the_form() {
         let tmp = tempfile::tempdir().unwrap();
         let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));

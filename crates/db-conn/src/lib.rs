@@ -1,7 +1,7 @@
 //! Connections: one JSON file per connection in `<config dir>/connections/<name>.json`
 //! (`~/.config/siesta` unless `SIESTA_CONFIG_DIR` says otherwise); the file name is the connection name.
 //!
-//! A file holds driver, url | host / socket / port / database / user, ssl, read_only, prod, schema, init_sql, color.
+//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, prod, schema, init_sql, color.
 //! Values may use `${env:NAME}`. The password lives only as `password_enc` (encrypted with the local
 //! key `<data dir>/key`, see [`crypto`]), decrypted when a session opens.
 //! A broken connection lands in `errors`, a suspicious key in `warnings`; the rest loads.
@@ -20,7 +20,7 @@ pub use global::{ConnectionForm, delete, has_password, migrate_names, names, rea
 mod urlparse;
 pub use urlparse::{MONGO_URL_KEPT, ParsedUrl, parse_url, url_password};
 
-const KEYS: [&str; 14] = ["driver", "url", "host", "port", "database", "user", "ssl", "read_only", "prod", "schema", "init_sql", "color", "password_enc", "socket"];
+const KEYS: [&str; 15] = ["driver", "url", "host", "port", "database", "user", "ssl", "read_only", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
 const SSL_KEYS: [&str; 4] = ["mode", "ca", "cert", "key"];
 
 /// The folder of the per-connection files inside the config dir.
@@ -156,6 +156,84 @@ pub fn detect_socket_in(driver: Driver, port: Option<u16>, candidates: &[&str], 
     })
 }
 
+/// A parsed `ssh` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshDest {
+    pub user: Option<String>,
+    /// An IPv6 address without its brackets.
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl SshDest {
+    /// The `ssh` argument: `ssh://user@host:port` (OpenSSH 7.7+) with a port, else `[user@]host`.
+    pub fn destination(&self) -> String {
+        let user = self.user.as_ref().map(|u| format!("{u}@")).unwrap_or_default();
+        match self.port {
+            Some(p) if self.host.contains(':') => format!("ssh://{user}[{}]:{p}", self.host),
+            Some(p) => format!("ssh://{user}{}:{p}", self.host),
+            None => format!("{user}{}", self.host),
+        }
+    }
+}
+
+/// Parses `host`, `user@host`, `user@host:port`, `[v6]` or `[v6]:port`; a host may be a Host alias of `~/.ssh/config`.
+pub fn ssh_destination(spec: &str) -> Result<SshDest, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("empty".into());
+    }
+    if spec.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("must not contain spaces or control characters".into());
+    }
+    if spec.starts_with('-') {
+        return Err("must not start with '-'".into());
+    }
+    let (user, rest) = match spec.rsplit_once('@') {
+        Some((u, r)) => {
+            if u.is_empty() {
+                return Err("empty user before '@'".into());
+            }
+            if u.starts_with('-') {
+                return Err("user must not start with '-'".into());
+            }
+            (Some(u.to_string()), r)
+        }
+        None => (None, spec),
+    };
+    let port_of = |p: &str| match p.parse::<u16>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("port must be 1-65535: '{p}'")),
+    };
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let (h, after) = inner.split_once(']').ok_or("missing ']'")?;
+        let port = match after {
+            "" => None,
+            a => Some(port_of(a.strip_prefix(':').ok_or("expected ':port' after ']'")?)?),
+        };
+        (h, port)
+    } else {
+        match rest.matches(':').count() {
+            0 => (rest, None),
+            1 => {
+                let (h, p) = rest.split_once(':').unwrap();
+                (h, Some(port_of(p)?))
+            }
+            _ => return Err("an IPv6 address needs brackets: [addr]:port".into()),
+        }
+    };
+    if host.is_empty() {
+        return Err("empty host".into());
+    }
+    if host.starts_with('-') {
+        return Err("host must not start with '-'".into());
+    }
+    if host.contains(['@', '/', '[', ']']) {
+        return Err(format!("bad host '{host}'"));
+    }
+    Ok(SshDest { user, host: host.to_string(), port })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     pub name: String,
@@ -165,6 +243,9 @@ pub struct Connection {
     /// A Unix socket instead of TCP; `host` is then ignored.
     pub socket: Option<Socket>,
     pub port: Option<u16>,
+    /// Reach the server through an SSH tunnel (the system `ssh`): `[user@]host[:port]`, validated
+    /// by [`ssh_destination`]. `host` and `port` are then as the SSH server sees them.
+    pub ssh: Option<String>,
     pub database: Option<String>,
     pub user: Option<String>,
     /// `None` after loading: `password_enc` is decrypted only when a session opens (see
@@ -240,6 +321,7 @@ impl Connection {
             self.port.map(|p| p.to_string()),
             self.database.clone(),
             self.user.clone(),
+            self.ssh.as_ref().map(|s| format!("ssh:{s}")),
         ];
         let mut h: u64 = 0xcbf29ce484222325;
         for p in parts {
@@ -323,6 +405,7 @@ pub fn masked(c: &Connection) -> Value {
         }),
     );
     put("port", c.port.map(Value::from));
+    put("ssh", s(&c.ssh));
     put("database", s(&c.database));
     put("user", s(&c.user));
     let mut ssl = Map::new();
@@ -512,6 +595,13 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
     if socket.is_none() && host.as_deref().is_some_and(|h| h.starts_with('/')) {
         socket = host.take().map(Socket::Path);
     }
+    let ssh = match str_of("ssh")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            ssh_destination(&s).map_err(|e| format!("'ssh': {e}"))?;
+            Some(s)
+        }
+        None => None,
+    };
     Ok(Connection {
         name: name.to_string(),
         driver,
@@ -519,6 +609,7 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
         host,
         socket,
         port,
+        ssh,
         database: str_of("database")?,
         user: str_of("user")?,
         password: None,
@@ -713,5 +804,51 @@ mod tests {
         let (mut x, mut y) = (a.clone(), a.clone());
         (x.host, x.database, y.host, y.database) = (Some("ab".into()), None, None, Some("ab".into()));
         assert_ne!(x.fingerprint(), y.fingerprint());
+    }
+
+    #[test]
+    fn ssh_forms_and_rejections() {
+        let d = |s: &str| ssh_destination(s).unwrap();
+        let dest = |u: Option<&str>, h: &str, p: Option<u16>| SshDest { user: u.map(Into::into), host: h.into(), port: p };
+        assert_eq!(d("bastion"), dest(None, "bastion", None));
+        assert_eq!(d("bastion").destination(), "bastion");
+        assert_eq!(d(" deploy@bastion.example.com "), dest(Some("deploy"), "bastion.example.com", None));
+        assert_eq!(d("deploy@bastion.example.com").destination(), "deploy@bastion.example.com");
+        assert_eq!(d("deploy@bastion.example.com:2222"), dest(Some("deploy"), "bastion.example.com", Some(2222)));
+        assert_eq!(d("deploy@bastion.example.com:2222").destination(), "ssh://deploy@bastion.example.com:2222");
+        assert_eq!(d("bastion:22").destination(), "ssh://bastion:22");
+        assert_eq!(d("[2001:db8::1]:2222"), dest(None, "2001:db8::1", Some(2222)));
+        assert_eq!(d("[2001:db8::1]:2222").destination(), "ssh://[2001:db8::1]:2222");
+        assert_eq!(d("u@[::1]").destination(), "u@::1");
+        for bad in ["", "  ", "-oProxyCommand=x", "a b", "a\tb", "host:0", "host:99999", "host:x", "::1:22", "::1", "user@", "@host", "-u@host", "[::1", "[::1]x", "a@b@", "host/x"] {
+            assert!(ssh_destination(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn ssh_loads_masks_and_fingerprints() {
+        let t = config(&[
+            ("a", r#"{"driver": "postgres", "ssh": " deploy@bastion:2222 "}"#),
+            ("b", r#"{"driver": "postgres", "ssh": ""}"#),
+            ("c", r#"{"driver": "postgres", "ssh": "-oProxyCommand=x"}"#),
+            ("d", r#"{"driver": "postgres", "ssh": 5}"#),
+            ("e", r#"{"driver": "postgres", "ssh": "${env:SIESTA_TEST_SSH_ENV_UNSET}"}"#),
+        ]);
+        let c = Connections::load(t.path());
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(c.connections["a"].ssh.as_deref(), Some("deploy@bastion:2222"));
+        assert_eq!(c.connections["b"].ssh, None);
+        for k in ["c", "d", "e"] {
+            assert!(c.errors.contains_key(k), "{k}");
+        }
+        assert!(c.errors["c"].contains("ssh"), "{}", c.errors["c"]);
+        assert_eq!(masked(&c.connections["a"])["ssh"], "deploy@bastion:2222");
+        assert!(masked(&c.connections["b"]).get("ssh").is_none());
+        let mut x = c.connections["a"].clone();
+        let before = x.fingerprint();
+        x.ssh = Some("other".into());
+        assert_ne!(before, x.fingerprint());
+        x.ssh = None;
+        assert_ne!(before, x.fingerprint());
     }
 }

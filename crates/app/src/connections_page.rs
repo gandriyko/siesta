@@ -289,6 +289,7 @@ mod tests {
             host: Some("h".into()),
             socket: None,
             port: Some(5432),
+            ssh: None,
             database: Some("d".into()),
             user: None,
             password: None,

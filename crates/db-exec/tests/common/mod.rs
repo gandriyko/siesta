@@ -18,6 +18,7 @@ pub fn connection(driver: Driver) -> Connection {
         host: None,
         socket: None,
         port: None,
+        ssh: None,
         database: None,
         user: None,
         password: None,

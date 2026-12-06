@@ -69,6 +69,7 @@ mod tests {
             host: Some(host.into()),
             socket: None,
             port: None,
+            ssh: None,
             database: Some("app".into()),
             user: None,
             password: None,

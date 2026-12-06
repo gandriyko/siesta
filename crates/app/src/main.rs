@@ -2057,6 +2057,7 @@ mod tests {
             host: None,
             socket: None,
             port: None,
+            ssh: None,
             database: None,
             user: None,
             password: None,
@@ -2147,7 +2148,7 @@ mod tests {
         assert_eq!(visible(&mut cx).1, 1);
         // A new result for the key resets the folds.
         let (conn, stmt) = (
-            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None },
+            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None },
             crate::runner::Stmt { text: "SELECT 1".into(), kind: sql_split::Kind::Query, page: Default::default(), range: None, fresh: true, bound: None },
         );
         let o = done("SELECT 1", &[("a", "int4")], vec![vec![db_exec::Value::Int(1)]], false).result.unwrap();
