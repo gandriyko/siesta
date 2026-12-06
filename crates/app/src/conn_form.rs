@@ -12,7 +12,7 @@ use serde_json::Value;
 use db_exec::{DbError, Session};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -104,6 +104,7 @@ pub(crate) struct ConnForm {
     pub socket_path: Entity<InputState>,
     /// Re-detects the socket when the port changes.
     _port_sub: Subscription,
+    _ssh_sub: Subscription,
     pub port: Entity<InputState>,
     /// The SSH server to tunnel through; disabled with a Unix socket.
     ssh: Entity<InputState>,
@@ -127,6 +128,11 @@ pub(crate) struct ConnForm {
     loading_dbs: Option<Running>,
     /// "Loading…" or why the list could not be read; muted under the field.
     db_note: Option<String>,
+}
+
+/// The Unix socket checkbox is locked while the SSH field has text. A checked box stays usable, so a file with both can be fixed.
+fn socket_locked(socket: bool, ssh_text: &str) -> bool {
+    !socket && !ssh_text.trim().is_empty()
 }
 
 /// The `ssh` the file holds, shown in the SSH field.
@@ -189,9 +195,17 @@ impl ConnForm {
                 this.socket_hint(window, cx);
             }
         });
+        let ssh = input("bastion or user@host:port", &initial_ssh(&f.base), window, cx);
+        // The Unix socket checkbox locks while the field has text.
+        let _ssh_sub = cx.subscribe_in(&ssh, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let mut this = Self {
             _sub,
             _port_sub,
+            _ssh_sub,
             _name_sub,
             url_note: None,
             has_password: f.has_password,
@@ -206,7 +220,7 @@ impl ConnForm {
             socket: f.socket,
             socket_path: input("", &f.socket_path, window, cx),
             port,
-            ssh: input("bastion or user@host:port", &initial_ssh(&f.base), window, cx),
+            ssh,
             database: input("", &f.database, window, cx),
             user: input("", &f.user, window, cx),
             password,
@@ -623,11 +637,17 @@ impl Render for ConnForm {
             .child(Self::field("SSH", muted, Input::new(&self.ssh).disabled(self.socket)))
             .child(div().text_xs().text_color(muted).child("Through `ssh` with your keys and ssh-agent. Host and port are as the SSH server sees them."))
             .when(sql, |f| {
+                let locked = socket_locked(self.socket, self.ssh.read(cx).value().as_ref());
                 f.child(
                     Checkbox::new("conn-socket")
                         .label("Unix socket")
                         .checked(self.socket)
-                        .tooltip("Connect through the server's local Unix socket instead of TCP. Leave the path empty to use the detected one, or type your own.")
+                        .disabled(locked)
+                        .tooltip(if locked {
+                            "Clear SSH to use a Unix socket"
+                        } else {
+                            "Connect through the server's local Unix socket instead of TCP. Leave the path empty to use the detected one, or type your own."
+                        })
                         .on_click(cx.listener(|this, v: &bool, window, cx| {
                             this.socket = *v;
                             this.socket_hint(window, cx);
@@ -751,7 +771,16 @@ impl Siesta {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it brings `gpui::test`, which shadows `#[test]`.
-    use super::{check_ssh, initial_ssh, with_ssh};
+    use super::{check_ssh, initial_ssh, socket_locked, with_ssh};
+
+    #[test]
+    fn socket_checkbox_locks_only_when_unchecked_with_ssh_text() {
+        assert!(socket_locked(false, "bastion"));
+        assert!(!socket_locked(false, "  "));
+        assert!(!socket_locked(false, ""));
+        // Checked with SSH text (a file with both): the user can still uncheck.
+        assert!(!socket_locked(true, "bastion"));
+    }
 
     #[test]
     fn ssh_field_is_checked_but_env_values_pass() {
