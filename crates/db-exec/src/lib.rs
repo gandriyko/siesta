@@ -436,6 +436,10 @@ fn pg_options(c: &Connection) -> Result<PgConnectOptions, DbError> {
     if let Some(p) = &c.ssl.key {
         o = o.ssl_client_key(p);
     }
+    // Postgres never uses TLS on a local socket (libpq ignores `sslmode` there), but sqlx would try it.
+    if o.get_socket().is_some() || o.get_host().starts_with('/') {
+        o = o.ssl_mode(PgSslMode::Disable);
+    }
     Ok(o.application_name(&unique_app_name()).disable_statement_logging())
 }
 
@@ -487,6 +491,10 @@ fn mysql_options(c: &Connection) -> Result<MySqlConnectOptions, DbError> {
     }
     if let Some(p) = &c.ssl.key {
         o = o.ssl_client_key(p);
+    }
+    // MySQL does not use TLS on a local socket either.
+    if o.get_socket().is_some() || o.get_host().starts_with('/') {
+        o = o.ssl_mode(MySqlSslMode::Disabled);
     }
     Ok(o.disable_statement_logging())
 }
@@ -1435,6 +1443,28 @@ mod tests {
         assert!(mysql_remote(&mysql_options(&m).unwrap()).unwrap_err().message.contains("use `verify-ca`"));
         m.ssl.mode = Some(SslMode::VerifyCa);
         assert!(mysql_remote(&mysql_options(&m).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn unix_socket_ignores_the_ssl_mode() {
+        let mut c = base(Driver::Postgres);
+        c.socket = Some(Socket::Path("/tmp".into()));
+        c.ssl.mode = Some(SslMode::Require);
+        assert!(matches!(pg_options(&c).unwrap().get_ssl_mode(), PgSslMode::Disable));
+        c.socket = None;
+        c.url = Some("postgres://u@h/d?host=/var/run/postgresql&sslmode=require".into());
+        assert!(matches!(pg_options(&c).unwrap().get_ssl_mode(), PgSslMode::Disable));
+        c.url = None;
+        c.host = Some("db".into());
+        assert!(matches!(pg_options(&c).unwrap().get_ssl_mode(), PgSslMode::Require));
+
+        let mut m = base(Driver::MySql);
+        m.socket = Some(Socket::Path("/tmp/mysql.sock".into()));
+        m.ssl.mode = Some(SslMode::Require);
+        assert!(matches!(mysql_options(&m).unwrap().get_ssl_mode(), MySqlSslMode::Disabled));
+        m.socket = None;
+        m.host = Some("db".into());
+        assert!(matches!(mysql_options(&m).unwrap().get_ssl_mode(), MySqlSslMode::Required));
     }
 
     #[tokio::test]

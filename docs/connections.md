@@ -19,7 +19,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `driver` | `postgres`, `mysql` (also MariaDB), `elasticsearch` or `mongodb` |
 | `url` | A connection URL; it fills the other keys (no password in it) |
 | `host`, `port` | The server |
-| `socket` | `true` (find the local Unix socket) or its path; Postgres and MySQL only |
+| `socket` | `true` (find the local Unix socket) or its path; Postgres and MySQL only; `ssl.mode` is ignored over a socket (no TLS, like libpq) |
 | `ssh` | Reach the server through an SSH tunnel: `bastion`, `user@host`, `user@host:2222` (see [SSH tunnel](#ssh-tunnel)) |
 | `database` | The default database; a file or the CLI can pick another |
 | `user` | The user name |
