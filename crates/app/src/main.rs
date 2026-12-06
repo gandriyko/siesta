@@ -17,6 +17,7 @@ mod highlight;
 mod keymap;
 mod lang;
 mod palette;
+mod plan_view;
 mod results;
 mod runner;
 mod schema_cache;
@@ -1999,6 +2000,7 @@ mod tests {
                 duration: std::time::Duration::from_millis(5),
                 raw: None,
             }),
+            plan: None,
         }
     }
 
@@ -2039,6 +2041,62 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "id\r\n7\r\n");
+    }
+
+    #[gpui::test]
+    fn explain_opens_in_plan_and_a_later_select_in_the_table(cx: &mut TestAppContext) {
+        use crate::results::Tab;
+        use db_exec::Value::Text;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        let conn = db_conn::Connection {
+            name: "dev".into(),
+            driver: db_conn::Driver::Postgres,
+            url: Some("postgres://nobody@127.0.0.1:1/none".into()),
+            host: None,
+            socket: None,
+            port: None,
+            database: None,
+            user: None,
+            password: None,
+            password_enc: None,
+            ssl: Default::default(),
+            read_only: false,
+            prod: false,
+            schema: None,
+            init_sql: None,
+            color: None,
+        };
+        let stmt = |text: &str, kind| crate::runner::Stmt { text: text.into(), kind, page: Default::default(), range: None, fresh: true, bound: None };
+        let outcome = |text: &str, cols: &[(&str, &str)], rows| done(text, cols, rows, false).result.unwrap();
+        let plan_rows = vec![vec![Text("Seq Scan on t  (cost=0.00..1.01 rows=1 width=4)".into())]];
+        let run = |text: &str, kind, o: db_exec::Outcome, app: &Entity<Siesta>, cx: &mut VisualTestContext| {
+            let key = (a.clone(), text.to_string());
+            let report = crate::runner::Report { results: vec![Ok(o)], in_tx: false, live: true, skipped: false };
+            cx.update(|window, cx| {
+                app.update(cx, |this, cx| {
+                    this.store.entries.entry(key.clone()).or_default().plan_folded.insert(3);
+                    this.finish(a.clone(), "dev".into(), conn.clone(), vec![stmt(text, kind)], vec![key.clone()], report, window, cx);
+                    let e = &this.store.entries[&key];
+                    (e.tab, e.done.as_ref().unwrap().plan.is_some(), e.plan_folded.len())
+                })
+            })
+        };
+        let o = outcome("EXPLAIN SELECT 1", &[("QUERY PLAN", "text")], plan_rows);
+        assert_eq!(run("EXPLAIN SELECT 1", sql_split::Kind::Read, o, &app, &mut cx), (Tab::Plan, true, 0));
+        // Plan is not a view: nothing is remembered, and the render shows the tab.
+        cx.update(|_, cx| assert!(app.read(cx).store.views.is_empty()));
+        // The panel falls back to the table when the plan is gone.
+        let o = outcome("SELECT 1", &[("a", "int4")], vec![vec![db_exec::Value::Int(1)]]);
+        assert_eq!(run("SELECT 1", sql_split::Kind::Query, o, &app, &mut cx), (Tab::Result, false, 0));
+        cx.update(|_, cx| {
+            app.update(cx, |this, _| {
+                let k = (a.clone(), "SELECT 1".to_string());
+                this.store.entries.get_mut(&k).unwrap().tab = Tab::Plan;
+            })
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]

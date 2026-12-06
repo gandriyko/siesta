@@ -1,5 +1,5 @@
 //! The result panel: per-statement results (`Store`), the table (gpui-component `DataTable`),
-//! header, tabs (Result | Messages | Query), pagination, sorting and the filter row.
+//! header, tabs (Plan | Table | JSON | Raw | Messages | Query), pagination, sorting and the filter row.
 //!
 //! The panel shows the result of the statement under the cursor (or the pinned one). Page, sort
 //! and filter changes run the statement again in the same session while the previous page stays
@@ -158,6 +158,8 @@ pub enum Tab {
     Json,
     /// The server's JSON (Elasticsearch: the whole response; MongoDB: the documents as extended JSON).
     Raw,
+    /// EXPLAIN output as a tree; only when it parsed.
+    Plan,
     Messages,
     Query,
 }
@@ -185,6 +187,8 @@ pub struct Done {
     pub color: Option<String>,
     pub driver: Driver,
     pub result: Result<Outcome, DbError>,
+    /// `EXPLAIN` output read as a tree (parsed once, when the run finished).
+    pub plan: Option<Arc<db_exec::plan::Plan>>,
 }
 
 impl Done {
@@ -224,6 +228,8 @@ pub struct Entry {
     /// "Count all": the filters it was counted with, and the count.
     pub count: Option<(Vec<(String, String)>, u64)>,
     pub tab: Tab,
+    /// Plan nodes folded in the Plan tab; cleared by a new result.
+    pub plan_folded: std::collections::HashSet<usize>,
 }
 
 #[derive(Default)]
@@ -826,7 +832,7 @@ impl Siesta {
     fn sync_meta(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(k) = key else { return };
         let Some(e) = self.entry(&k) else { return };
-        let Some(done) = e.done.clone().filter(|_| !e.tab.is_view()) else { return };
+        let Some(done) = e.done.clone().filter(|_| matches!(e.tab, Tab::Messages | Tab::Query)) else { return };
         let sig = Some((k, e.id, e.tab));
         if sig == self.ui.meta_shown {
             return;
@@ -1156,8 +1162,10 @@ impl Siesta {
 
         // Raw only where the server's JSON was kept (Elasticsearch, MongoDB).
         let has_raw = done.as_ref().and_then(|d| d.outcome()).is_some_and(|o| o.raw.is_some());
+        let plan = done.as_ref().and_then(|d| d.plan.clone());
         let tab = if tab == Tab::Raw && !has_raw { Tab::Json } else { tab };
-        let shown_tabs: Vec<Tab> = [Tab::Result, Tab::Json, Tab::Raw, Tab::Messages, Tab::Query].into_iter().filter(|t| *t != Tab::Raw || has_raw).collect();
+        let tab = if tab == Tab::Plan && plan.is_none() { Tab::Result } else { tab };
+        let shown_tabs: Vec<Tab> = [Tab::Plan, Tab::Result, Tab::Json, Tab::Raw, Tab::Messages, Tab::Query].into_iter().filter(|t| (*t != Tab::Raw || has_raw) && (*t != Tab::Plan || plan.is_some())).collect();
         let tabs = done.as_ref().map(|d| {
             let msgs = match &d.result {
                 Err(_) => Some(danger),
@@ -1179,6 +1187,7 @@ impl Siesta {
             }));
             shown_tabs.iter().fold(bar, |bar, t| {
                 bar.child(match t {
+                    Tab::Plan => TabItem::new().label("Plan"),
                     Tab::Result => TabItem::new().label("Table"),
                     Tab::Json => TabItem::new().label("JSON"),
                     Tab::Raw => TabItem::new().label("Raw"),
@@ -1199,9 +1208,13 @@ impl Siesta {
                 .text_color(muted)
                 .child(if running.is_some() { "Running…".to_string() } else { format!("{RUN_KEY} to run") })
                 .into_any_element(),
+            (Some(d), Tab::Plan) if d.plan.is_some() => {
+                let folded = e.map(|e| e.plan_folded.clone()).unwrap_or_default();
+                self.plan_view(d.plan.as_ref().unwrap(), &folded, cx)
+            }
             (Some(_), Tab::Messages | Tab::Query) => div().flex_1().min_h_0().child(gpui_component::input::Editor::new(&self.ui.meta).readonly(true).size_full().bordered(false)).into_any_element(),
             (Some(d), Tab::Json | Tab::Raw) if d.outcome().is_some_and(|o| !o.columns.is_empty() || o.raw.is_some()) => self.json_view(),
-            (Some(d), Tab::Result | Tab::Json | Tab::Raw) => match &d.result {
+            (Some(d), Tab::Plan | Tab::Result | Tab::Json | Tab::Raw) => match &d.result {
                 Err(err) => v_flex()
                     .flex_1()
                     .min_h_0()

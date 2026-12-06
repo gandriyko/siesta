@@ -747,7 +747,10 @@ impl Siesta {
                 position = Some((written.clone(), stmt.range.clone(), p, err.message.clone()));
             }
             e.id += 1;
-            e.done = Some(Arc::new(Done { text: stmt.text, bound: stmt.bound, kind: stmt.kind, page: stmt.page, range: stmt.range, conn: name.clone(), database: conn.database.clone(), color: color.clone(), driver: conn.driver, result }));
+            let plan = result.as_ref().ok().and_then(|o| db_exec::plan::parse(&stmt.text, dialect, o)).map(Arc::new);
+            e.plan_folded.clear();
+            e.tab = opening_tab(e.tab, stmt.fresh, plan.is_some());
+            e.done = Some(Arc::new(Done { text: stmt.text, bound: stmt.bound, kind: stmt.kind, page: stmt.page, range: stmt.range, conn: name.clone(), database: conn.database.clone(), color: color.clone(), driver: conn.driver, result, plan }));
         }
         self.record_history(&path, history, cx);
         if let Some((text, range, p, msg)) = position {
@@ -1081,6 +1084,12 @@ impl Siesta {
 }
 
 /// The prompt's answer (`Commit`, `Rollback`, `Cancel`) as the statement that ends the transaction.
+/// The tab a finished statement shows: a fresh run with a parsed plan opens in Plan, unless the
+/// user is on Messages / Query. Plan is not a view, so it never reaches `Store::views`.
+pub(crate) fn opening_tab(current: Tab, fresh: bool, has_plan: bool) -> Tab {
+    if fresh && has_plan && current.is_view() { Tab::Plan } else { current }
+}
+
 fn finish_statement(answer: usize) -> Option<&'static str> {
     match answer {
         0 => Some("COMMIT"),
@@ -1144,6 +1153,24 @@ mod tests {
         assert!(h.valid(h.token()));
         let r = rt.block_on(run_job(h.clone(), fake_conn(), stmts(), opts, h.token()));
         assert!(!r.skipped, "a fresh run is not cancelled: it tries to connect (and fails here)");
+    }
+
+    #[test]
+    fn opening_tab_picks_plan_only_for_a_fresh_run_on_a_view() {
+        use super::opening_tab;
+        use crate::results::Tab;
+        for current in [Tab::Result, Tab::Json, Tab::Raw, Tab::Messages, Tab::Query] {
+            for fresh in [false, true] {
+                for has_plan in [false, true] {
+                    let want = if fresh && has_plan && current.is_view() { Tab::Plan } else { current };
+                    assert_eq!(opening_tab(current, fresh, has_plan), want, "{current:?} fresh={fresh} plan={has_plan}");
+                }
+            }
+        }
+        assert_eq!(opening_tab(Tab::Messages, true, true), Tab::Messages);
+        assert_eq!(opening_tab(Tab::Result, true, true), Tab::Plan);
+        assert_eq!(opening_tab(Tab::Result, false, true), Tab::Result);
+        assert_eq!(opening_tab(Tab::Result, true, false), Tab::Result);
     }
 
     #[test]
