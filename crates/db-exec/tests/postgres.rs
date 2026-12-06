@@ -534,3 +534,93 @@ async fn statement_timeout_survives_a_reconnect_and_cancel_follows_it() {
     assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
     assert_eq!(res.unwrap_err().code.as_deref(), Some("57014"));
 }
+
+/// `EXPLAIN` through a session, then `plan::parse` on the rows the server returned.
+async fn explain(s: &mut Session, sql: &str) -> (db_exec::Outcome, Option<db_exec::plan::Plan>) {
+    let o = run(s, sql).await;
+    let plan = db_exec::plan::parse(sql, sql_split::Dialect::Postgres, &o);
+    (o, plan)
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn explain_plans_parse() {
+    use db_exec::plan::Basis;
+    let mut s = open_pg().await;
+    for sql in [
+        "DROP TABLE IF EXISTS siesta_plan_pu, siesta_plan_pt",
+        "CREATE TABLE siesta_plan_pt AS SELECT g id, g % 10 grp, md5(g::text) v FROM generate_series(1, 1000) g",
+        "ALTER TABLE siesta_plan_pt ADD PRIMARY KEY (id)",
+        "CREATE TABLE siesta_plan_pu AS SELECT g id, g % 50 + 1 pt_id FROM generate_series(1, 1000) g",
+        "ANALYZE siesta_plan_pt",
+        "ANALYZE siesta_plan_pu",
+    ] {
+        run(&mut s, sql).await;
+    }
+    let sum = |p: &db_exec::plan::Plan| p.nodes.iter().map(|n| n.share).sum::<f64>();
+
+    // Plain EXPLAIN: estimated cost, an index scan.
+    let (_, p) = explain(&mut s, "EXPLAIN SELECT * FROM siesta_plan_pt WHERE id = 5").await;
+    let p = p.expect("plain plan");
+    assert_eq!(p.basis, Basis::Cost);
+    assert!(p.nodes[0].label.starts_with("Index Scan"), "{}", p.nodes[0].label);
+
+    // ANALYZE BUFFERS, nested loop forced; the text and the FORMAT JSON plans carry the same labels.
+    run(&mut s, "SET enable_hashjoin = off").await;
+    run(&mut s, "SET enable_mergejoin = off").await;
+    let join = "SELECT * FROM siesta_plan_pu u JOIN siesta_plan_pt t ON t.id = u.pt_id WHERE u.id < 50";
+    let (o_text, text) = explain(&mut s, &format!("EXPLAIN (ANALYZE, BUFFERS) {join}")).await;
+    let text = text.expect("analyze plan");
+    assert_eq!(text.basis, Basis::Time);
+    assert!(text.execution_ms.is_some());
+    assert!(text.nodes.iter().any(|n| n.actual.is_some_and(|a| a.loops > 1.0)));
+    assert!((sum(&text) - 1.0).abs() < 1e-9 || sum(&text) == 0.0, "{}", sum(&text));
+    assert!(o_text.rows.len() > 3);
+    let (o_json, json) = explain(&mut s, &format!("EXPLAIN (ANALYZE, FORMAT JSON) {join}")).await;
+    assert_eq!(o_json.rows.len(), 1);
+    let json = json.expect("json plan");
+    assert_eq!(json.basis, Basis::Time);
+    assert!(json.execution_ms.is_some());
+    let labels = |p: &db_exec::plan::Plan| p.nodes.iter().map(|n| (n.depth, n.label.clone())).collect::<Vec<_>>();
+    assert_eq!(labels(&text), labels(&json));
+    run(&mut s, "RESET enable_hashjoin").await;
+    run(&mut s, "RESET enable_mergejoin").await;
+
+    // MATERIALIZED CTE and an InitPlan.
+    let cte = "EXPLAIN (ANALYZE) WITH c AS MATERIALIZED (SELECT id FROM siesta_plan_pt WHERE id < 20) \
+        SELECT c.id, (SELECT max(id) FROM siesta_plan_pu) m FROM c";
+    let p = explain(&mut s, cte).await.1.expect("cte plan");
+    let groups: Vec<&str> = p.nodes.iter().filter_map(|n| n.group.as_deref()).collect();
+    assert!(groups.contains(&"CTE c"), "{groups:?}");
+    assert!(groups.iter().any(|g| g.starts_with("InitPlan")), "{groups:?}");
+
+    // Parallel Gather.
+    for set in [
+        "SET parallel_setup_cost = 0",
+        "SET parallel_tuple_cost = 0",
+        "SET min_parallel_table_scan_size = 0",
+        "SET max_parallel_workers_per_gather = 2",
+    ] {
+        run(&mut s, set).await;
+    }
+    let p = explain(&mut s, "EXPLAIN ANALYZE SELECT count(*) FROM siesta_plan_pt").await.1.expect("parallel plan");
+    assert!(p.nodes.iter().any(|n| n.label.starts_with("Gather")), "{:?}", p.nodes.iter().map(|n| &n.label).collect::<Vec<_>>());
+    assert!(p.nodes.iter().all(|n| n.share.is_finite() && n.self_weight.is_finite()));
+    run(&mut s, "RESET ALL").await;
+
+    // EXPLAIN ANALYZE DELETE runs the delete: the kind is Other, the plan still parses.
+    let delete = "EXPLAIN ANALYZE DELETE FROM siesta_plan_pt WHERE id < 10";
+    assert_eq!(sql_split::split(delete, sql_split::Dialect::Postgres).statements[0].kind, Kind::Other);
+    run(&mut s, "BEGIN").await;
+    let p = explain(&mut s, delete).await.1.expect("delete plan");
+    run(&mut s, "ROLLBACK").await;
+    assert!(p.nodes[0].label.starts_with("Delete on"), "{}", p.nodes[0].label);
+    assert_eq!(texts(&run(&mut s, "SELECT count(*)::text FROM siesta_plan_pt").await), ["1000"]);
+
+    // YAML is not read.
+    let (o, p) = explain(&mut s, "EXPLAIN (FORMAT YAML) SELECT 1").await;
+    assert!(!o.rows.is_empty());
+    assert!(p.is_none());
+
+    run(&mut s, "DROP TABLE siesta_plan_pu, siesta_plan_pt").await;
+}

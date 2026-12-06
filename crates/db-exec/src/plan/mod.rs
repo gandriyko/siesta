@@ -750,4 +750,96 @@ Extra line",
         // Dialects without a parser.
         assert!(parse("EXPLAIN SELECT 1", Dialect::Elastic, &ok()).is_none());
     }
+
+    // Frozen outputs of Postgres 17 (`testdata/plan`).
+    const FX_INDEX: &str = include_str!("../../testdata/plan/index_scan.txt");
+    const FX_NESTED: &str = include_str!("../../testdata/plan/nested_loop.txt");
+    const FX_NESTED_JSON: &str = include_str!("../../testdata/plan/nested_loop.json");
+    const FX_CTE: &str = include_str!("../../testdata/plan/cte.txt");
+    const FX_GATHER: &str = include_str!("../../testdata/plan/gather.txt");
+    const FX_DELETE: &str = include_str!("../../testdata/plan/delete.txt");
+    const FX_NEVER: &str = include_str!("../../testdata/plan/never.txt");
+
+    fn depths(p: &Plan) -> Vec<usize> {
+        p.nodes.iter().map(|n| n.depth).collect()
+    }
+
+    fn assert_shares_sum_one(p: &Plan) {
+        assert!(p.nodes.iter().all(|n| n.share.is_finite() && n.self_weight.is_finite()));
+        let sum: f64 = p.nodes.iter().map(|n| n.share).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+    }
+
+    #[test]
+    fn real_pg_index_scan_cost() {
+        let p = pg("EXPLAIN SELECT * FROM t WHERE id = 5", FX_INDEX).unwrap();
+        assert_eq!(p.basis, Basis::Cost);
+        assert_eq!(depths(&p), [0]);
+        assert_eq!(p.nodes[0].label, "Index Scan using siesta_plan_pt_pkey on siesta_plan_pt");
+        assert_eq!(p.nodes[0].relation.as_deref(), Some("siesta_plan_pt"));
+        assert_eq!(p.nodes[0].details, ["Index Cond: (id = 5)"]);
+        assert_eq!(p.slowest, None);
+        assert_eq!(p.execution_ms, None);
+    }
+
+    #[test]
+    fn real_pg_nested_loop_text_and_json_agree() {
+        let p = pg("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", FX_NESTED).unwrap();
+        assert_eq!(p.basis, Basis::Time);
+        assert_eq!(depths(&p), [0, 1, 1, 2]);
+        assert_eq!(p.nodes[2].label, "Memoize");
+        assert_eq!(p.nodes[2].actual.unwrap().loops, 49.0);
+        assert_eq!(p.nodes[3].actual.unwrap().loops, 49.0);
+        assert_eq!(p.execution_ms, Some(0.073));
+        assert_eq!(p.planning_ms, Some(0.072));
+        assert!(p.summary.iter().any(|l| l == "Planning:"));
+        assert_shares_sum_one(&p);
+        let slowest = p.slowest.expect("a slowest node");
+        assert!(p.nodes.iter().all(|n| n.self_weight <= p.nodes[slowest].self_weight));
+        let j = pg_json(FX_NESTED_JSON).unwrap();
+        let labels = |p: &Plan| p.nodes.iter().map(|n| (n.depth, n.label.clone(), n.est_rows)).collect::<Vec<_>>();
+        assert_eq!(labels(&p), labels(&j));
+        assert_eq!(j.basis, Basis::Time);
+        assert!(j.execution_ms.is_some());
+    }
+
+    #[test]
+    fn real_pg_cte_and_init_plan_groups() {
+        let p = pg("EXPLAIN ANALYZE SELECT 1", FX_CTE).unwrap();
+        assert_eq!(depths(&p), [0, 1, 1, 2]);
+        assert_eq!(p.nodes[1].group.as_deref(), Some("CTE c"));
+        assert_eq!(p.nodes[2].group.as_deref(), Some("InitPlan 2"));
+        assert_eq!(p.nodes[3].group.as_deref(), None);
+        assert_eq!(p.nodes[0].group, None);
+        assert_shares_sum_one(&p);
+    }
+
+    #[test]
+    fn real_pg_gather_is_finite() {
+        let p = pg("EXPLAIN ANALYZE SELECT count(*) FROM t", FX_GATHER).unwrap();
+        assert_eq!(depths(&p), [0, 1, 2, 3]);
+        assert_eq!(p.nodes[1].label, "Gather");
+        assert_eq!(p.basis, Basis::Time);
+        assert_shares_sum_one(&p);
+        assert!(p.slowest.is_some());
+    }
+
+    #[test]
+    fn real_pg_delete_root() {
+        let p = pg("EXPLAIN ANALYZE DELETE FROM t WHERE id < 10", FX_DELETE).unwrap();
+        assert_eq!(depths(&p), [0, 1]);
+        assert!(p.nodes[0].label.starts_with("Delete on"));
+        assert_eq!(p.basis, Basis::Time);
+    }
+
+    #[test]
+    fn real_pg_never_executed() {
+        let p = pg("EXPLAIN ANALYZE SELECT 1", FX_NEVER).unwrap();
+        assert_eq!(depths(&p), [0, 1, 1]);
+        assert!(!p.nodes[1].never_executed);
+        assert!(p.nodes[2].never_executed);
+        assert_eq!(p.nodes[2].self_weight, 0.0);
+        assert_eq!(p.nodes[2].share, 0.0);
+        assert_shares_sum_one(&p);
+    }
 }

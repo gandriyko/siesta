@@ -1,0 +1,9 @@
+Nested Loop  (cost=0.28..28.81 rows=1 width=12) (actual time=0.023..0.023 rows=0 loops=1)
+  ->  Seq Scan on siesta_plan_pu u  (cost=0.00..20.50 rows=1 width=8) (actual time=0.023..0.023 rows=0 loops=1)
+        Filter: (id < 0)
+        Rows Removed by Filter: 1000
+  ->  Index Only Scan using siesta_plan_pt_pkey on siesta_plan_pt t  (cost=0.28..8.29 rows=1 width=4) (never executed)
+        Index Cond: (id = u.pt_id)
+        Heap Fetches: 0
+Planning Time: 0.062 ms
+Execution Time: 0.029 ms

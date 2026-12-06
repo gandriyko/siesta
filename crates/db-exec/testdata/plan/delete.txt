@@ -1,0 +1,5 @@
+Delete on siesta_plan_pt  (cost=0.28..8.43 rows=0 width=0) (actual time=0.006..0.006 rows=0 loops=1)
+  ->  Index Scan using siesta_plan_pt_pkey on siesta_plan_pt  (cost=0.28..8.43 rows=9 width=6) (actual time=0.002..0.002 rows=9 loops=1)
+        Index Cond: (id < 10)
+Planning Time: 0.039 ms
+Execution Time: 0.033 ms

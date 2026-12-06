@@ -1,0 +1,86 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Nested Loop",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Join Type": "Inner",
+      "Startup Cost": 0.29,
+      "Total Cost": 86.63,
+      "Plan Rows": 49,
+      "Plan Width": 49,
+      "Actual Startup Time": 0.012,
+      "Actual Total Time": 0.054,
+      "Actual Rows": 49,
+      "Actual Loops": 1,
+      "Inner Unique": true,
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "siesta_plan_pu",
+          "Alias": "u",
+          "Startup Cost": 0.00,
+          "Total Cost": 20.50,
+          "Plan Rows": 49,
+          "Plan Width": 8,
+          "Actual Startup Time": 0.003,
+          "Actual Total Time": 0.021,
+          "Actual Rows": 49,
+          "Actual Loops": 1,
+          "Filter": "(id < 50)",
+          "Rows Removed by Filter": 951
+        },
+        {
+          "Node Type": "Memoize",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.29,
+          "Total Cost": 2.02,
+          "Plan Rows": 1,
+          "Plan Width": 41,
+          "Actual Startup Time": 0.001,
+          "Actual Total Time": 0.001,
+          "Actual Rows": 1,
+          "Actual Loops": 49,
+          "Cache Key": "u.pt_id",
+          "Cache Mode": "logical",
+          "Cache Hits": 0,
+          "Cache Misses": 49,
+          "Cache Evictions": 0,
+          "Cache Overflows": 0,
+          "Peak Memory Usage": 7,
+          "Plans": [
+            {
+              "Node Type": "Index Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Scan Direction": "Forward",
+              "Index Name": "siesta_plan_pt_pkey",
+              "Relation Name": "siesta_plan_pt",
+              "Alias": "t",
+              "Startup Cost": 0.28,
+              "Total Cost": 2.01,
+              "Plan Rows": 1,
+              "Plan Width": 41,
+              "Actual Startup Time": 0.000,
+              "Actual Total Time": 0.000,
+              "Actual Rows": 1,
+              "Actual Loops": 49,
+              "Index Cond": "(id = u.pt_id)",
+              "Rows Removed by Index Recheck": 0
+            }
+          ]
+        }
+      ]
+    },
+    "Planning Time": 0.078,
+    "Triggers": [
+    ],
+    "Execution Time": 0.062
+  }
+]

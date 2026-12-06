@@ -1,0 +1,2 @@
+Index Scan using siesta_plan_pt_pkey on siesta_plan_pt  (cost=0.28..8.29 rows=1 width=41)
+  Index Cond: (id = 5)

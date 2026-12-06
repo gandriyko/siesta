@@ -1,0 +1,18 @@
+Nested Loop  (cost=0.29..86.63 rows=49 width=49) (actual time=0.015..0.064 rows=49 loops=1)
+  Buffers: shared hit=153 read=2
+  ->  Seq Scan on siesta_plan_pu u  (cost=0.00..20.50 rows=49 width=8) (actual time=0.003..0.025 rows=49 loops=1)
+        Filter: (id < 50)
+        Rows Removed by Filter: 951
+        Buffers: shared hit=8
+  ->  Memoize  (cost=0.29..2.02 rows=1 width=41) (actual time=0.001..0.001 rows=1 loops=49)
+        Cache Key: u.pt_id
+        Cache Mode: logical
+        Hits: 0  Misses: 49  Evictions: 0  Overflows: 0  Memory Usage: 7kB
+        Buffers: shared hit=145 read=2
+        ->  Index Scan using siesta_plan_pt_pkey on siesta_plan_pt t  (cost=0.28..2.01 rows=1 width=41) (actual time=0.000..0.000 rows=1 loops=49)
+              Index Cond: (id = u.pt_id)
+              Buffers: shared hit=145 read=2
+Planning:
+  Buffers: shared hit=57 read=1
+Planning Time: 0.072 ms
+Execution Time: 0.073 ms

@@ -520,3 +520,15 @@ async fn json_text_and_bin_collation_are_text_binary_stays_bytes() {
     // `{}` in the binary charset is Bytes, even though the same bytes as text would be JSON.
     assert_eq!(col(&o, "raw").1, &Value::Bytes(b"{}".to_vec()));
 }
+
+/// MariaDB's `EXPLAIN` is a table and `ANALYZE <select>` is not an `EXPLAIN`: no plan.
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn explain_has_no_plan_my() {
+    let mut s = open_my().await;
+    for sql in ["EXPLAIN SELECT 1", "EXPLAIN FORMAT=JSON SELECT 1", "ANALYZE SELECT 1"] {
+        let o = run(&mut s, sql).await;
+        assert!(!o.rows.is_empty(), "{sql}");
+        assert!(db_exec::plan::parse(sql, sql_split::Dialect::MySql, &o).is_none(), "{sql}");
+    }
+}

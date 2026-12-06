@@ -1,0 +1,8 @@
+Finalize Aggregate  (cost=21.22..21.23 rows=1 width=8) (actual time=1.104..1.757 rows=1 loops=1)
+  ->  Gather  (cost=21.21..21.22 rows=2 width=8) (actual time=0.144..1.754 rows=3 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate  (cost=21.21..21.22 rows=1 width=8) (actual time=0.020..0.020 rows=1 loops=3)
+              ->  Parallel Seq Scan on siesta_plan_pt  (cost=0.00..20.17 rows=417 width=0) (actual time=0.001..0.011 rows=333 loops=3)
+Planning Time: 0.039 ms
+Execution Time: 1.766 ms

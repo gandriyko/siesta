@@ -1,0 +1,10 @@
+CTE Scan on c  (cost=29.12..29.50 rows=19 width=8) (actual time=0.064..0.067 rows=19 loops=1)
+  CTE c
+    ->  Index Only Scan using siesta_plan_pt_pkey on siesta_plan_pt  (cost=0.28..8.61 rows=19 width=4) (actual time=0.009..0.010 rows=19 loops=1)
+          Index Cond: (id < 20)
+          Heap Fetches: 19
+  InitPlan 2
+    ->  Aggregate  (cost=20.50..20.51 rows=1 width=4) (actual time=0.054..0.054 rows=1 loops=1)
+          ->  Seq Scan on siesta_plan_pu  (cost=0.00..18.00 rows=1000 width=4) (actual time=0.002..0.028 rows=1000 loops=1)
+Planning Time: 0.064 ms
+Execution Time: 0.078 ms
