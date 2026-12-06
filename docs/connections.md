@@ -48,7 +48,7 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 - **No SSH password.** `ssh` runs with `BatchMode`, so it never asks. Use a key or the agent.
 - **An unknown host key is an error.** Run `ssh <host>` once in a terminal and accept the key. Siesta never accepts a host key for you.
 - **One tunnel is shared.** All sessions of one connection (files, the database list, Test, cancel) use one `ssh` process. It ends when the last session closes. The next run reopens a dead tunnel. Each CLI call starts its own.
-- **Refused combinations.** `socket` with `ssh`. Postgres `verify-full` and MySQL `verify-identity`, because the certificate name never matches `127.0.0.1` (use `verify-ca`). MongoDB `mongodb+srv://` and several hosts (one host is fine). Elasticsearch keeps TLS verification.
+- **Refused combinations.** `socket` with `ssh`. Postgres `verify-full` and MySQL `verify-identity`, because the certificate name never matches `127.0.0.1` (use `verify-ca`). MongoDB `mongodb+srv://` and several hosts (one host is fine), and MongoDB TLS that checks the server name (use `ssl.mode = require`). Elasticsearch keeps TLS verification when the URL has a host name; with an IP address in an `https` URL the certificate is checked against `127.0.0.1`, so use a host name there.
 
 ## Choosing a connection
 
