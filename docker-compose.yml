@@ -57,3 +57,14 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # SSH server for the tunnel tests (key in crates/db-exec/testdata/ssh); reaches the other services by name.
+  sshd:
+    build: scripts/sshd
+    ports:
+      - "127.0.0.1:22222:22"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
