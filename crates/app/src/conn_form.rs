@@ -113,6 +113,10 @@ pub(crate) struct ConnForm {
     pub password: Entity<InputState>,
     schema: Entity<InputState>,
     init_sql: Entity<InputState>,
+    /// Statement timeout in seconds; empty = from the settings, `0` = none.
+    timeout: Entity<InputState>,
+    /// The placeholder now on `timeout` (it follows Protected and the settings).
+    timeout_ph: String,
     /// A name from `format::COLORS`, a `#rrggbb` written by hand (kept), or empty.
     color: String,
     pub driver: Option<Driver>,
@@ -253,6 +257,8 @@ impl ConnForm {
             password,
             schema: input("public (Postgres search_path)", &f.schema, window, cx),
             init_sql: input("", &f.init_sql, window, cx),
+            timeout: input("", &db_conn::ms_to_seconds(&f.statement_timeout_ms), window, cx),
+            timeout_ph: String::new(),
             color: f.color.trim().to_string(),
             driver: f.driver,
             ssl: f.ssl_mode,
@@ -365,6 +371,7 @@ impl ConnForm {
             ssl_mode: self.ssl,
             schema: v(&self.schema),
             init_sql: v(&self.init_sql),
+            statement_timeout_ms: db_conn::seconds_to_ms(&v(&self.timeout)).unwrap_or_else(|_| v(&self.timeout)),
             color: self.color.clone(),
             read_only: self.read_only,
             protected: self.protected,
@@ -377,6 +384,7 @@ impl ConnForm {
     fn collect_checked(&self, cx: &App) -> Result<ConnectionForm, String> {
         let form = self.collect(cx);
         check_ssh(&form.base)?;
+        db_conn::seconds_to_ms(&self.timeout.read(cx).value())?;
         Ok(form)
     }
 
@@ -547,7 +555,17 @@ impl ConnForm {
 }
 
 impl Render for ConnForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The hint shows what an empty field inherits (it follows Protected and the settings).
+        let inherited = self.app.read_with(cx, |a, _| a.settings.settings.run.statement_timeout(self.protected)).ok().flatten();
+        let ph = match inherited {
+            Some(ms) if ms > 0 => format!("{} (settings)", db_conn::ms_to_seconds(&ms.to_string())),
+            _ => "none (settings)".to_string(),
+        };
+        if ph != self.timeout_ph {
+            self.timeout.update(cx, |s, cx| s.set_placeholder(ph.clone(), window, cx));
+            self.timeout_ph = ph;
+        }
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let field = |label: &str, input: &Entity<InputState>| Self::field(label, muted, Input::new(input));
 
@@ -690,6 +708,8 @@ impl Render for ConnForm {
             // `search_path` exists only in Postgres; MySQL's schema is the database.
             .when(self.driver.is_none_or(|d| d == Driver::Postgres), |f| f.child(field("Schema (search_path)", &self.schema)))
             .when(sql, |f| f.child(field("Init SQL", &self.init_sql)))
+            .child(field("Statement timeout (s)", &self.timeout))
+            .child(div().text_xs().text_color(muted).child("Empty: from settings. 0: no limit."))
             .child(h_flex().gap_4().child(flag("conn-ro", "Read only", self.read_only, |t, v| t.read_only = v, cx)).child(flag("conn-protected", "Protected", self.protected, |t, v| t.protected = v, cx)))
             .child(div().text_xs().text_color(muted).child(location))
             .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))

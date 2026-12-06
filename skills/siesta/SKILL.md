@@ -305,7 +305,7 @@ on stderr, so JSON on stdout stays clean.
   `schema` or `init_sql`.
 - Keys: `driver` (`postgres` | `mysql` | `elasticsearch` | `mongodb`; MariaDB is `mysql`), or `url`, or `host` / `socket` / `port` / `database`
   (the default database, optional: a file or `-d` can pick any other the credentials can access) / `user`; `ssl` (`mode`, `ca`, `cert`, `key`), `read_only`, `protected` (production: every
-  non-read statement needs confirmation in a terminal), `schema` (Postgres `search_path`), `init_sql`, `color`.
+  non-read statement needs confirmation in a terminal), `schema` (Postgres `search_path`), `init_sql`, `statement_timeout_ms` (this connection's own timeout in ms, `0` = none; replaces the settings' value), `color`.
   `socket`: `true` connects through the local Unix socket found at connect time (Postgres: a folder with `.s.PGSQL.<port>` among `/tmp`,
   `/var/run/postgresql`, Homebrew's; MySQL: the usual `mysql.sock` / `mysqld.sock` files), or a path (Postgres: the folder, MySQL: the file); `host` is then ignored.
   A `host` that starts with `/` still works as a socket path. `siesta connections` shows `socket`.
@@ -336,8 +336,8 @@ on stderr, so JSON on stdout stays clean.
 - Without a terminal the CLI never asks: it exits `4` (error code `confirmation_required`) before running
   anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `protected` connection without a terminal: that is refused with `protected_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
 - On a `protected` connection a statement stops after `run.protected_statement_timeout_ms` (default 60 s; on MySQL
-  only `SELECT`). A query that hits it is too heavy for production: narrow it (an indexed `WHERE`, a
-  `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged. As an agent you cannot change this timeout (`SET statement_timeout`, `set_config`, `max_execution_time`, `max_statement_time` give `protected_refused`, and the server gets it back before each statement); for a long statement ask the user to run it.
+  only `SELECT`), unless the connection has its own `statement_timeout_ms` (`siesta connections` shows it; it replaces the settings' value, `0` = no limit). A query that hits it is too heavy for production: narrow it (an indexed `WHERE`, a
+  `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged. As an agent you cannot change this timeout (`SET statement_timeout`, `set_config`, `max_execution_time`, `max_statement_time` give `protected_refused`, and the server gets it back before each statement); for a long statement ask the user to run it, or to set `statement_timeout_ms` on the connection.
 - `siesta connections` shows the `protected` flag of every connection. For a protected connection prefer `--read-only`
   and ask the user before every run.
 - `--read-only` and `"read_only": true` set a read-only session on the server, plus a client-side check by

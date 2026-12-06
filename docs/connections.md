@@ -28,6 +28,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `protected` | Protected: confirm every write (see below) |
 | `schema` | Postgres `search_path` |
 | `init_sql` | SQL run when a session opens |
+| `statement_timeout_ms` | This connection's statement timeout in ms. It replaces the one from the settings (longer or shorter). `0` = no limit. Absent: from the settings (see below) |
 | `color` | The colour of the connection's dot and banner |
 
 `${env:SHOP_DB_HOST}` in any value reads the environment, which is handy in CI. `PG*` names don't resolve (see [Passwords](#passwords)): use another variable name. There is no `password` key: see [Passwords](#passwords).
@@ -59,7 +60,7 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 
 | Flag | What it does |
 |---|---|
-| `"protected": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 60 s (`run.protected_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). An agent cannot lift this bound. |
+| `"protected": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 60 s (`run.protected_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). An agent cannot lift this bound. A connection's own `statement_timeout_ms` replaces this default, so you can allow long statements on one protected connection; an agent still cannot change it with SQL. |
 | `"read_only": true` | Writes are refused before they reach the server. Postgres and MySQL sessions are also read-only on the server. |
 
 The old name `prod` of the `protected` key, and the old `run.prod_statement_timeout_ms` setting (now `run.protected_statement_timeout_ms`), are still read. Siesta writes only the new names; `protected` wins if both are present.

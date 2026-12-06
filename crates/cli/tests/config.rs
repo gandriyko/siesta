@@ -127,6 +127,8 @@ fn connections_list_is_masked_and_shows_password_state() {
         ("cfg-none", r#"{"driver": "postgres", "host": "h"}"#),
         ("cfg-bad", r#"{"driver": "oracle"}"#),
         ("cfg-ssh", r#"{"driver": "postgres", "host": "db", "ssh": "deploy@bastion:2222"}"#),
+        ("cfg-t", r#"{"driver": "postgres", "host": "db", "statement_timeout_ms": 1500}"#),
+        ("cfg-t-bad", r#"{"driver": "postgres", "host": "db", "statement_timeout_ms": -1}"#),
     ]);
     db_conn::set_password(&e.dir.path().join("config"), &e.dir.path().join("data"), "cfg-kc", "hunter2").unwrap();
     let (code, v, text) = e.go(&["connections", "--output", "json"]);
@@ -137,6 +139,9 @@ fn connections_list_is_masked_and_shows_password_state() {
     assert!(row("cfg-bad")["error"].as_str().unwrap().contains("oracle"));
     assert_eq!(row("cfg-ssh")["ssh"], "deploy@bastion:2222");
     assert!(row("cfg-none").get("ssh").is_none());
+    assert_eq!(row("cfg-t")["statement_timeout_ms"], 1500);
+    assert!(row("cfg-none").get("statement_timeout_ms").is_none());
+    assert!(row("cfg-t-bad")["error"].as_str().unwrap().contains("statement_timeout_ms"));
     let (code, _, table) = e.go(&["connections", "--output", "csv"]);
     assert!(code == 0 && table.lines().next().unwrap().contains("ssh") && table.contains("deploy@bastion:2222"), "{table}");
 }

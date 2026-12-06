@@ -367,7 +367,7 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
     let refused = if conn.read_only { "read_only_refused" } else { "protected_refused" };
     conn.read_only |= agent_on_protected;
     // The same refusal as the session's, before anything runs.
-    if agent_on_protected && env.settings.run.statement_timeout(true).is_some_and(|t| t > 0) {
+    if agent_on_protected {
         for j in jobs {
             if let Err(e) = db_exec::timeout_change_check(&j.text, dialect_of(conn.driver)) {
                 let err = CliError::new("protected_refused", e.message, 4).hint("ask the user to run it");

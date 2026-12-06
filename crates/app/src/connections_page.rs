@@ -307,6 +307,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
+            statement_timeout_ms: None,
         }
     }
 

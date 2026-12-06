@@ -1,7 +1,7 @@
 //! Connections: one JSON file per connection in `<config dir>/connections/<name>.json`
 //! (`~/.config/siesta` unless `SIESTA_CONFIG_DIR` says otherwise); the file name is the connection name.
 //!
-//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, protected, schema, init_sql, color.
+//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, protected, statement_timeout_ms, schema, init_sql, color.
 //! Values may use `${env:NAME}`. The password lives only as `password_enc` (encrypted with the local
 //! key `<data dir>/key`, see [`crypto`]), decrypted when a session opens.
 //! A broken connection lands in `errors`, a suspicious key in `warnings`; the rest loads.
@@ -21,7 +21,7 @@ mod urlparse;
 pub use urlparse::{MONGO_URL_KEPT, ParsedUrl, parse_url, url_password};
 
 // `prod` is the old name of `protected`: still read.
-const KEYS: [&str; 16] = ["driver", "url", "host", "port", "database", "user", "ssl", "read_only", "protected", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
+const KEYS: [&str; 17] = ["statement_timeout_ms", "driver", "url", "host", "port", "database", "user", "ssl", "read_only", "protected", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
 const SSL_KEYS: [&str; 4] = ["mode", "ca", "cert", "key"];
 
 /// The folder of the per-connection files inside the config dir.
@@ -267,6 +267,37 @@ pub struct Connection {
     pub schema: Option<String>,
     pub init_sql: Option<String>,
     pub color: Option<String>,
+    /// This connection's own statement timeout in ms: it replaces the settings-derived one
+    /// (`0` = none). `None` = from the settings; see [`effective_timeout`].
+    pub statement_timeout_ms: Option<u64>,
+}
+
+/// The statement timeout of `conn` in ms (`None` / `0` = none): its own `statement_timeout_ms`
+/// replaces the settings' value (longer or shorter), else the settings' (on `protected` the stricter
+/// of the two).
+pub fn effective_timeout(run: &siesta_settings::Run, conn: &Connection) -> Option<u64> {
+    conn.statement_timeout_ms.or_else(|| run.statement_timeout(conn.protected))
+}
+
+/// The form's seconds ("1.5", "60", "0") as the milliseconds the file stores; a `${env:}` value stays as typed.
+pub fn seconds_to_ms(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.is_empty() || s.starts_with("${") {
+        return Ok(s.to_string());
+    }
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 && v * 1000.0 < 9e15 => Ok(((v * 1000.0).round() as u64).to_string()),
+        _ => Err(format!("statement timeout must be a number of seconds, 0 or more: '{s}'")),
+    }
+}
+
+/// Stored milliseconds as the form's seconds.
+pub fn ms_to_seconds(ms: &str) -> String {
+    match ms.trim().parse::<u64>() {
+        Ok(ms) if ms % 1000 == 0 => (ms / 1000).to_string(),
+        Ok(ms) => format!("{}", ms as f64 / 1000.0),
+        Err(_) => ms.to_string(),
+    }
 }
 
 impl Connection {
@@ -427,6 +458,7 @@ pub fn masked(c: &Connection) -> Value {
     put("read_only", Some(c.read_only.into()));
     put("protected", Some(c.protected.into()));
     put("schema", s(&c.schema));
+    put("statement_timeout_ms", c.statement_timeout_ms.map(Value::from));
     put("init_sql", s(&c.init_sql));
     put("color", s(&c.color));
     put("password_enc", c.password_enc.as_ref().map(|_| "***".into()));
@@ -569,6 +601,12 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
         Some(Value::String(s)) => Some(s.trim().parse().map_err(|_| format!("'port' is not a number: '{s}'"))?),
         Some(_) => return Err("'port' must be a number".into()),
     };
+    let statement_timeout_ms = match f.get("statement_timeout_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_u64().ok_or("'statement_timeout_ms' must be a whole number of ms, 0 or more")?),
+        Some(Value::String(s)) => Some(s.trim().parse().map_err(|_| format!("'statement_timeout_ms' is not a whole number of ms: '{s}'"))?),
+        Some(_) => return Err("'statement_timeout_ms' must be a number".into()),
+    };
     let flag = |k: &str| match f.get(k) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -628,6 +666,7 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
         schema: str_of("schema")?,
         init_sql: str_of("init_sql")?,
         color: str_of("color")?,
+        statement_timeout_ms,
     })
 }
 
@@ -867,5 +906,68 @@ mod tests {
         assert_ne!(before, x.fingerprint());
         x.ssh = None;
         assert_ne!(before, x.fingerprint());
+    }
+
+    #[test]
+    fn statement_timeout_key_and_effective_timeout() {
+        let t = config(&[
+            ("none", r#"{"driver": "postgres"}"#),
+            ("null", r#"{"driver": "postgres", "statement_timeout_ms": null}"#),
+            ("num", r#"{"driver": "postgres", "statement_timeout_ms": 1500}"#),
+            ("zero", r#"{"driver": "postgres", "statement_timeout_ms": 0, "protected": true}"#),
+            ("neg", r#"{"driver": "postgres", "statement_timeout_ms": -5}"#),
+            ("frac", r#"{"driver": "postgres", "statement_timeout_ms": 1.5}"#),
+            ("txt", r#"{"driver": "postgres", "statement_timeout_ms": "soon"}"#),
+            ("bool", r#"{"driver": "postgres", "statement_timeout_ms": true}"#),
+            ("env", r#"{"driver": "postgres", "statement_timeout_ms": "${env:PATH}"}"#),
+        ]);
+        let c = Connections::load(t.path());
+        let ms = |n: &str| c.connections[n].statement_timeout_ms;
+        assert_eq!((ms("none"), ms("null"), ms("num"), ms("zero")), (None, None, Some(1500), Some(0)));
+        for bad in ["neg", "frac", "txt", "bool", "env"] {
+            assert!(c.errors[bad].contains("statement_timeout_ms"), "{bad}: {:?}", c.errors.get(bad));
+        }
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(masked(&c.connections["num"])["statement_timeout_ms"], 1500);
+        assert!(masked(&c.connections["none"]).get("statement_timeout_ms").is_none());
+    }
+
+    #[test]
+    fn effective_timeout_table() {
+        use siesta_settings::Run;
+        let conn = |protected: bool, own: Option<u64>| {
+            let mut c = parse("c", &serde_json::from_str::<Map<String, Value>>(r#"{"driver": "postgres"}"#).unwrap(), Path::new("."), &mut vec![]).unwrap();
+            (c.protected, c.statement_timeout_ms) = (protected, own);
+            c
+        };
+        let run = |general: Option<u64>, prot: Option<u64>| Run { statement_timeout_ms: general, protected_statement_timeout_ms: prot, ..Run::default() };
+        // (settings general, settings protected, protected, own) -> effective
+        let rows = [
+            (None, Some(60_000), false, None, None),
+            (None, Some(60_000), true, None, Some(60_000)),
+            (Some(5_000), Some(60_000), true, None, Some(5_000)),
+            (Some(5_000), Some(60_000), false, None, Some(5_000)),
+            // its own value replaces the settings': shorter, longer than the protected default, none
+            (Some(5_000), Some(60_000), false, Some(9_000), Some(9_000)),
+            (None, Some(60_000), true, Some(1_500), Some(1_500)),
+            (None, Some(60_000), true, Some(600_000), Some(600_000)),
+            (Some(5_000), Some(60_000), true, Some(0), Some(0)),
+            (None, None, false, Some(0), Some(0)),
+            (None, None, true, None, None),
+        ];
+        for (g, p, prot, own, want) in rows {
+            assert_eq!(effective_timeout(&run(g, p), &conn(prot, own)), want, "{g:?} {p:?} protected={prot} own={own:?}");
+        }
+    }
+
+    #[test]
+    fn seconds_and_ms_convert() {
+        for (s, ms) in [("", ""), ("0", "0"), ("60", "60000"), ("1.5", "1500"), (" 2 ", "2000"), ("${env:T}", "${env:T}")] {
+            assert_eq!(seconds_to_ms(s).unwrap(), ms, "{s}");
+        }
+        for bad in ["-1", "abc", "1e400", "NaN"] {
+            assert!(seconds_to_ms(bad).is_err(), "{bad}");
+        }
+        assert_eq!((ms_to_seconds("60000").as_str(), ms_to_seconds("1500").as_str(), ms_to_seconds("0").as_str(), ms_to_seconds("${env:T}").as_str()), ("60", "1.5", "0", "${env:T}"));
     }
 }

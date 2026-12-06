@@ -290,6 +290,37 @@ fn agent_on_protected_cannot_lift_the_statement_timeout() {
     assert_eq!(slept.1.as_array().map(|a| a[1]["error"]["sqlstate"].clone()), Some(json!("57014")), "{}", slept.1);
 }
 
+/// A connection's own `statement_timeout_ms` replaces the settings' value: shorter than the protected
+/// default it cancels at once; `0` lifts the bound (a long statement completes), and the agent still
+/// cannot change it with `SET`.
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn connection_statement_timeout_replaces_the_settings_one() {
+    let f = Fixture::new("postgres", "SIESTA_TEST_PG_URL");
+    for (name, ms) in [("t-1500", 1500), ("t-0", 0)] {
+        let conn = json!({ "driver": "postgres", "url": "${env:SIESTA_TEST_PG_URL}", "protected": true, "statement_timeout_ms": ms });
+        std::fs::write(f.dir.path().join("config/connections").join(format!("{name}.json")), conn.to_string()).unwrap();
+    }
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let t = std::time::Instant::now();
+    let cut = f.json(&["exec", "-c", "t-1500", "SELECT pg_sleep(3)", "--output", "json"]);
+    let cut_after = t.elapsed();
+    let t = std::time::Instant::now();
+    let done = f.json(&["exec", "-c", "t-0", "SELECT pg_sleep(2)", "--output", "json"]);
+    let done_after = t.elapsed();
+    let set = f.json(&["exec", "-c", "t-0", "SET statement_timeout = 5000", "--output", "json"]);
+    let set_cfg = f.json(&["exec", "-c", "t-0", "SELECT set_config('statement_timeout', '5000', false)", "--output", "json"]);
+    let show = f.json(&["exec", "-c", "t-0", "SHOW statement_timeout", "--output", "json"]);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!(cut.1["error"]["sqlstate"], "57014", "{}", cut.1);
+    assert!(cut_after > std::time::Duration::from_millis(1400) && cut_after < std::time::Duration::from_millis(2900), "took {cut_after:?}");
+    assert_eq!(done.0, 0, "{}", done.1);
+    assert!(done_after >= std::time::Duration::from_millis(1900), "took {done_after:?}");
+    assert_eq!((set.0, &set.1["error"]["code"]), (4, &json!("protected_refused")), "{}", set.1);
+    assert_eq!((set_cfg.0, &set_cfg.1["error"]["code"]), (4, &json!("protected_refused")), "{}", set_cfg.1);
+    assert_eq!(show.1["rows"][0], json!(["0"]), "{}", show.1);
+}
+
 #[test]
 #[ignore = "needs docker: scripts/test-db.sh"]
 fn wrong_driver_fails_fast_with_exit_2() {

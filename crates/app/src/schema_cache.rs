@@ -80,6 +80,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
+            statement_timeout_ms: None,
         };
         let (a, b) = (key(&conn("h1")), key(&conn("h2")));
         assert_ne!(a, b);

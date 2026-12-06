@@ -373,7 +373,7 @@ fn first_line(s: &str) -> String {
 impl Siesta {
     pub(crate) fn opts(&self, conn: &Connection) -> Opts {
         let s = &self.settings.settings;
-        Opts { stop_on_error: s.run.stop_on_error, timeout_ms: s.run.statement_timeout(conn.protected), connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
+        Opts { stop_on_error: s.run.stop_on_error, timeout_ms: db_conn::effective_timeout(&s.run, conn), connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
     }
 
     /// The connection of `path` by name: spec, or why it is unusable.
@@ -1130,6 +1130,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
+            statement_timeout_ms: None,
         }
     }
 
@@ -1233,6 +1234,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
+            statement_timeout_ms: None,
         };
         let opts = Opts { stop_on_error: true, timeout_ms: Some(5000), connect_timeout_ms: 10_000, max_rows: 1000 };
         let stmt = |text: &str, kind| Stmt { text: text.into(), kind, page: db_exec::Page { size: 2, ..Default::default() }, range: None, fresh: false, bound: None };

@@ -29,6 +29,8 @@ pub struct ConnectionForm {
     pub ssl_mode: Option<SslMode>,
     pub schema: String,
     pub init_sql: String,
+    /// Milliseconds as stored (empty: from the settings); `${env:}` allowed.
+    pub statement_timeout_ms: String,
     pub color: String,
     pub read_only: bool,
     pub protected: bool,
@@ -64,6 +66,10 @@ impl ConnectionForm {
         match self.port.trim() {
             "" => m.remove("port"),
             p => m.insert("port".into(), p.parse::<u16>().map_err(|_| format!("port is not a number: '{p}'"))?.into()),
+        };
+        match self.statement_timeout_ms.trim() {
+            "" => m.remove("statement_timeout_ms"),
+            t => m.insert("statement_timeout_ms".into(), t.parse::<u64>().map(Value::from).unwrap_or_else(|_| t.into())),
         };
         let driver = self.driver.ok_or("driver is required")?;
         m.insert("driver".into(), driver.name().into());
@@ -166,7 +172,7 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
     };
     let b = |k: &str| e.get(k).and_then(Value::as_bool).unwrap_or(false);
     let mut base = e.clone();
-    for k in ["host", "socket", "port", "database", "user", "schema", "init_sql", "color", "driver", "read_only", "protected", "prod", "password", "password_enc"] {
+    for k in ["host", "socket", "port", "database", "user", "schema", "init_sql", "statement_timeout_ms", "color", "driver", "read_only", "protected", "prod", "password", "password_enc"] {
         base.remove(k);
     }
     if let Some(Value::Object(o)) = base.get_mut("ssl") {
@@ -218,6 +224,7 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
         ssl_mode: ssl_mode.or(p.ssl_mode),
         schema: s("schema"),
         init_sql: s("init_sql"),
+        statement_timeout_ms: s("statement_timeout_ms"),
         color: s("color"),
         read_only: b("read_only"),
         protected: if e.get("protected").is_some_and(|v| !v.is_null()) { b("protected") } else { b("prod") },
@@ -585,5 +592,26 @@ mod tests {
         assert_eq!(f.to_connection(tmp.path(), tmp.path(),None).unwrap().password, None);
         f.port = "x".into();
         assert!(f.to_connection(tmp.path(), tmp.path(),None).is_err());
+    }
+
+    #[test]
+    fn statement_timeout_roundtrips_through_the_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
+        let mut f = form("kc-timeout");
+        f.statement_timeout_ms = "1500".into();
+        save(d, keys, &f, None).unwrap();
+        assert_eq!(json(d, "kc-timeout")["statement_timeout_ms"], 1500);
+        assert_eq!(read_form(d, "kc-timeout").unwrap().statement_timeout_ms, "1500");
+        f.statement_timeout_ms = "0".into();
+        save(d, keys, &f, Some("kc-timeout")).unwrap();
+        assert_eq!(json(d, "kc-timeout")["statement_timeout_ms"], 0);
+        assert_eq!(crate::Connections::load(d).connections["kc-timeout"].statement_timeout_ms, Some(0));
+        f.statement_timeout_ms = "${env:PATH}".into();
+        assert!(f.to_connection(d, keys, None).is_err());
+        f.statement_timeout_ms = " ".into();
+        save(d, keys, &f, Some("kc-timeout")).unwrap();
+        assert!(json(d, "kc-timeout").get("statement_timeout_ms").is_none());
+        assert_eq!(read_form(d, "kc-timeout").unwrap().statement_timeout_ms, "");
     }
 }

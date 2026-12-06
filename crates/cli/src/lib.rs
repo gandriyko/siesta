@@ -277,14 +277,15 @@ fn open_session(env: &Env, name: &str, database: Option<&str>) -> Result<(tokio:
     Ok((rt, s, conn))
 }
 
-/// A session on `conn` with the statement timeout of the settings (on `protected` the stricter one).
+/// A session on `conn` with its statement timeout ([`db_conn::effective_timeout`]).
 pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::Connection) -> Result<Session, CliError> {
     let err = |e: db_exec::DbError| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2);
     let mut s = rt.block_on(Session::open_with(conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(err)?;
-    let timeout = env.settings.run.statement_timeout(conn.protected);
+    let timeout = db_conn::effective_timeout(&env.settings.run, conn);
     rt.block_on(s.set_statement_timeout(timeout)).map_err(err)?;
-    // An agent on protected cannot lift the bound.
-    s.lock_timeout = conn.protected && run::agent() && timeout.is_some_and(|t| t > 0);
+    // An agent on protected cannot change the bound (or lift "none"): the value is re-applied
+    // before each statement and its attempts to change it are refused.
+    s.lock_timeout = conn.protected && run::agent();
     Ok(s)
 }
 
@@ -341,7 +342,7 @@ fn connections(format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
         .collect();
     rows.extend(env.conns.errors.iter().map(|(n, e)| json!({ "name": n, "error": e })));
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    emit_objects(out, format, &["name", "driver", "url", "host", "socket", "port", "ssh", "database", "user", "password", "read_only", "protected", "error"], &rows);
+    emit_objects(out, format, &["name", "driver", "url", "host", "socket", "port", "ssh", "database", "user", "password", "read_only", "protected", "statement_timeout_ms", "error"], &rows);
     Ok(0)
 }
 
