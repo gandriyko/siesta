@@ -1,14 +1,18 @@
 //! SQL highlighting: gpui-component's tree-sitter `sql` grammar, with `-- @directive` comments
 //! painted as `attribute` instead of `comment` (the same role Respite gives its `# @directives`).
 //! `.mongodb.js` files: the `javascript` grammar with `// @directives` the same way.
+//! In Postgres, unquoted `user`, `current_user` and the other reserved niladic functions the grammar
+//! takes for table or column names are painted `keyword`: `FROM user` is the current role, not
+//! the table `"user"`.
 //!
 //! The editor's own tree-sitter adapter is private, so this wraps the public `SyntaxHighlighter`.
 // ponytail: full reparse (synchronous) per edit, no background parse; fine for the file sizes SQL
 // scripts have. Switch to incremental edits if a 1 MB dump ever feels slow.
 
-use std::ops::Range;
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui::{Context, HighlightStyle, SharedString, Window};
+use sql_split::Dialect;
 use gpui_component::{
     highlighter::SyntaxHighlighter,
     input::{EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, Rope},
@@ -20,17 +24,24 @@ pub struct SqlHighlighter {
     /// What starts a directive comment: `--`, or `//` in `.mongodb.js`.
     comment: &'static str,
     directives: Vec<Range<usize>>,
-}
-
-impl Default for SqlHighlighter {
-    fn default() -> Self {
-        Self::new("sql", "--")
-    }
+    /// The file's dialect, which follows its connection (the doc updates it).
+    dialect: Rc<Cell<Dialect>>,
+    /// Unquoted reserved words used as names (painted `keyword` in Postgres only).
+    niladic: Vec<Range<usize>>,
 }
 
 impl SqlHighlighter {
     pub fn new(language: &'static str, comment: &'static str) -> Self {
-        Self { inner: SyntaxHighlighter::new(language), language, comment, directives: vec![] }
+        Self::with_dialect(language, comment, Rc::default())
+    }
+
+    /// An `.sql` file; `dialect` is shared with its doc.
+    pub fn sql(dialect: Rc<Cell<Dialect>>) -> Self {
+        Self::with_dialect("sql", "--", dialect)
+    }
+
+    fn with_dialect(language: &'static str, comment: &'static str, dialect: Rc<Cell<Dialect>>) -> Self {
+        Self { inner: SyntaxHighlighter::new(language), language, comment, directives: vec![], dialect, niladic: vec![] }
     }
 }
 
@@ -41,7 +52,9 @@ impl InputHighlighter for SqlHighlighter {
 
     fn update(&mut self, _: Option<InputEdit>, text: &Rope, _: bool, _: &mut Window, _: &mut Context<EditorState>) {
         self.inner.update(None, text, None);
-        self.directives = directive_spans(&text.to_string(), self.comment);
+        let src = text.to_string();
+        self.directives = directive_spans(&src, self.comment);
+        self.niladic = if self.language == "sql" { niladic_spans(&self.inner, &src) } else { vec![] };
     }
 
     /// Multi-cursor typing: only the final text matters.
@@ -52,7 +65,12 @@ impl InputHighlighter for SqlHighlighter {
     }
 
     fn styles(&self, range: &Range<usize>, resolver: &dyn HighlightStyleResolver) -> Vec<(Range<usize>, HighlightStyle)> {
-        let base = self.inner.styles(range, resolver);
+        let mut base = self.inner.styles(range, resolver);
+        if self.dialect.get() == Dialect::Postgres
+            && let Some(style) = resolver.style("keyword")
+        {
+            base = overlay(base, &self.niladic, style);
+        }
         match resolver.style("attribute") {
             Some(style) => overlay(base, &self.directives, style),
             None => base,
@@ -164,6 +182,51 @@ fn directive_spans(src: &str, comment: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// Postgres reserved words that are functions without parentheses: unquoted in `FROM` or a select
+/// list they call the function, though the grammar parses them as a table or column name.
+const NILADIC: [&str; 11] = [
+    "user",
+    "current_user",
+    "session_user",
+    "current_role",
+    "current_catalog",
+    "current_schema",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+];
+
+/// Sorted byte ranges of [`NILADIC`] words that the tree has as a table or column name. Quoted
+/// names (`"user"`) and names after a dot (`t.user`, a column) are names.
+fn niladic_spans(hl: &SyntaxHighlighter, src: &str) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let Some(tree) = hl.tree() else { return out };
+    let mut c = tree.walk();
+    loop {
+        let node = c.node();
+        let r = node.byte_range();
+        let parent = node.parent().map(|p| p.kind());
+        if node.kind() == "identifier"
+            && c.field_name() == Some("name")
+            && matches!(parent, Some("object_reference" | "field"))
+            && src.get(r.clone()).is_some_and(|w| NILADIC.iter().any(|n| n.eq_ignore_ascii_case(w)))
+            && !src[..r.start].trim_end().ends_with('.')
+        {
+            out.push(r);
+        }
+        if c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                return out;
+            }
+        }
+    }
+}
+
 /// `base` (ordered runs covering a range) with `style` painted over the sorted, disjoint `spans`.
 fn overlay(base: Vec<(Range<usize>, HighlightStyle)>, spans: &[Range<usize>], style: HighlightStyle) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut out = Vec::with_capacity(base.len());
@@ -207,6 +270,15 @@ mod tests {
         assert!(masked.ends_with("\n{\"a\": 1}\r\n") && masked[..src.find('{').unwrap()].trim().is_empty(), "{masked:?}");
         let got: Vec<(&str, &str)> = spans.iter().map(|(r, role)| (&src[r.clone()], *role)).collect();
         assert_eq!(got, [("# @connection es", "attribute"), ("// note", "comment"), ("get", "keyword"), ("/a/_search?q=1", "string")]);
+    }
+
+    #[test]
+    fn niladic_words_are_found() {
+        let src = "select * from \"user\";\nSELECT * FROM User;\nselect user, current_date, u.user, users from public.user u;\n";
+        let mut hl = SyntaxHighlighter::new("sql");
+        hl.update(None, &Rope::from(src), None);
+        let got: Vec<&str> = niladic_spans(&hl, src).iter().map(|r| &src[r.clone()]).collect();
+        assert_eq!(got, ["User", "user", "current_date"]);
     }
 
     #[test]

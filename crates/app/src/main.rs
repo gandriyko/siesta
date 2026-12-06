@@ -563,6 +563,7 @@ impl Siesta {
                 let sql = siesta_workspace::is_sql(&path);
                 let es = siesta_workspace::is_es(&path);
                 let mongo = siesta_workspace::is_mongo(&path);
+                let hl_dialect = Rc::new(std::cell::Cell::new(siesta_workspace::file_dialect(&path)));
                 let editor = cx.new(|cx| {
                     let mut s = EditorState::new(window, cx);
                     if sql {
@@ -576,7 +577,8 @@ impl Siesta {
                         s.set_highlighter_factory(Rc::new(|_: &str| Some(Box::new(highlight::SqlHighlighter::new("javascript", "//")) as _)), cx);
                         s.set_gutter_decorations_width(px(3.), cx);
                     } else if sql {
-                        s.set_highlighter_factory(Rc::new(|_: &str| Some(Box::new(highlight::SqlHighlighter::default()) as _)), cx);
+                        let d = hl_dialect.clone();
+                        s.set_highlighter_factory(Rc::new(move |_: &str| Some(Box::new(highlight::SqlHighlighter::sql(d.clone())) as _)), cx);
                         s.set_gutter_decorations_width(px(3.), cx);
                     }
                     s
@@ -609,7 +611,7 @@ impl Siesta {
                         cx.notify();
                     }),
                 ];
-                self.docs.push(Doc::new(path.clone(), editor, self.conns.clone(), self.schemas.clone(), subs, cx));
+                self.docs.push(Doc::new(path.clone(), editor, hl_dialect, self.conns.clone(), self.schemas.clone(), subs, cx));
                 let ix = self.docs.len() - 1;
                 if let Some(key) = self.docs[ix].schema_key() {
                     self.load_cached_schema(&key);

@@ -42,6 +42,8 @@ pub struct Doc {
     pub title: Option<String>,
     /// What the completion provider reads: connection, dialect, schema cache.
     pub lang: std::rc::Rc<std::cell::RefCell<crate::lang::Ctx>>,
+    /// The dialect the highlighter paints for (Postgres-only reserved words).
+    hl_dialect: std::rc::Rc<std::cell::Cell<Dialect>>,
     pub _subs: Vec<Subscription>,
 }
 
@@ -60,7 +62,7 @@ pub fn default_schema(c: &db_conn::Connection) -> Option<String> {
 }
 
 impl Doc {
-    pub fn new(path: PathBuf, editor: Entity<EditorState>, conns: Arc<Connections>, cache: crate::schema_cache::Shared, subs: Vec<Subscription>, cx: &mut App) -> Self {
+    pub fn new(path: PathBuf, editor: Entity<EditorState>, hl_dialect: std::rc::Rc<std::cell::Cell<Dialect>>, conns: Arc<Connections>, cache: crate::schema_cache::Shared, subs: Vec<Subscription>, cx: &mut App) -> Self {
         let stmt_bar = editor.update(cx, |s, cx| s.create_gutter_decorations_collection(vec![], cx));
         let sql = siesta_workspace::is_sql(&path);
         let dialect = siesta_workspace::file_dialect(&path);
@@ -88,6 +90,7 @@ impl Doc {
             mtime: None,
             title: None,
             lang,
+            hl_dialect,
             _subs: subs,
         };
         doc.mtime = mtime(&doc.path);
@@ -167,6 +170,7 @@ impl Doc {
             self.dialect = wanted;
             file = sql_split::split(&text, wanted);
         }
+        self.hl_dialect.set(self.dialect);
         self.outline = outline(&text, &file);
         self.file = Arc::new(file);
         let default_schema = self.effective_connection().as_ref().and_then(default_schema);
