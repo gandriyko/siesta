@@ -578,6 +578,12 @@ pub fn is_schema_changing(text: &str, dialect: Dialect) -> bool {
     split_words(text, dialect, true).1.iter().any(|w| changes(w))
 }
 
+/// The first statement of `text` is `EXPLAIN …` (SQL dialects only). Postgres `ANALYZE t` and
+/// MariaDB `ANALYZE SELECT …` are not. Comments and strings are skipped like in the splitter.
+pub fn is_explain(text: &str, dialect: Dialect) -> bool {
+    dialect.is_sql() && split_words(text, dialect, true).1.first().and_then(|w| w.first()).is_some_and(|&(_, w)| is(w, &["explain"]))
+}
+
 /// Why a `read_only` connection must not run `text` (`None`: allowed). Client-side check by
 /// statement text: reads (`Query` / `Read`) and harmless session / transaction statements pass,
 /// everything else (including `SELECT … INTO`, `FOR UPDATE`, data-modifying `WITH`,
@@ -1135,6 +1141,25 @@ mod tests {
             ("", PG, false),
         ] {
             assert_eq!(is_schema_changing(sql, d), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn explain_check() {
+        for (sql, d, want) in [
+            ("EXPLAIN SELECT 1", PG, true),
+            ("explain analyze select 1", PG, true),
+            ("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", PG, true),
+            ("-- c\nEXPLAIN SELECT 1", PG, true),
+            ("EXPLAIN FORMAT=TREE SELECT 1", MY, true),
+            ("ANALYZE t", PG, false),
+            ("ANALYZE SELECT 1", MY, false),
+            ("SELECT 'EXPLAIN'", PG, false),
+            ("", PG, false),
+            ("EXPLAIN SELECT 1", Dialect::Elastic, false),
+            ("EXPLAIN SELECT 1", Dialect::Mongo, false),
+        ] {
+            assert_eq!(is_explain(sql, d), want, "{sql}");
         }
     }
 }
