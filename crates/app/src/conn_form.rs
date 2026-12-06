@@ -135,6 +135,33 @@ fn socket_locked(socket: bool, ssh_text: &str) -> bool {
     !socket && !ssh_text.trim().is_empty()
 }
 
+/// A Unix socket does not use TLS: the SSL mode is greyed (the runtime ignores the stored value).
+fn ssl_locked(socket: bool) -> bool {
+    socket
+}
+
+/// A MySQL socket is a file: no port. A Postgres socket keeps it (it names `.s.PGSQL.<port>`).
+fn port_locked(socket: bool, driver: Option<Driver>) -> bool {
+    socket && driver == Some(Driver::MySql)
+}
+
+/// Modes the runtime refuses through an SSH tunnel, where the server name is `127.0.0.1`.
+fn ssl_mode_refused(driver: Option<Driver>, ssh_nonempty: bool, mode: Option<SslMode>) -> bool {
+    ssh_nonempty
+        && match driver {
+            Some(Driver::Postgres | Driver::MySql) => mode == Some(SslMode::VerifyFull),
+            Some(Driver::Mongo) => matches!(mode, Some(SslMode::VerifyCa | SslMode::VerifyFull)),
+            _ => false,
+        }
+}
+
+/// The note under the SSL mode row when the selected mode is refused through a tunnel.
+fn ssl_refused_note(driver: Option<Driver>, mode: Option<SslMode>) -> String {
+    let name = if mode == Some(SslMode::VerifyCa) { "verify-ca" } else { "verify-full" };
+    let advice = if driver == Some(Driver::Mongo) { "use require or disable" } else { "use verify-ca" };
+    format!("{name} checks the server name, which is 127.0.0.1 through an SSH tunnel: {advice}")
+}
+
 /// The `ssh` the file holds, shown in the SSH field.
 fn initial_ssh(base: &serde_json::Map<String, Value>) -> String {
     base.get("ssh").and_then(Value::as_str).unwrap_or_default().to_string()
@@ -532,11 +559,13 @@ impl Render for ConnForm {
             |bar, (label, _)| bar.child(Tab::new().label(*label)),
         );
         let (view, current) = (cx.entity().downgrade(), self.ssl);
+        let (driver_now, ssh_on) = (self.driver, !self.socket && !self.ssh.read(cx).value().trim().is_empty());
+        let ssl_note = ssl_mode_refused(driver_now, ssh_on, current).then(|| ssl_refused_note(driver_now, current));
         let ssl_label = SSL_MODES.iter().find(|(_, m)| *m == current).map_or("Default", |(l, _)| *l);
-        let ssl = Button::new("conn-ssl").label(ssl_label).dropdown_caret(true).outline().w_full().dropdown_menu(move |menu, _, _| {
+        let ssl = Button::new("conn-ssl").label(ssl_label).dropdown_caret(true).outline().w_full().disabled(ssl_locked(self.socket)).tooltip("A Unix socket does not use TLS").dropdown_menu(move |menu, _, _| {
             SSL_MODES.iter().fold(menu, |menu, (label, mode)| {
                 let (view, mode) = (view.clone(), *mode);
-                menu.item(PopupMenuItem::new(*label).checked(current == mode).on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(*label).checked(current == mode).disabled(ssl_mode_refused(driver_now, ssh_on, mode)).on_click(move |_, _, cx| {
                     view.update(cx, |this, cx| {
                         this.ssl = mode;
                         cx.notify();
@@ -630,8 +659,7 @@ impl Render for ConnForm {
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(if self.socket { field("Socket", &self.socket_path) } else { field("Host", &self.host) }))
-                    // A MySQL socket is a file: no port.
-                    .when(!(self.socket && self.driver == Some(Driver::MySql)), |r| r.child(div().w(px(100.)).child(field("Port", &self.port)))),
+                    .child(div().w(px(100.)).child(Self::field("Port", muted, Input::new(&self.port).disabled(port_locked(self.socket, self.driver))))),
             )
             // A socket is local: nothing to tunnel.
             .child(Self::field("SSH", muted, Input::new(&self.ssh).disabled(self.socket)))
@@ -659,6 +687,7 @@ impl Render for ConnForm {
             .when(!es, |f| f.children(db_note))
             .child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))
             .child(h_flex().gap_2().child(div().flex_1().child(Self::field(if es { "SSL mode (https)" } else if sql { "SSL mode" } else { "SSL mode (TLS)" }, muted, ssl))).child(div().flex_1().child(Self::field("Color", muted, color))))
+            .children(ssl_note.map(|n| div().text_xs().text_color(danger).child(n)))
             // `search_path` exists only in Postgres; MySQL's schema is the database.
             .when(self.driver.is_none_or(|d| d == Driver::Postgres), |f| f.child(field("Schema (search_path)", &self.schema)))
             .when(sql, |f| f.child(field("Init SQL", &self.init_sql)))
@@ -771,7 +800,23 @@ impl Siesta {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it brings `gpui::test`, which shadows `#[test]`.
-    use super::{check_ssh, initial_ssh, socket_locked, with_ssh};
+    use super::{check_ssh, initial_ssh, port_locked, socket_locked, ssl_locked, ssl_mode_refused, with_ssh};
+    use db_conn::{Driver, SslMode};
+
+    #[test]
+    fn exclusive_fields_lock() {
+        assert!(ssl_locked(true) && !ssl_locked(false));
+        assert!(port_locked(true, Some(Driver::MySql)));
+        assert!(!port_locked(true, Some(Driver::Postgres)) && !port_locked(false, Some(Driver::MySql)));
+        let refused = |d, ssh, m| ssl_mode_refused(Some(d), ssh, m);
+        assert!(refused(Driver::Postgres, true, Some(SslMode::VerifyFull)));
+        assert!(refused(Driver::MySql, true, Some(SslMode::VerifyFull)));
+        assert!(!refused(Driver::Postgres, true, Some(SslMode::VerifyCa)));
+        assert!(!refused(Driver::Postgres, false, Some(SslMode::VerifyFull)));
+        assert!(refused(Driver::Mongo, true, Some(SslMode::VerifyCa)) && refused(Driver::Mongo, true, Some(SslMode::VerifyFull)));
+        assert!(!refused(Driver::Mongo, true, Some(SslMode::Require)) && !refused(Driver::Mongo, true, None));
+        assert!(!refused(Driver::Elastic, true, Some(SslMode::VerifyFull)));
+    }
 
     #[test]
     fn socket_checkbox_locks_only_when_unchecked_with_ssh_text() {
