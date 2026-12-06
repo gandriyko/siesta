@@ -624,3 +624,47 @@ async fn explain_plans_parse() {
 
     run(&mut s, "DROP TABLE siesta_plan_pu, siesta_plan_pt").await;
 }
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn agent_on_protected_cannot_lift_the_statement_timeout() {
+    let mut s = open_agent(PG).await;
+    // A function call the text check lets through (the name is looked up at run time) lifts the setting,
+    // but the next statement gets it back.
+    run(&mut s, "SELECT set_config(name, '0', false) FROM pg_settings WHERE name LIKE 'statement_t%'").await;
+    let started = Instant::now();
+    let e = try_run(&mut s, "SELECT pg_sleep(3)").await.unwrap_err();
+    assert_eq!(e.code.as_deref(), Some("57014"), "{e:?}");
+    assert!(started.elapsed() < Duration::from_millis(2800), "took {:?}", started.elapsed());
+    // A name built with `||` is refused too.
+    assert!(try_run(&mut s, "SELECT set_config('statement_' || 'timeout', '0', false)").await.unwrap_err().refused);
+    // The plain forms are refused with a reason.
+    for sql in ["SET statement_timeout = 0", "SELECT set_config('statement_timeout','0',false)", "RESET ALL", "SET LOCAL statement_timeout TO DEFAULT"] {
+        let e = try_run(&mut s, sql).await.unwrap_err();
+        assert!(e.refused && e.message.contains("statement timeout"), "{sql}: {e:?}");
+    }
+    // Inside a transaction, and after a failed statement in it (25P02 until ROLLBACK).
+    run(&mut s, "BEGIN").await;
+    run(&mut s, "SELECT set_config(name, '0', true) FROM pg_settings WHERE name LIKE 'statement_t%'").await;
+    let e = try_run(&mut s, "SELECT pg_sleep(3)").await.unwrap_err();
+    assert_eq!(e.code.as_deref(), Some("57014"), "{e:?}");
+    let e = try_run(&mut s, "SELECT 1").await.unwrap_err();
+    assert_eq!(e.code.as_deref(), Some("25P02"), "{e:?}");
+    run(&mut s, "ROLLBACK").await;
+    run(&mut s, "BEGIN").await;
+    assert_eq!(ints(&run(&mut s, "SELECT 1").await), [1]);
+    run(&mut s, "COMMIT").await;
+    assert_eq!(texts(&run(&mut s, "SHOW statement_timeout").await), ["1500ms"]);
+    assert_eq!(ints(&run(&mut s, "SELECT 1").await), [1]);
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn person_can_lift_the_statement_timeout() {
+    let mut s = open_pg().await;
+    s.set_statement_timeout(Some(1500)).await.unwrap();
+    run(&mut s, "SET statement_timeout = 0").await;
+    let started = Instant::now();
+    run(&mut s, "SELECT pg_sleep(3)").await;
+    assert!(started.elapsed() >= Duration::from_secs(3), "took {:?}", started.elapsed());
+}

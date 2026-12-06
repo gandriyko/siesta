@@ -110,6 +110,17 @@ pub async fn open(driver: Driver) -> Session {
     Session::open(&connection(driver)).await.expect("open session")
 }
 
+/// An agent's session on a `protected` connection: read-only, timeout 1500 ms, locked.
+pub async fn open_agent(driver: Driver) -> Session {
+    let mut c = connection(driver);
+    c.read_only = true;
+    c.protected = true;
+    let mut s = Session::open(&c).await.expect("open session");
+    s.set_statement_timeout(Some(1500)).await.unwrap();
+    s.lock_timeout = true;
+    s
+}
+
 fn dialect(s: &Session) -> Dialect {
     s.dialect()
 }

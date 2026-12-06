@@ -355,6 +355,9 @@ pub struct Session {
     /// Wanted statement timeout; `timeout_applied` is what the server has.
     timeout_ms: Option<u64>,
     timeout_applied: Option<u64>,
+    /// An agent on a `protected` connection: the statement timeout is re-applied before every
+    /// statement and the agent's own attempts to change it are refused. Set by the caller.
+    pub lock_timeout: bool,
     pg_types: HashMap<u32, String>,
     connect_timeout: Duration,
     /// Row cap for statements that cannot be wrapped (default [`MAX_ROWS`]).
@@ -619,6 +622,7 @@ impl Session {
                 mariadb: false,
                 timeout_ms: None,
                 timeout_applied: None,
+                lock_timeout: false,
                 pg_types: HashMap::new(),
                 connect_timeout,
                 max_rows: MAX_ROWS,
@@ -659,14 +663,17 @@ impl Session {
             return Ok(());
         }
         let mode = "READ ONLY";
+        // Locked timeout: the same round trip puts the wanted value back, whatever a statement set.
+        // In an aborted Postgres transaction the whole batch fails (25P02), as the statement would.
+        let timeout = if self.lock_timeout { self.timeout_sql().map(|t| format!("; {t}")).unwrap_or_default() } else { String::new() };
         let e =|e| DbError::from_sqlx(e, 0, 0);
         match &mut self.conn {
             Conn::Pg(c) => {
-                let set = format!("SET SESSION CHARACTERISTICS AS TRANSACTION {mode}; SET standard_conforming_strings = on; SET client_encoding = 'UTF8'");
+                let set = format!("SET SESSION CHARACTERISTICS AS TRANSACTION {mode}; SET standard_conforming_strings = on; SET client_encoding = 'UTF8'{timeout}");
                 sqlx::raw_sql(AssertSqlSafe(set)).execute(&mut *c).await.map_err(e)?;
             }
             Conn::My(c) => {
-                sqlx::raw_sql(AssertSqlSafe(format!("SET SESSION TRANSACTION {mode}; SET character_set_client = utf8mb4"))).execute(&mut *c).await.map_err(e)?;
+                sqlx::raw_sql(AssertSqlSafe(format!("SET SESSION TRANSACTION {mode}; SET character_set_client = utf8mb4{timeout}"))).execute(&mut *c).await.map_err(e)?;
                 let m: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode").fetch_one(&mut *c).await.map_err(e)?;
                 if let Some(flag) = mysql_ambiguous(sql, &m) {
                     return Err(DbError { message: format!("Refused: sql_mode {flag} reads this statement's quotes differently from siesta's checks; run it without `\\` / `\"` in literals or without {flag}"), refused: true, ..Default::default() });
@@ -677,30 +684,33 @@ impl Session {
         Ok(())
     }
 
+    /// The statement that sets the wanted timeout on the server (SQL connections only).
+    fn timeout_sql(&self) -> Option<String> {
+        let ms = self.timeout_ms.unwrap_or(0);
+        match (&self.conn, self.mariadb) {
+            (Conn::Pg(_), _) => Some(format!("SET statement_timeout = {ms}")),
+            (Conn::My(_), false) => Some(format!("SET SESSION max_execution_time = {ms}")),
+            // Seconds, fractions allowed.
+            (Conn::My(_), true) => Some(format!("SET SESSION max_statement_time = {}", ms as f64 / 1000.0)),
+            (Conn::Es(_) | Conn::Mongo(_), _) => None,
+        }
+    }
+
     async fn apply_timeout(&mut self) -> SqlxResult<()> {
         if self.timeout_applied == self.timeout_ms {
             return Ok(());
         }
         let ms = self.timeout_ms.unwrap_or(0);
-        let sql = match (&mut self.conn, self.mariadb) {
-            (Conn::Pg(_), _) => format!("SET statement_timeout = {ms}"),
-            (Conn::My(_), false) => format!("SET SESSION max_execution_time = {ms}"),
-            // Seconds, fractions allowed.
-            (Conn::My(_), true) => format!("SET SESSION max_statement_time = {}", ms as f64 / 1000.0),
+        match &mut self.conn {
             // The whole HTTP request.
-            (Conn::Es(es), _) => {
-                es.timeout = (ms > 0).then(|| Duration::from_millis(ms));
-                self.timeout_applied = self.timeout_ms;
-                return Ok(());
-            }
+            Conn::Es(es) => es.timeout = (ms > 0).then(|| Duration::from_millis(ms)),
             // The command on the client, and `maxTimeMS` for reads.
-            (Conn::Mongo(m), _) => {
-                m.timeout = (ms > 0).then(|| Duration::from_millis(ms));
-                self.timeout_applied = self.timeout_ms;
-                return Ok(());
+            Conn::Mongo(m) => m.timeout = (ms > 0).then(|| Duration::from_millis(ms)),
+            Conn::Pg(_) | Conn::My(_) => {
+                let sql = self.timeout_sql().unwrap_or_default();
+                self.simple(&sql).await?;
             }
-        };
-        self.simple(&sql).await?;
+        }
         self.timeout_applied = self.timeout_ms;
         Ok(())
     }
@@ -814,6 +824,9 @@ impl Session {
     /// Runs one statement (or, for unwrapped kinds, a script). If the connection turned out to be
     /// dead it is reopened once and the statement rerun, with a notice that session state was lost.
     pub async fn run(&mut self, sql: &str, kind: Kind, page: &Page) -> Result<Outcome, DbError> {
+        if self.lock_timeout {
+            timeout_change_check(sql, self.dialect())?;
+        }
         if self.spec.read_only {
             read_only_check(sql, self.dialect())?;
         }
@@ -851,6 +864,9 @@ impl Session {
     pub async fn export<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         if kind == Kind::Other {
             return Err(DbError::msg("Only reads can be exported: this statement would run again").into());
+        }
+        if self.lock_timeout {
+            timeout_change_check(sql, self.dialect())?;
         }
         if self.spec.read_only {
             read_only_check(sql, self.dialect())?;
@@ -1333,6 +1349,40 @@ pub fn read_only_check(sql: &str, d: Dialect) -> Result<(), DbError> {
     Err(DbError { message, refused: true, ..Default::default() })
 }
 
+/// Refuses a statement of an agent on `protected` that changes the statement timeout:
+/// `SET [SESSION|LOCAL] statement_timeout`, `RESET statement_timeout` / `RESET ALL` / `DISCARD ALL`,
+/// `set_config('statement_timeout', …)`, MySQL `max_execution_time`, MariaDB `max_statement_time`
+/// (also `SET STATEMENT … FOR`). The server gets the wanted timeout back before every statement
+/// anyway ([`Session::lock_timeout`]); this gives the agent a clear reason.
+pub fn timeout_change_check(sql: &str, d: Dialect) -> Result<(), DbError> {
+    if !timeout_change(sql, d) {
+        return Ok(());
+    }
+    Err(DbError {
+        message: "Protected connection (an agent only reads): changing the statement timeout is not allowed; ask the user to run long statements".into(),
+        refused: true,
+        ..Default::default()
+    })
+}
+
+// ponytail: words of the raw text, like `read_write_switch`: a false refusal at worst. A name built
+// at run time (`'statement_' || 'timeout'`) is refused for `set_config` by its `||` / `concat` / `format`.
+pub(crate) fn timeout_change(sql: &str, d: Dialect) -> bool {
+    sql_split::split(sql, d).statements.iter().any(|st| {
+        let text = st.text(sql).to_ascii_lowercase();
+        let w: Vec<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+        let has = |x: &str| w.contains(&x);
+        let var = has("statement_timeout") || has("max_execution_time") || has("max_statement_time");
+        match w.first().copied() {
+            Some("set") => var,
+            Some("reset") => var || has("all"),
+            Some("discard") => has("all"),
+            Some("select" | "with") => has("set_config") && (var || ["||", "concat", "format(", "chr(", "u&\"", "convert_from", "decode("].iter().any(|x| text.contains(x))),
+            _ => false,
+        }
+    })
+}
+
 /// A statement that would lift the session's read-only state (the cheap guard behind
 /// `read_only`): `BEGIN` / `START TRANSACTION` / `SET … TRANSACTION` `READ WRITE`,
 /// `SET [default_]transaction_read_only`, `SET SESSION CHARACTERISTICS … READ WRITE`,
@@ -1580,6 +1630,47 @@ mod tests {
             ("DROP TABLE t", PG, false),
         ] {
             assert_eq!(read_write_switch(sql, d), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn timeout_change_is_refused_for_agents() {
+        for (sql, d, want) in [
+            ("SET statement_timeout = 0", PG, true),
+            ("set SESSION statement_timeout TO 0", PG, true),
+            ("SET LOCAL statement_timeout = '5min'", PG, true),
+            ("SET \"Statement_Timeout\" = 0", PG, true),
+            ("SET statement_timeout TO DEFAULT", PG, true),
+            ("SET statement_timeout = DEFAULT", PG, true),
+            ("RESET statement_timeout", PG, true),
+            ("RESET ALL", PG, true),
+            ("DISCARD ALL", PG, true),
+            ("SELECT set_config('statement_timeout', '0', false)", PG, true),
+            ("select SET_CONFIG($$Statement_Timeout$$, '0', true)", PG, true),
+            ("SELECT set_config(\"statement_timeout\", '0', false)", PG, true),
+            ("SELECT set_config('statement_' || 'timeout', '0', false)", PG, true),
+            ("WITH x AS (SELECT set_config('statement_timeout', '0', false)) SELECT 1", PG, true),
+            ("SELECT 1; SET statement_timeout = 0", PG, true),
+            ("SET SESSION max_execution_time = 0", MY, true),
+            ("SET max_execution_time=0", MY, true),
+            ("SET @@max_execution_time = 0", MY, true),
+            ("SET @@SESSION.max_execution_time = 0", MY, true),
+            ("SET GLOBAL max_execution_time = 0", MY, true),
+            ("SET SESSION max_statement_time = 0", MY, true),
+            ("SET @@max_statement_time = 0", MY, true),
+            ("SET STATEMENT max_statement_time=0 FOR SELECT SLEEP(100)", MY, true),
+            ("SELECT 'statement_timeout'", PG, false),
+            ("SHOW statement_timeout", PG, false),
+            ("SHOW VARIABLES LIKE 'max_execution_time'", MY, false),
+            ("SELECT @@max_execution_time", MY, false),
+            ("SET search_path = x", PG, false),
+            ("RESET search_path", PG, false),
+            ("SET TRANSACTION READ ONLY", PG, false),
+            ("SELECT set_config('search_path', 'x', false)", PG, false),
+            ("SELECT 1 -- SET statement_timeout = 0", PG, false),
+            ("SELECT pg_sleep(1)", PG, false),
+        ] {
+            assert_eq!(timeout_change(sql, d), want, "{sql}");
         }
     }
 

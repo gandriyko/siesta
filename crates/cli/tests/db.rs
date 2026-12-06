@@ -271,6 +271,25 @@ fn agent_reads_on_protected_cannot_write_through_functions() {
     f.go(&["exec", "-c", "c", "DROP TABLE siesta_canary CASCADE"]);
 }
 
+/// An agent on protected cannot lift the statement timeout: its `SET` is refused (4), and a
+/// `set_config` that hides the name from the text check is undone before the next statement.
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn agent_on_protected_cannot_lift_the_statement_timeout() {
+    let f = Fixture::new("postgres", "SIESTA_TEST_PG_URL");
+    std::fs::write(f.dir.path().join("config/settings.json"), r#"{"run": {"protected_statement_timeout_ms": 1500}}"#).unwrap();
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let set = f.json(&["exec", "-c", "prod-c", "SET statement_timeout = 0", "--output", "json"]);
+    let lift = f.file("lift.sql", "SELECT set_config(name, '0', false) FROM pg_settings WHERE name LIKE 'statement_t%';\nSELECT pg_sleep(3);");
+    let started = std::time::Instant::now();
+    let slept = f.json(&["run", &lift, "-c", "prod-c", "--output", "json"]);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!((set.0, &set.1["error"]["code"]), (4, &json!("protected_refused")), "{}", set.1);
+    assert!(set.1["error"]["message"].as_str().unwrap().contains("statement timeout"), "{}", set.1);
+    assert!(started.elapsed() < std::time::Duration::from_millis(2900), "took {:?}", started.elapsed());
+    assert_eq!(slept.1.as_array().map(|a| a[1]["error"]["sqlstate"].clone()), Some(json!("57014")), "{}", slept.1);
+}
+
 #[test]
 #[ignore = "needs docker: scripts/test-db.sh"]
 fn wrong_driver_fails_fast_with_exit_2() {

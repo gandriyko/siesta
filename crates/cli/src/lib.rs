@@ -281,7 +281,10 @@ fn open_session(env: &Env, name: &str, database: Option<&str>) -> Result<(tokio:
 pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::Connection) -> Result<Session, CliError> {
     let err = |e: db_exec::DbError| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2);
     let mut s = rt.block_on(Session::open_with(conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(err)?;
-    rt.block_on(s.set_statement_timeout(env.settings.run.statement_timeout(conn.protected))).map_err(err)?;
+    let timeout = env.settings.run.statement_timeout(conn.protected);
+    rt.block_on(s.set_statement_timeout(timeout)).map_err(err)?;
+    // An agent on protected cannot lift the bound.
+    s.lock_timeout = conn.protected && run::agent() && timeout.is_some_and(|t| t > 0);
     Ok(s)
 }
 

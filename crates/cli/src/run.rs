@@ -343,7 +343,7 @@ fn agent_on_mcp() -> bool {
 /// it — not `--yes`, not a terminal faked with `script`, which made `--yes` pass on protected.
 // ponytail: one agent's variable; `env -u CLAUDECODE` is a deliberate way around it, which only a
 // read-only database user stops.
-fn agent() -> bool {
+pub(crate) fn agent() -> bool {
     agent_on_mcp() || std::env::var_os("CLAUDECODE").is_some()
 }
 
@@ -366,6 +366,18 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
     let agent_on_protected = conn.protected && agent();
     let refused = if conn.read_only { "read_only_refused" } else { "protected_refused" };
     conn.read_only |= agent_on_protected;
+    // The same refusal as the session's, before anything runs.
+    if agent_on_protected && env.settings.run.statement_timeout(true).is_some_and(|t| t > 0) {
+        for j in jobs {
+            if let Err(e) = db_exec::timeout_change_check(&j.text, dialect_of(conn.driver)) {
+                let err = CliError::new("protected_refused", e.message, 4).hint("ask the user to run it");
+                return Err(match file {
+                    Some(p) => err.at(p, Some(j.line)),
+                    None => err.at_line(j.line),
+                });
+            }
+        }
+    }
     if conn.read_only {
         // Before any confirmation and before anything runs: a refusal never leaves a half-run batch.
         for j in jobs {

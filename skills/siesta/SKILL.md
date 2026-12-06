@@ -337,7 +337,7 @@ on stderr, so JSON on stdout stays clean.
   anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `protected` connection without a terminal: that is refused with `protected_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
 - On a `protected` connection a statement stops after `run.protected_statement_timeout_ms` (default 60 s; on MySQL
   only `SELECT`). A query that hits it is too heavy for production: narrow it (an indexed `WHERE`, a
-  `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged.
+  `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged. As an agent you cannot change this timeout (`SET statement_timeout`, `set_config`, `max_execution_time`, `max_statement_time` give `protected_refused`, and the server gets it back before each statement); for a long statement ask the user to run it.
 - `siesta connections` shows the `protected` flag of every connection. For a protected connection prefer `--read-only`
   and ask the user before every run.
 - `--read-only` and `"read_only": true` set a read-only session on the server, plus a client-side check by

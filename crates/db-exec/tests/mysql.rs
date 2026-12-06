@@ -532,3 +532,46 @@ async fn explain_has_no_plan_my() {
         assert!(db_exec::plan::parse(sql, sql_split::Dialect::MySql, &o).is_none(), "{sql}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn agent_on_protected_cannot_lift_the_statement_timeout() {
+    let mut s = open_agent(MY).await;
+    let mariadb = texts(&run(&mut s, "SELECT VERSION()").await)[0].to_lowercase().contains("mariadb");
+    let var = if mariadb { "max_statement_time" } else { "max_execution_time" };
+    for sql in [format!("SET SESSION {var} = 0"), format!("SET @@{var} = 0"), format!("SET STATEMENT {var}=0 FOR SELECT 1")] {
+        let e = try_run(&mut s, &sql).await.unwrap_err();
+        assert!(e.refused && e.message.contains("statement timeout"), "{sql}: {e:?}");
+    }
+    if mariadb {
+        // Lifted by a path the text check cannot see (here: the lock is off for one statement);
+        // the next statement gets the timeout back.
+        s.lock_timeout = false;
+        run(&mut s, &format!("SET SESSION {var} = 0")).await;
+        s.lock_timeout = true;
+        let started = Instant::now();
+        let e = try_run(&mut s, "SELECT SLEEP(3)").await.unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("70100"), "{e:?}");
+        assert!(started.elapsed() < Duration::from_millis(2800), "took {:?}", started.elapsed());
+        run(&mut s, "START TRANSACTION").await;
+        let e = try_run(&mut s, "SELECT SLEEP(3)").await.unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("70100"), "{e:?}");
+        run(&mut s, "ROLLBACK").await;
+    }
+    assert_eq!(texts(&run(&mut s, &format!("SELECT @@{var}")).await)[0].parse::<f64>().unwrap(), if mariadb { 1.5 } else { 1500.0 });
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn person_can_lift_the_statement_timeout() {
+    let mut s = open_my().await;
+    let mariadb = texts(&run(&mut s, "SELECT VERSION()").await)[0].to_lowercase().contains("mariadb");
+    if !mariadb {
+        return;
+    }
+    s.set_statement_timeout(Some(1500)).await.unwrap();
+    run(&mut s, "SET SESSION max_statement_time = 0").await;
+    let started = Instant::now();
+    run(&mut s, "SELECT SLEEP(3)").await;
+    assert!(started.elapsed() >= Duration::from_secs(3), "took {:?}", started.elapsed());
+}
