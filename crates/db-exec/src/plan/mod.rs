@@ -1,5 +1,5 @@
 //! `EXPLAIN` output as a tree of nodes with metrics, parsed from the rows the server returned.
-//! No GUI dependency. Postgres text is parsed here; JSON and MySQL formats plug into [`parse`].
+//! No GUI dependency. Postgres text and JSON are parsed here; MySQL formats plug into [`parse`].
 
 mod metrics;
 mod pg;
@@ -515,6 +515,91 @@ Nested Loop  (cost=0.00..10.00 rows=1 width=4) (actual time=0.1..1.0 rows=1 loop
         assert_eq!(label, "Index lookup on t2 using idx_a (a=t1.a)");
         assert_eq!(m.total_cost, Some(0.1));
         assert_eq!(metrics::relation(&label).as_deref(), Some("t2"));
+    }
+
+    fn pg_json(text: &str) -> Option<Plan> {
+        let o = Outcome {
+            columns: vec![Column { name: "QUERY PLAN".into(), type_name: "json".into() }],
+            rows: vec![vec![Value::Json(serde_json::from_str(text).unwrap())]],
+            ..outcome("QUERY PLAN", &[])
+        };
+        parse("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", Dialect::Postgres, &o)
+    }
+
+    const HASH_JOIN_JSON: &str = r#"[{"Plan": {"Node Type": "Hash Join", "Parallel Aware": false, "Async Capable": false, "Join Type": "Inner",
+      "Startup Cost": 1.09, "Total Cost": 2.21, "Plan Rows": 10, "Plan Width": 8,
+      "Actual Startup Time": 0.045, "Actual Total Time": 0.052, "Actual Rows": 10, "Actual Loops": 1,
+      "Inner Unique": true, "Hash Cond": "(o.customer_id = c.id)", "Shared Hit Blocks": 3,
+      "Plans": [
+        {"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Parallel Aware": false, "Async Capable": false,
+         "Relation Name": "orders", "Alias": "o", "Startup Cost": 0.00, "Total Cost": 1.10, "Plan Rows": 10, "Plan Width": 8,
+         "Actual Startup Time": 0.010, "Actual Total Time": 0.012, "Actual Rows": 10, "Actual Loops": 1, "Shared Hit Blocks": 1},
+        {"Node Type": "Hash", "Parent Relationship": "Inner", "Parallel Aware": false, "Async Capable": false,
+         "Startup Cost": 1.04, "Total Cost": 1.04, "Plan Rows": 4, "Plan Width": 4,
+         "Actual Startup Time": 0.020, "Actual Total Time": 0.021, "Actual Rows": 4, "Actual Loops": 1,
+         "Hash Buckets": 1024, "Hash Batches": 1, "Peak Memory Usage": 9,
+         "Plans": [
+           {"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Parallel Aware": false, "Async Capable": false,
+            "Relation Name": "customers", "Alias": "c", "Startup Cost": 0.00, "Total Cost": 1.04, "Plan Rows": 4, "Plan Width": 4,
+            "Actual Startup Time": 0.012, "Actual Total Time": 0.014, "Actual Rows": 4, "Actual Loops": 1}]}]},
+      "Planning Time": 0.120, "Triggers": [], "Execution Time": 0.090}]"#;
+
+    #[test]
+    fn json_matches_text() {
+        let t = pg("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", HASH_JOIN).unwrap();
+        let j = pg_json(HASH_JOIN_JSON).unwrap();
+        assert_eq!(t.nodes.len(), j.nodes.len());
+        for (a, b) in t.nodes.iter().zip(&j.nodes) {
+            assert_eq!(a.label, b.label);
+            assert_eq!((a.depth, a.parent), (b.depth, b.parent));
+            assert_eq!((a.startup_cost, a.total_cost, a.est_rows, a.width), (b.startup_cost, b.total_cost, b.est_rows, b.width));
+            assert_eq!(a.actual, b.actual);
+            assert_eq!(a.relation, b.relation);
+            assert!((a.self_weight - b.self_weight).abs() < 1e-9);
+        }
+        assert_eq!(t.slowest, j.slowest);
+        assert_eq!(t.basis, j.basis);
+        assert_eq!(t.summary, j.summary);
+        assert_eq!((j.planning_ms, j.execution_ms), (Some(0.120), Some(0.090)));
+        // Consumed keys are not details.
+        assert_eq!(j.nodes[0].details, ["Hash Cond: (o.customer_id = c.id)", "Shared Hit Blocks: 3"]);
+        assert!(j.nodes[1].details.iter().all(|d| !d.starts_with("Parent Relationship")));
+    }
+
+    #[test]
+    fn json_labels() {
+        let p = pg_json(
+            r#"[{"Plan": {"Node Type": "Aggregate", "Strategy": "Hashed", "Partial Mode": "Simple", "Parallel Aware": false,
+              "Startup Cost": 1.0, "Total Cost": 2.0, "Plan Rows": 1, "Plan Width": 4, "Group Key": ["a", "b"],
+              "Plans": [
+                {"Node Type": "Nested Loop", "Join Type": "Left", "Parent Relationship": "Outer", "Parallel Aware": false,
+                 "Startup Cost": 0.0, "Total Cost": 1.5, "Plan Rows": 5, "Plan Width": 4,
+                 "Plans": [
+                   {"Node Type": "Index Scan", "Parent Relationship": "Outer", "Parallel Aware": false, "Scan Direction": "Backward",
+                    "Index Name": "t_pkey", "Relation Name": "t", "Schema": "public", "Alias": "t", "Startup Cost": 0.1, "Total Cost": 0.5, "Plan Rows": 1, "Plan Width": 4},
+                   {"Node Type": "Seq Scan", "Parent Relationship": "InitPlan", "Subplan Name": "InitPlan 1 (returns $0)", "Parallel Aware": true,
+                    "Relation Name": "orders", "Alias": "o", "Startup Cost": 0.0, "Total Cost": 1.0, "Plan Rows": 5, "Plan Width": 4,
+                    "Actual Startup Time": 0.0, "Actual Total Time": 0.0, "Actual Rows": 0, "Actual Loops": 0}]}]}}]"#,
+        )
+        .unwrap();
+        let labels: Vec<&str> = p.nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["HashAggregate", "Nested Loop Left Join", "Index Scan Backward using t_pkey on public.t", "Parallel Seq Scan on orders o"]);
+        assert_eq!(p.nodes[0].details, ["Group Key: a, b"]);
+        assert_eq!(p.nodes[2].relation.as_deref(), Some("public.t"));
+        assert_eq!(p.nodes[3].group.as_deref(), Some("InitPlan 1 (returns $0)"));
+        assert!(p.nodes[3].never_executed && p.nodes[3].actual.is_none());
+        assert_eq!(p.basis, Basis::Cost);
+    }
+
+    #[test]
+    fn json_rejects_other_shapes() {
+        for text in ["[{}]", r#"{"Plan": {"Node Type": "Result"}}"#, "[]"] {
+            assert!(pg_json(text).is_none(), "{text}");
+        }
+        // JSON text in text rows parses too.
+        let rows = ["[", "  {", "    \"Plan\": {\"Node Type\": \"Result\", \"Total Cost\": 0.01}", "  }", "]"];
+        let p = parse("EXPLAIN (FORMAT JSON) SELECT 1", Dialect::Postgres, &outcome("QUERY PLAN", &rows)).unwrap();
+        assert_eq!(p.nodes[0].label, "Result");
     }
 
     #[test]
