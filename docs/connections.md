@@ -59,7 +59,7 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 
 | Flag | What it does |
 |---|---|
-| `"protected": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 30 s (`run.protected_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). |
+| `"protected": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 60 s (`run.protected_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). |
 | `"read_only": true` | Writes are refused before they reach the server. Postgres and MySQL sessions are also read-only on the server. |
 
 The old name `prod` of the `protected` key, and the old `run.prod_statement_timeout_ms` setting (now `run.protected_statement_timeout_ms`), are still read. Siesta writes only the new names; `protected` wins if both are present.

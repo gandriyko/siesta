@@ -154,7 +154,7 @@ impl Default for Results {
 
 impl Default for Run {
     fn default() -> Self {
-        Self { stop_on_error: true, confirm_destructive: ConfirmDestructive::Protected, statement_timeout_ms: None, protected_statement_timeout_ms: Some(30_000), connect_timeout_ms: 10_000 }
+        Self { stop_on_error: true, confirm_destructive: ConfirmDestructive::Protected, statement_timeout_ms: None, protected_statement_timeout_ms: Some(60_000), connect_timeout_ms: 10_000 }
     }
 }
 
@@ -308,8 +308,8 @@ mod tests {
         assert!(s.run.stop_on_error);
         assert_eq!((s.run.confirm_destructive, s.run.statement_timeout_ms), (ConfirmDestructive::Protected, None));
         assert_eq!(s.run.connect_timeout_ms, 10_000);
-        // protected gets 30 s unless the general one is stricter; other connections none
-        assert_eq!((s.run.statement_timeout(true), s.run.statement_timeout(false)), (Some(30_000), None));
+        // protected gets 60 s unless the general one is stricter; other connections none
+        assert_eq!((s.run.statement_timeout(true), s.run.statement_timeout(false)), (Some(60_000), None));
         let r = Run { statement_timeout_ms: Some(5_000), ..Run::default() };
         assert_eq!((r.statement_timeout(true), r.statement_timeout(false)), (Some(5_000), Some(5_000)));
         let r = Run { statement_timeout_ms: Some(60_000), protected_statement_timeout_ms: None, ..Run::default() };

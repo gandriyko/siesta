@@ -79,7 +79,7 @@ The app asks for the values in a dialog.
 - `--download NAME` — write `~/Downloads/NAME` (`.csv`, `.json`, `.jsonl`; a plain name; never overwrites; at most
   1 GiB) and print `{"path", "rows"}`.
 - `-c`, `-d`, `--param`, `--read-only`, `--yes` as for `run`. Errors go to stderr; stdout carries only data.
-- The statement timeout applies (30 s on `protected` by default).
+- The statement timeout applies (60 s on `protected` by default).
 
 `schema` options:
 
@@ -335,7 +335,7 @@ on stderr, so JSON on stdout stays clean.
   when it is `UPDATE` / `DELETE` without `WHERE`, `DROP`, `TRUNCATE` or `ALTER`.
 - Without a terminal the CLI never asks: it exits `4` (error code `confirmation_required`) before running
   anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `protected` connection without a terminal: that is refused with `protected_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
-- On a `protected` connection a statement stops after `run.protected_statement_timeout_ms` (default 30 s; on MySQL
+- On a `protected` connection a statement stops after `run.protected_statement_timeout_ms` (default 60 s; on MySQL
   only `SELECT`). A query that hits it is too heavy for production: narrow it (an indexed `WHERE`, a
   `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged.
 - `siesta connections` shows the `protected` flag of every connection. For a protected connection prefer `--read-only`
