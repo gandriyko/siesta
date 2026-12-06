@@ -55,6 +55,13 @@ const SSL_MODES: [(&str, Option<SslMode>); 6] = [
     ("verify-full", Some(SslMode::VerifyFull)),
 ];
 
+/// The form's tabs: the fields most connections need, then the rarely changed ones.
+#[derive(Clone, Copy, PartialEq)]
+enum FormTab {
+    General,
+    Advanced,
+}
+
 enum Test {
     Idle,
     Running,
@@ -132,6 +139,7 @@ pub(crate) struct ConnForm {
     loading_dbs: Option<Running>,
     /// "Loading…" or why the list could not be read; muted under the field.
     db_note: Option<String>,
+    tab: FormTab,
 }
 
 /// The Unix socket checkbox is locked while the SSH field has text. A checked box stays usable, so a file with both can be fixed.
@@ -164,6 +172,18 @@ fn ssl_refused_note(driver: Option<Driver>, mode: Option<SslMode>) -> String {
     let name = if mode == Some(SslMode::VerifyCa) { "verify-ca" } else { "verify-full" };
     let advice = if driver == Some(Driver::Mongo) { "use require or disable" } else { "use verify-ca" };
     format!("{name} checks the server name, which is 127.0.0.1 through an SSH tunnel: {advice}")
+}
+
+/// An Advanced field the current driver shows holds a value: the Advanced tab carries a dot.
+fn has_advanced(f: &ConnectionForm) -> bool {
+    let sql = f.driver.is_none_or(|d| matches!(d, Driver::Postgres | Driver::MySql));
+    let pg = f.driver.is_none_or(|d| d == Driver::Postgres);
+    f.base.contains_key("ssh")
+        || f.socket
+        || f.ssl_mode.is_some()
+        || (pg && !f.schema.trim().is_empty())
+        || (sql && !f.init_sql.trim().is_empty())
+        || !f.statement_timeout_ms.trim().is_empty()
 }
 
 /// The `ssh` the file holds, shown in the SSH field.
@@ -271,6 +291,7 @@ impl ConnForm {
             databases: Vec::new(),
             loading_dbs: None,
             db_note: None,
+            tab: FormTab::General,
         };
         this.driver_hints(window, cx);
         this
@@ -380,12 +401,15 @@ impl ConnForm {
         }
     }
 
-    /// `collect`, with the SSH field checked (Save and Test show the error like any other field).
-    fn collect_checked(&self, cx: &App) -> Result<ConnectionForm, String> {
+    /// `collect`, with the SSH and timeout fields checked (Save and Test show the error like any
+    /// other field). Both are on the Advanced tab: an error there brings it up.
+    fn collect_checked(&mut self, cx: &App) -> Result<ConnectionForm, String> {
         let form = self.collect(cx);
-        check_ssh(&form.base)?;
-        db_conn::seconds_to_ms(&self.timeout.read(cx).value())?;
-        Ok(form)
+        let checked = check_ssh(&form.base).and_then(|_| db_conn::seconds_to_ms(&self.timeout.read(cx).value()).map(drop));
+        if checked.is_err() {
+            self.tab = FormTab::Advanced;
+        }
+        checked.map(|_| form)
     }
 
     /// Writes the file with the encrypted password; on success the dialog closes and the file it was
@@ -430,7 +454,8 @@ impl ConnForm {
 
     /// A throwaway session with the form's values; the result is shown in the form, nothing is saved.
     pub fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let conn = match self.collect_checked(cx).and_then(|f| f.to_connection(&self.dir, &self.keys, self.original.as_deref())) {
+        let checked = self.collect_checked(cx);
+        let conn = match checked.and_then(|f| f.to_connection(&self.dir, &self.keys, self.original.as_deref())) {
             Ok(c) => c,
             Err(e) => {
                 self.test = Test::Failed(e);
@@ -666,7 +691,22 @@ impl Render for ConnForm {
         let es = self.driver == Some(Driver::Elastic);
         let sql = self.driver.is_none_or(|d| matches!(d, Driver::Postgres | Driver::MySql));
         let user = div().flex_1().min_w_0().child(field("User", &self.user));
-        v_flex()
+        let dot = has_advanced(&self.collect(cx)).then(|| div().size(px(6.)).rounded_full().bg(cx.theme().primary));
+        let tabs = TabBar::new("conn-tabs")
+            .underline()
+            .small()
+            .selected_index(if self.tab == FormTab::General { 0 } else { 1 })
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.tab = if *ix == 0 { FormTab::General } else { FormTab::Advanced };
+                cx.notify();
+            }))
+            .child(Tab::new().label("General"))
+            .child(Tab::new().label("Advanced").when_some(dot, |t, d| t.suffix(d)));
+        let flags = h_flex()
+            .gap_4()
+            .child(flag("conn-ro", "Read only", "Nobody writes: Siesta refuses every write, for people and agents alike, and the server session is read-only. For replicas and databases you only look at. Not a security boundary: use a read-only database user for that.", self.read_only, |t, v| t.read_only = v, cx))
+            .child(flag("conn-protected", "Protected", "Writes need your confirmation, one by one; agents only read. Red colour and plate, statement time limited (60 s by default). For production databases you sometimes change on purpose. With Read only too, nobody writes.", self.protected, |t, v| t.protected = v, cx));
+        let general = v_flex()
             .gap_2()
             .child(field("Name", &self.name))
             .child(Self::field("Driver", muted, driver))
@@ -678,6 +718,11 @@ impl Render for ConnForm {
                     .child(div().flex_1().min_w_0().child(if self.socket { field("Socket", &self.socket_path) } else { field("Host", &self.host) }))
                     .child(div().w(px(100.)).child(Self::field("Port", muted, Input::new(&self.port).disabled(port_locked(self.socket, self.driver))))),
             )
+            .when(!es, |f| f.child(Self::field("Database", muted, database)).children(db_note))
+            .child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))))
+            .child(h_flex().gap_2().items_end().child(div().flex_1().child(Self::field("Color", muted, color))).child(div().flex_1().pb_1().child(flags)));
+        let advanced = v_flex()
+            .gap_2()
             // A socket is local: nothing to tunnel.
             .child(Self::field("SSH", muted, Input::new(&self.ssh).disabled(self.socket)))
             .child(div().text_xs().text_color(muted).child("Through `ssh` with your keys and ssh-agent. Host and port are as the SSH server sees them."))
@@ -700,16 +745,21 @@ impl Render for ConnForm {
                         })),
                 )
             })
-            .when(!es, |f| f.child(Self::field("Database", muted, database)).children(db_note))
-            .child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))))
-            .child(h_flex().gap_2().child(div().flex_1().child(Self::field(if es { "SSL mode (https)" } else if sql { "SSL mode" } else { "SSL mode (TLS)" }, muted, ssl))).child(div().flex_1().child(Self::field("Color", muted, color))))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().flex_1().child(Self::field(if es { "SSL mode (https)" } else if sql { "SSL mode" } else { "SSL mode (TLS)" }, muted, ssl)))
+                    .child(div().flex_1().child(field("Statement timeout (s)", &self.timeout).child(div().text_xs().text_color(muted).child("Empty: from settings. 0: no limit.")))),
+            )
             .children(ssl_note.map(|n| div().text_xs().text_color(danger).child(n)))
             // `search_path` exists only in Postgres; MySQL's schema is the database.
             .when(self.driver.is_none_or(|d| d == Driver::Postgres), |f| f.child(field("Schema (search_path)", &self.schema)))
-            .when(sql, |f| f.child(field("Init SQL", &self.init_sql)))
-            .child(field("Statement timeout (s)", &self.timeout))
-            .child(div().text_xs().text_color(muted).child("Empty: from settings. 0: no limit."))
-            .child(h_flex().gap_4().child(flag("conn-ro", "Read only", "Nobody writes: Siesta refuses every write, for people and agents alike, and the server session is read-only. For replicas and databases you only look at. Not a security boundary: use a read-only database user for that.", self.read_only, |t, v| t.read_only = v, cx)).child(flag("conn-protected", "Protected", "Writes need your confirmation, one by one; agents only read. Red colour and plate, statement time limited (60 s by default). For production databases you sometimes change on purpose. With Read only too, nobody writes.", self.protected, |t, v| t.protected = v, cx)))
+            .when(sql, |f| f.child(field("Init SQL", &self.init_sql)));
+        v_flex()
+            .gap_2()
+            .child(tabs)
+            .child(if self.tab == FormTab::General { general } else { advanced })
             .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
             .children(status)
             .child(
@@ -817,7 +867,7 @@ impl Siesta {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it brings `gpui::test`, which shadows `#[test]`.
-    use super::{check_ssh, initial_ssh, port_locked, socket_locked, ssl_locked, ssl_mode_refused, with_ssh};
+    use super::{check_ssh, has_advanced, initial_ssh, port_locked, socket_locked, ssl_locked, ssl_mode_refused, with_ssh};
     use db_conn::{Driver, SslMode};
 
     #[test]
@@ -833,6 +883,21 @@ mod tests {
         assert!(refused(Driver::Mongo, true, Some(SslMode::VerifyCa)) && refused(Driver::Mongo, true, Some(SslMode::VerifyFull)));
         assert!(!refused(Driver::Mongo, true, Some(SslMode::Require)) && !refused(Driver::Mongo, true, None));
         assert!(!refused(Driver::Elastic, true, Some(SslMode::VerifyFull)));
+    }
+
+    #[test]
+    fn advanced_dot_follows_the_fields_the_driver_shows() {
+        let pg = db_conn::ConnectionForm { driver: Some(Driver::Postgres), ..Default::default() };
+        assert!(!has_advanced(&pg));
+        assert!(has_advanced(&db_conn::ConnectionForm { base: with_ssh(&Default::default(), "bastion", false), ..pg.clone() }));
+        assert!(has_advanced(&db_conn::ConnectionForm { socket: true, ..pg.clone() }));
+        assert!(has_advanced(&db_conn::ConnectionForm { ssl_mode: Some(SslMode::Require), ..pg.clone() }));
+        assert!(has_advanced(&db_conn::ConnectionForm { schema: "app".into(), ..pg.clone() }));
+        assert!(has_advanced(&db_conn::ConnectionForm { init_sql: "SET x = 1".into(), ..pg.clone() }));
+        assert!(has_advanced(&db_conn::ConnectionForm { statement_timeout_ms: "0".into(), ..pg.clone() }));
+        // Elasticsearch shows no schema or init SQL: a stale value in the file adds no dot.
+        let es = db_conn::ConnectionForm { driver: Some(Driver::Elastic), schema: "app".into(), init_sql: "x".into(), ..Default::default() };
+        assert!(!has_advanced(&es));
     }
 
     #[test]
