@@ -59,8 +59,8 @@ fn errors_map_to_exit_codes_and_json() {
 }
 
 #[test]
-fn agent_on_prod_runs_only_reads() {
-    let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "prod": true}"#)]);
+fn agent_on_protected_runs_only_reads() {
+    let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "protected": true}"#)]);
     unsafe { std::env::set_var("SIESTA_MCP", "1") };
     let code_of = |sql: &str| {
         let (code, v, _) = e.go(&["exec", "-c", "live", "--output", "json", "--", sql]);
@@ -69,18 +69,18 @@ fn agent_on_prod_runs_only_reads() {
     // Refused before connecting (4); allowed ones get as far as the dead server (2), without --yes.
     // Data the agent reads can't talk it into a change: no write passes, not even UPDATE … WHERE.
     for sql in ["DROP TABLE t", "TRUNCATE t", "DELETE FROM t WHERE id = 1", "UPDATE t SET a = 1", "UPDATE t SET a = 1 WHERE id = 1", "INSERT INTO t VALUES (1)"] {
-        assert_eq!(code_of(sql), (4, Some("prod_refused".into())), "{sql}");
+        assert_eq!(code_of(sql), (4, Some("protected_refused".into())), "{sql}");
     }
     assert_eq!(code_of("SELECT 1"), (2, Some("connection_failed".into())));
     assert_eq!(code_of("-- @confirm\nSELECT 1"), (4, Some("confirmation_required".into())));
     unsafe { std::env::remove_var("SIESTA_MCP") };
     // A Claude Code shell is an agent too: same rules, and --yes answers nothing for it.
     unsafe { std::env::set_var("CLAUDECODE", "1") };
-    assert_eq!(code_of("DELETE FROM t WHERE id = 1"), (4, Some("prod_refused".into())));
+    assert_eq!(code_of("DELETE FROM t WHERE id = 1"), (4, Some("protected_refused".into())));
     let (code, v, _) = e.go(&["exec", "-c", "live", "--yes", "--output", "json", "--", "-- @confirm\nSELECT 1"]);
     assert_eq!((code, v["error"]["code"].as_str()), (4, Some("confirmation_required")));
     unsafe { std::env::remove_var("CLAUDECODE") };
-    // A person's CLI keeps its own rule: prod writes need --yes.
+    // A person's CLI keeps its own rule: protected writes need --yes.
     assert_eq!(code_of("UPDATE t SET a = 1 WHERE id = 1"), (4, Some("confirmation_required".into())));
 }
 
@@ -153,7 +153,7 @@ fn a_failed_check_without_a_password_says_where_the_user_types_it() {
 
 #[test]
 fn export_refuses_before_connecting() {
-    let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "prod": true}"#)]);
+    let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "protected": true}"#)]);
     let home = std::env::var_os("HOME");
     unsafe { std::env::set_var("HOME", e.dir.path()) };
     unsafe { std::env::set_var("SIESTA_MCP", "1") };
@@ -169,7 +169,7 @@ fn export_refuses_before_connecting() {
     }
     assert!(!downloads.exists());
     assert_eq!(code(&["--download=x.csv", "--format=json", "--sql=SELECT 1"]), 3);
-    // Writes never run again; on prod an agent can't confirm.
+    // Writes never run again; on protected an agent can't confirm.
     assert_eq!(code(&["--sql=DELETE FROM t"]), 3);
     assert_eq!(code(&["--sql=SELECT 1; SELECT 2"]), 3);
     assert_eq!(code(&["--yes", "--sql=-- @confirm\nSELECT 1"]), 4);

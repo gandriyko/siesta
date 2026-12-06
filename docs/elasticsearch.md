@@ -48,7 +48,7 @@ POST /_sql?format=json
 ## Safety
 
 - `_search`, `GET`, `HEAD` and reading `POST`s (`_count`, `_msearch`, `_sql`, …) are reads. Everything else writes.
-- `prod` and `read_only` work as for SQL. `read_only` is checked only in Siesta: Elasticsearch has no read-only session.
+- `protected` and `read_only` work as for SQL. `read_only` is checked only in Siesta: Elasticsearch has no read-only session.
 - Paths are judged as sent: `/_search/../i/_delete_by_query` is a delete.
 - Cancel drops the request; Elasticsearch may still finish it.
 

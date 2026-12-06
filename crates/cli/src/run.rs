@@ -38,7 +38,7 @@ pub struct ExecOpts {
     /// Rows to return per statement [default: 100]; 0 = the `results.max_rows` cap
     #[arg(long, value_name = "N")]
     pub max_rows: Option<usize>,
-    /// Skip confirmations: every statement on a `prod` connection, `-- @confirm`, and destructive
+    /// Skip confirmations: every statement on a `protected` connection, `-- @confirm`, and destructive
     /// statements when `run.confirm_destructive` asks
     #[arg(long)]
     pub yes: bool,
@@ -285,15 +285,15 @@ fn ask(question: &str) -> bool {
 
 /// Refuses (exit 4) or, in a terminal, asks, for every statement that needs confirmation.
 /// Runs before anything executes, so a refusal never leaves a half-run batch.
-fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes: bool, agent_on_prod: bool) -> Result<(), CliError> {
+fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes: bool, agent_on_protected: bool) -> Result<(), CliError> {
     let policy = env.settings.run.confirm_destructive;
     let interactive = !agent() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     for j in jobs {
-        // `prod` connections confirm every non-read statement; the policy only matters elsewhere
-        // (`prod` in the policy means that same flag, so it adds nothing for the others).
-        let on_prod = conn.prod && !agent_on_prod && j.kind.needs_prod_confirm();
-        let reason = if on_prod {
-            Some("production connection")
+        // `protected` connections confirm every non-read statement; the policy only matters elsewhere
+        // (`protected` in the policy means that same flag, so it adds nothing for the others).
+        let on_protected = conn.protected && !agent_on_protected && j.kind.needs_protected_confirm();
+        let reason = if on_protected {
+            Some("protected connection")
         } else if j.confirm {
             Some("marked -- @confirm")
         } else if policy == ConfirmDestructive::Always {
@@ -302,10 +302,10 @@ fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes:
             None
         };
         let Some(reason) = reason else { continue };
-        if yes && on_prod && !interactive {
+        if yes && on_protected && !interactive {
             // `--yes` cannot answer for a person: whoever is not at a terminal (an agent's shell, a
-            // script) never gets a non-read statement through on prod; run it in a terminal.
-            let err = CliError::new("prod_needs_terminal", format!("statement at line {} on '{}' changes a production connection: --yes is not accepted without a terminal", j.line, conn.name), 4);
+            // script) never gets a non-read statement through on protected; run it in a terminal.
+            let err = CliError::new("protected_needs_terminal", format!("statement at line {} on '{}' changes a protected connection: --yes is not accepted without a terminal", j.line, conn.name), 4);
             let err = match file {
                 Some(p) => err.at(p, Some(j.line)),
                 None => err.at_line(j.line),
@@ -339,8 +339,8 @@ fn agent_on_mcp() -> bool {
 }
 
 /// An agent runs this process: `siesta mcp`, or a Claude Code shell (`CLAUDECODE`). It gets the MCP
-/// rules there too: on prod only reads and `UPDATE … WHERE`, and nobody answers a confirmation for
-/// it — not `--yes`, not a terminal faked with `script`, which made `--yes` pass on prod.
+/// rules there too: on protected only reads and `UPDATE … WHERE`, and nobody answers a confirmation for
+/// it — not `--yes`, not a terminal faked with `script`, which made `--yes` pass on protected.
 // ponytail: one agent's variable; `env -u CLAUDECODE` is a deliberate way around it, which only a
 // read-only database user stops.
 fn agent() -> bool {
@@ -358,20 +358,20 @@ pub(crate) fn row_limit(flag: Option<usize>, hard: usize) -> usize {
 }
 
 /// Everything that can refuse a batch, before anything runs: `read_only` (also what an agent gets
-/// on `prod`) and the confirmations.
+/// on `protected`) and the confirmations.
 fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>, read_only: bool, yes: bool) -> Result<(), CliError> {
     conn.read_only |= read_only;
-    // An agent on prod only reads: the connection is read-only for it (client check and server
+    // An agent on protected only reads: the connection is read-only for it (client check and server
     // session), so data it reads can't talk it into a change; the user runs changes themselves.
-    let agent_on_prod = conn.prod && agent();
-    let refused = if conn.read_only { "read_only_refused" } else { "prod_refused" };
-    conn.read_only |= agent_on_prod;
+    let agent_on_protected = conn.protected && agent();
+    let refused = if conn.read_only { "read_only_refused" } else { "protected_refused" };
+    conn.read_only |= agent_on_protected;
     if conn.read_only {
         // Before any confirmation and before anything runs: a refusal never leaves a half-run batch.
         for j in jobs {
             if let Err(e) = db_exec::read_only_check(&j.text, dialect_of(conn.driver)) {
-                let err = if refused == "prod_refused" {
-                    let m = e.message.replacen("Read-only connection", "Production connection (an agent only reads)", 1);
+                let err = if refused == "protected_refused" {
+                    let m = e.message.replacen("Read-only connection", "Protected connection (an agent only reads)", 1);
                     CliError::new(refused, m, 4).hint("ask the user to run it")
                 } else {
                     CliError::new(refused, e.message, 4)
@@ -383,7 +383,7 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
             }
         }
     }
-    confirm(env, conn, jobs, file, yes && !agent(), agent_on_prod)
+    confirm(env, conn, jobs, file, yes && !agent(), agent_on_protected)
 }
 
 /// The history of this run, marked `cli` / `mcp`; one that cannot be opened only warns.
@@ -798,10 +798,10 @@ mod tests {
         Env { settings: Settings::default(), conns: Connections::default() }
     }
 
-    fn conn(name: &str, read_only: bool, prod: bool) -> Connection {
+    fn conn(name: &str, read_only: bool, protected: bool) -> Connection {
         let dir = std::env::temp_dir().join(format!("siesta-cli-unit-{}-{}", std::process::id(), name));
         std::fs::create_dir_all(dir.join("connections")).unwrap();
-        std::fs::write(dir.join(format!("connections/{name}.json")), format!(r#"{{"driver":"postgres","host":"h","prod":{prod}}}"#)).unwrap();
+        std::fs::write(dir.join(format!("connections/{name}.json")), format!(r#"{{"driver":"postgres","host":"h","protected":{protected}}}"#)).unwrap();
         let mut c = Connections::load(&dir).connections.remove(name).unwrap();
         c.read_only = read_only;
         std::fs::remove_dir_all(&dir).ok();
@@ -819,20 +819,20 @@ mod tests {
         // Not a terminal in tests: confirmation means refusal (exit 4) unless --yes.
         let refused = |e: &Env, c: &Connection, j: Job, yes| confirm(e, c, &[j], None, yes, false).err().map(|e| e.exit);
         let e = env();
-        let prod = conn("prod-db", false, true);
+        let protected = conn("prod-db", false, true);
         let dev = conn("dev-db", false, false);
         let ro = conn("dev-ro", true, false);
-        // A prod connection confirms every non-read statement; reads (Query / Read) run freely.
-        assert!(prod.prod && !dev.prod);
+        // A protected connection confirms every non-read statement; reads (Query / Read) run freely.
+        assert!(protected.protected && !dev.protected);
         let read = |sql: &str, kind| Job { kind, ..job_of(sql, false) };
-        assert_eq!(refused(&e, &prod, read("SELECT 1", Kind::Query), false), None);
-        assert_eq!(refused(&e, &prod, read("SHOW x", Kind::Read), false), None);
-        assert_eq!(refused(&e, &prod, job_of("SELECT 1", true), false), Some(4)); // `-- @confirm` still asks
-        assert_eq!(refused(&e, &prod, job_of("DELETE FROM t WHERE id = 1", false), false), Some(4));
-        // `--yes` is not accepted on prod without a terminal (tests have none); elsewhere it is.
-        assert_eq!(refused(&e, &prod, job_of("DELETE FROM t", false), true), Some(4));
-        // A read marked `-- @confirm` is not a prod change: `--yes` answers it.
-        assert_eq!(refused(&e, &prod, Job { confirm: true, ..read("SELECT 1", Kind::Query) }, true), None);
+        assert_eq!(refused(&e, &protected, read("SELECT 1", Kind::Query), false), None);
+        assert_eq!(refused(&e, &protected, read("SHOW x", Kind::Read), false), None);
+        assert_eq!(refused(&e, &protected, job_of("SELECT 1", true), false), Some(4)); // `-- @confirm` still asks
+        assert_eq!(refused(&e, &protected, job_of("DELETE FROM t WHERE id = 1", false), false), Some(4));
+        // `--yes` is not accepted on protected without a terminal (tests have none); elsewhere it is.
+        assert_eq!(refused(&e, &protected, job_of("DELETE FROM t", false), true), Some(4));
+        // A read marked `-- @confirm` is not a protected change: `--yes` answers it.
+        assert_eq!(refused(&e, &protected, Job { confirm: true, ..read("SELECT 1", Kind::Query) }, true), None);
         // Neither a read-only nor a plain connection does, by default.
         assert_eq!(refused(&e, &ro, job_of("DROP TABLE t", false), false), None);
         assert_eq!(refused(&e, &dev, job_of("DROP TABLE t", false), false), None);
@@ -842,10 +842,10 @@ mod tests {
         always.settings.run.confirm_destructive = ConfirmDestructive::Always;
         assert_eq!(refused(&always, &dev, job_of("TRUNCATE t", false), false), Some(4));
         assert_eq!(refused(&always, &dev, job_of("SELECT 1", false), false), None);
-        // `never` does not switch the prod rule off.
+        // `never` does not switch the protected rule off.
         let mut never = env();
         never.settings.run.confirm_destructive = ConfirmDestructive::Never;
-        assert_eq!(refused(&never, &prod, job_of("TRUNCATE t", false), false), Some(4));
+        assert_eq!(refused(&never, &protected, job_of("TRUNCATE t", false), false), Some(4));
         assert_eq!(refused(&never, &dev, job_of("TRUNCATE t", false), false), None);
     }
 }

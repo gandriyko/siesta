@@ -76,7 +76,7 @@ mod tests {
             password_enc: None,
             ssl: Default::default(),
             read_only: false,
-            prod: false,
+            protected: false,
             schema: None,
             init_sql: None,
             color: None,

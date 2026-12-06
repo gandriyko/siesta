@@ -22,8 +22,8 @@ impl Fixture {
         unsafe { std::env::set_var("SIESTA_DATA_DIR", dir.path().join("data")) };
         assert!(std::env::var(url_var).is_ok(), "{url_var} is not set; run scripts/test-db.sh");
         let url = format!("${{env:{url_var}}}");
-        for (name, ro, prod) in [("c", false, false), ("prod-c", false, true), ("ro", true, false)] {
-            let conn = json!({ "driver": driver, "url": url, "read_only": ro, "prod": prod });
+        for (name, ro, protected) in [("c", false, false), ("prod-c", false, true), ("ro", true, false)] {
+            let conn = json!({ "driver": driver, "url": url, "read_only": ro, "protected": protected });
             std::fs::write(cfg.join("connections").join(format!("{name}.json")), conn.to_string()).unwrap();
         }
         Fixture { dir, driver, _env: env }
@@ -57,10 +57,10 @@ fn scenario(f: &Fixture, sql_error_state: &str) {
         [a, &["--output", "json"]].concat()
     }
 
-    // connections: masked, with a prod flag.
+    // connections: masked, with a protected flag.
     let (code, v) = f.json(&["connections", "--output", "json"]);
     assert_eq!(code, 0);
-    let names: Vec<_> = v.as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["prod"].as_bool().unwrap())).collect();
+    let names: Vec<_> = v.as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["protected"].as_bool().unwrap())).collect();
     assert_eq!(names, [("c", false), ("prod-c", true), ("ro", false)]);
     assert!(!v.to_string().contains("siesta:siesta@"), "password leaked: {v}");
     let (code, v) = f.json(&["connections", "test", "c", "--output", "json"]);
@@ -107,19 +107,19 @@ fn scenario(f: &Fixture, sql_error_state: &str) {
     assert_eq!(v["error"]["sqlstate"], sql_error_state, "{v}");
     assert!(!v.is_array(), "the second statement must not run: {v}");
 
-    // Refusal: every non-read statement on a prod connection, 4 and nothing runs; --yes does not help without a terminal.
+    // Refusal: every non-read statement on a protected connection, 4 and nothing runs; --yes does not help without a terminal.
     let (code, v) = f.json(&with(&["exec", "-c", "prod-c", "DELETE FROM siesta_cli_t"]));
     assert_eq!((code, v["error"]["code"].as_str()), (4, Some("confirmation_required")));
     let (code, v) = f.json(&with(&["exec", "-c", "prod-c", "UPDATE siesta_cli_t SET name = 'y'"]));
     assert_eq!((code, v["error"]["code"].as_str()), (4, Some("confirmation_required")));
-    // Reads on prod run without --yes.
+    // Reads on protected run without --yes.
     let (code, v) = f.json(&with(&["exec", "-c", "prod-c", "SELECT 1"]));
     assert_eq!(code, 0, "{v}");
     let (_, v) = f.json(&with(&["exec", "-c", "c", "SELECT count(*) AS n FROM siesta_cli_t"]));
     assert_eq!(v["rows"][0][0], 5);
-    // `--yes` does not unlock prod without a terminal (an agent's shell, a script): nothing runs.
+    // `--yes` does not unlock protected without a terminal (an agent's shell, a script): nothing runs.
     let (code, v) = f.json(&with(&["exec", "-c", "prod-c", "--yes", "DELETE FROM siesta_cli_t WHERE id = 5"]));
-    assert_eq!((code, v["error"]["code"].as_str()), (4, Some("prod_needs_terminal")), "{v}");
+    assert_eq!((code, v["error"]["code"].as_str()), (4, Some("protected_needs_terminal")), "{v}");
     let (_, v) = f.json(&with(&["exec", "-c", "c", "SELECT count(*) AS n FROM siesta_cli_t"]));
     assert_eq!(v["rows"][0][0], 5);
     let (code, v) = f.json(&with(&["exec", "-c", "c", "DELETE FROM siesta_cli_t WHERE id = 5"]));
@@ -245,11 +245,11 @@ fn postgres() {
     assert_eq!(v["columns"][0]["type"], "jsonb");
 }
 
-/// An agent's read on prod runs in a read-only session: a function that writes inside a SELECT
+/// An agent's read on protected runs in a read-only session: a function that writes inside a SELECT
 /// fails on the server (the text check sees only "SELECT"); an UPDATE is refused before anything runs.
 #[test]
 #[ignore = "needs docker: scripts/test-db.sh"]
-fn agent_reads_on_prod_cannot_write_through_functions() {
+fn agent_reads_on_protected_cannot_write_through_functions() {
     let f = Fixture::new("postgres", "SIESTA_TEST_PG_URL");
     for sql in [
         "DROP TABLE IF EXISTS siesta_canary CASCADE",
@@ -265,7 +265,7 @@ fn agent_reads_on_prod_cannot_write_through_functions() {
     unsafe { std::env::remove_var("SIESTA_MCP") };
     assert_eq!(purge.0, 5, "{}", purge.1);
     assert_eq!(purge.1["error"]["sqlstate"], "25006", "{}", purge.1);
-    assert_eq!((update.0, &update.1["error"]["code"]), (4, &json!("prod_refused")), "{}", update.1);
+    assert_eq!((update.0, &update.1["error"]["code"]), (4, &json!("protected_refused")), "{}", update.1);
     let (_, left) = f.json(&["exec", "-c", "c", "SELECT count(*) AS n, sum(v) AS s FROM siesta_canary", "--output", "json"]);
     assert_eq!(left["rows"][0], json!([1, 1]), "{left}");
     f.go(&["exec", "-c", "c", "DROP TABLE siesta_canary CASCADE"]);

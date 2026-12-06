@@ -166,9 +166,9 @@ pub fn bind_specs(specs: &[Spec], dialect: Dialect, values: &BTreeMap<String, St
         .collect()
 }
 
-/// The confirmation dialog of a non-prod connection: `-- @confirm`, and destructive statements when
-/// `run.confirm_destructive` is `always`. (A `prod` connection asks for every run, see [`Siesta::start`];
-/// the setting's `prod` value therefore adds nothing here.)
+/// The confirmation dialog of a non-protected connection: `-- @confirm`, and destructive statements when
+/// `run.confirm_destructive` is `always`. (A `protected` connection asks for every run, see [`Siesta::start`];
+/// the setting's `protected` value therefore adds nothing here.)
 pub fn needs_confirm(spec: &Spec, mode: ConfirmDestructive, dialect: Dialect) -> bool {
     spec.confirm || (mode == ConfirmDestructive::Always && sql_split::is_destructive(&spec.text, dialect))
 }
@@ -373,7 +373,7 @@ fn first_line(s: &str) -> String {
 impl Siesta {
     pub(crate) fn opts(&self, conn: &Connection) -> Opts {
         let s = &self.settings.settings;
-        Opts { stop_on_error: s.run.stop_on_error, timeout_ms: s.run.statement_timeout(conn.prod), connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
+        Opts { stop_on_error: s.run.stop_on_error, timeout_ms: s.run.statement_timeout(conn.protected), connect_timeout_ms: s.run.connect_timeout_ms, max_rows: s.results.max_rows }
     }
 
     /// The connection of `path` by name: spec, or why it is unusable.
@@ -618,17 +618,17 @@ impl Siesta {
     /// Asks what needs a yes, then runs.
     fn confirm_run(&mut self, path: PathBuf, name: String, conn: Connection, specs: Vec<Spec>, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = crate::doc::dialect_of(conn.driver);
-        // A prod connection asks for every non-read statement, one dialog listing the whole batch. Page, sort,
+        // A protected connection asks for every non-read statement, one dialog listing the whole batch. Page, sort,
         // filter and "Count all" re-run an already confirmed result and do not come through here.
         let mode = self.settings.settings.run.confirm_destructive;
         // A statement the read-only guard refuses is never asked about: it fails in the result panel.
         let refused = |s: &Spec| conn.read_only && db_exec::read_only_check(&s.text, dialect).is_err();
-        let ask: Vec<&Spec> = specs.iter().filter(|s| !refused(s) && ((conn.prod && s.kind.needs_prod_confirm()) || needs_confirm(s, mode, dialect))).collect();
+        let ask: Vec<&Spec> = specs.iter().filter(|s| !refused(s) && ((conn.protected && s.kind.needs_protected_confirm()) || needs_confirm(s, mode, dialect))).collect();
         if ask.is_empty() {
             return self.execute(path, name, conn, specs, window, cx);
         }
         let what = if ask.len() == 1 { "this statement".to_string() } else { format!("these {} statements", ask.len()) };
-        let message = if conn.prod { format!("Run {what} on PRODUCTION {name}?") } else { format!("Run {what} on {name}?") };
+        let message = if conn.protected { format!("Run {what} on PROTECTED {name}?") } else { format!("Run {what} on {name}?") };
         let detail = ask.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join("\n\n");
         let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Run", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -1126,7 +1126,7 @@ mod tests {
             password_enc: None,
             ssl: Default::default(),
             read_only: false,
-            prod: false,
+            protected: false,
             schema: None,
             init_sql: None,
             color: None,
@@ -1200,8 +1200,8 @@ mod tests {
         use ConfirmDestructive::*;
         let (del, sel) = (spec("DELETE FROM t", false), spec("SELECT 1", false));
         let d = Dialect::Postgres;
-        // (A prod connection asks for everything before this is even consulted.)
-        assert!(!needs_confirm(&del, Prod, d));
+        // (A protected connection asks for everything before this is even consulted.)
+        assert!(!needs_confirm(&del, Protected, d));
         assert!(needs_confirm(&del, Always, d));
         assert!(!needs_confirm(&del, Never, d));
         assert!(!needs_confirm(&sel, Always, d));
@@ -1229,7 +1229,7 @@ mod tests {
             password_enc: None,
             ssl: Default::default(),
             read_only: false,
-            prod: false,
+            protected: false,
             schema: None,
             init_sql: None,
             color: None,

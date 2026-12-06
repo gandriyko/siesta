@@ -1,7 +1,7 @@
 //! Connections: one JSON file per connection in `<config dir>/connections/<name>.json`
 //! (`~/.config/siesta` unless `SIESTA_CONFIG_DIR` says otherwise); the file name is the connection name.
 //!
-//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, prod, schema, init_sql, color.
+//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, protected, schema, init_sql, color.
 //! Values may use `${env:NAME}`. The password lives only as `password_enc` (encrypted with the local
 //! key `<data dir>/key`, see [`crypto`]), decrypted when a session opens.
 //! A broken connection lands in `errors`, a suspicious key in `warnings`; the rest loads.
@@ -20,7 +20,8 @@ pub use global::{ConnectionForm, delete, has_password, migrate_names, names, rea
 mod urlparse;
 pub use urlparse::{MONGO_URL_KEPT, ParsedUrl, parse_url, url_password};
 
-const KEYS: [&str; 15] = ["driver", "url", "host", "port", "database", "user", "ssl", "read_only", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
+// `prod` is the old name of `protected`: still read.
+const KEYS: [&str; 16] = ["driver", "url", "host", "port", "database", "user", "ssl", "read_only", "protected", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
 const SSL_KEYS: [&str; 4] = ["mode", "ca", "cert", "key"];
 
 /// The folder of the per-connection files inside the config dir.
@@ -260,8 +261,8 @@ pub struct Connection {
     pub password_enc: Option<String>,
     pub ssl: Ssl,
     pub read_only: bool,
-    /// A production connection: red, and every run asks for confirmation.
-    pub prod: bool,
+    /// A protected connection: red, and every run asks for confirmation.
+    pub protected: bool,
     /// Postgres `search_path`.
     pub schema: Option<String>,
     pub init_sql: Option<String>,
@@ -296,9 +297,9 @@ impl Connection {
         Ok(c)
     }
 
-    /// The strip / dot colour: `color`, else red for a production connection.
+    /// The strip / dot colour: `color`, else red for a protected connection.
     pub fn display_color(&self) -> Option<&str> {
-        self.color.as_deref().or(self.prod.then_some("red"))
+        self.color.as_deref().or(self.protected.then_some("red"))
     }
 
     /// This connection pointed at `database` (`None`: keep its own default). The fingerprint of
@@ -424,7 +425,7 @@ pub fn masked(c: &Connection) -> Value {
     }
     put("ssl", (!ssl.is_empty()).then(|| ssl.into()));
     put("read_only", Some(c.read_only.into()));
-    put("prod", Some(c.prod.into()));
+    put("protected", Some(c.protected.into()));
     put("schema", s(&c.schema));
     put("init_sql", s(&c.init_sql));
     put("color", s(&c.color));
@@ -573,7 +574,9 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(format!("'{k}' must be true or false")),
     };
-    let (read_only, prod) = (flag("read_only")?, flag("prod")?);
+    // `protected` wins over its old name `prod`.
+    let new_key = f.get("protected").is_some_and(|v| !v.is_null());
+    let (read_only, protected) = (flag("read_only")?, flag(if new_key { "protected" } else { "prod" })?);
     let mut ssl = Ssl::default();
     if let Some(Value::Object(o)) = f.get("ssl") {
         let path = |k: &str| o.get(k).and_then(Value::as_str).map(PathBuf::from);
@@ -621,7 +624,7 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
         password_enc: str_of("password_enc")?,
         ssl,
         read_only,
-        prod,
+        protected,
         schema: str_of("schema")?,
         init_sql: str_of("init_sql")?,
         color: str_of("color")?,
@@ -662,18 +665,27 @@ mod tests {
     }
 
     #[test]
-    fn loads_one_file_per_connection_and_parses_prod() {
-        let t = config(&[("a", r#"{"driver": "postgres", "host": "h", "port": 5, "prod": true, "read_only": true, "schema": "app"}"#), ("b", r#"{"driver": "mysql"}"#)]);
+    fn loads_one_file_per_connection_and_parses_protected() {
+        let t = config(&[("a", r#"{"driver": "postgres", "host": "h", "port": 5, "protected": true, "read_only": true, "schema": "app"}"#), ("b", r#"{"driver": "mysql"}"#)]);
         fs::write(connections_dir(t.path()).join("notes.txt"), "x").unwrap();
         fs::write(connections_dir(t.path()).join(".hidden.json"), "{}").unwrap();
         let c = Connections::load(t.path());
         assert_eq!(c.names(), ["a", "b"]);
         let a = &c.connections["a"];
-        assert_eq!((a.host.as_deref(), a.port, a.prod, a.read_only, a.password.as_deref()), (Some("h"), Some(5), true, true, None));
+        assert_eq!((a.host.as_deref(), a.port, a.protected, a.read_only, a.password.as_deref()), (Some("h"), Some(5), true, true, None));
         assert!(c.warnings.is_empty() && c.errors.is_empty(), "{:?} {:?}", c.warnings, c.errors);
         assert!(Connections::load(&t.path().join("missing")).connections.is_empty());
-        fs::write(connections_dir(t.path()).join("a.json"), r#"{"driver": "postgres", "prod": "yes"}"#).unwrap();
-        assert!(Connections::load(t.path()).errors["a"].contains("'prod'"));
+        fs::write(connections_dir(t.path()).join("a.json"), r#"{"driver": "postgres", "protected": "yes"}"#).unwrap();
+        assert!(Connections::load(t.path()).errors["a"].contains("'protected'"));
+        // the old key `prod` is still read; `protected` wins when both are there
+        let w = |body: &str| fs::write(connections_dir(t.path()).join("a.json"), body).unwrap();
+        w(r#"{"driver": "postgres", "prod": true}"#);
+        let c = Connections::load(t.path());
+        assert!(c.errors.is_empty() && c.connections["a"].protected, "{:?}", c.errors);
+        w(r#"{"driver": "postgres", "prod": true, "protected": false}"#);
+        assert!(!Connections::load(t.path()).connections["a"].protected);
+        w(r#"{"driver": "postgres", "prod": false, "protected": true}"#);
+        assert!(Connections::load(t.path()).connections["a"].protected);
     }
 
     #[test]

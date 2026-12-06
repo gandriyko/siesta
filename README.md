@@ -28,7 +28,7 @@ Write a statement, press <kbd>⌘</kbd> <kbd>Enter</kbd>, read the result. No pr
 - 🤖 **Ready for AI agents.** [Connect Claude Code or Codex through MCP](#connect-ai-agents-mcp). The same files run in the app, a terminal and CI.
 - 📄 **Files are the source of truth.** A `.sql` file runs unchanged in `psql` and `mysql`. Commit, diff and review it like code.
 - ⚡ **Native and fast.** Rust and [GPUI](https://www.gpui.rs), the UI framework behind Zed. One small binary, no Electron.
-- 🛡️ **Safe around production.** A *production* connection asks before every write. A *read-only* one refuses writes.
+- 🛡️ **Safe around production data.** A *protected* connection asks before every write. A *read-only* one refuses writes.
 - 🔐 **No plain-text passwords.** Encrypted with a local key, never sent anywhere.
 
 ## Install
@@ -60,7 +60,7 @@ codex mcp add siesta -- siesta mcp
 codex mcp get siesta      # shows the saved command
 ```
 
-Start a new agent session to get the tools. The agent can't confirm anything, and on `prod` and `read_only` connections it only reads: see [AI agents](docs/ai-agents.md).
+Start a new agent session to get the tools. The agent can't confirm anything, and on `protected` and `read_only` connections it only reads: see [AI agents](docs/ai-agents.md).
 
 ## Quick start
 
@@ -91,7 +91,7 @@ siesta run reports.sql users_by_day
 | Page | What's inside |
 |---|---|
 | [Desktop app](docs/desktop-app.md) | Sidebar, running, results, history, shortcuts |
-| [Connections](docs/connections.md) | Connection files, keys, `prod` / `read_only`, passwords |
+| [Connections](docs/connections.md) | Connection files, keys, `protected` / `read_only`, passwords |
 | [Elasticsearch](docs/elasticsearch.md) | `.es` files in the Kibana console format |
 | [MongoDB](docs/mongodb.md) | `.mongodb.js` files with mongosh calls |
 | [CLI](docs/cli.md) | Commands, flags, output formats, exit codes |

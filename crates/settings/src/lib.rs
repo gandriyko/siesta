@@ -43,9 +43,10 @@ pub enum Split {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfirmDestructive {
-    /// Only on connections with `"prod": true`.
+    /// Only on connections with `"protected": true`.
     #[default]
-    Prod,
+    #[serde(alias = "prod")]
+    Protected,
     Always,
     Never,
 }
@@ -108,8 +109,8 @@ pub struct Run {
     pub confirm_destructive: ConfirmDestructive,
     /// Server-side timeout per statement; `null` = no limit.
     pub statement_timeout_ms: Option<u64>,
-    /// The same on a `prod` connection (the stricter of the two applies); `null` = only the above.
-    pub prod_statement_timeout_ms: Option<u64>,
+    /// The same on a `protected` connection (the stricter of the two applies); `null` = only the above.
+    pub protected_statement_timeout_ms: Option<u64>,
     /// How long opening a connection (also cancel and reconnect) may take before it fails.
     pub connect_timeout_ms: u64,
 }
@@ -153,14 +154,14 @@ impl Default for Results {
 
 impl Default for Run {
     fn default() -> Self {
-        Self { stop_on_error: true, confirm_destructive: ConfirmDestructive::Prod, statement_timeout_ms: None, prod_statement_timeout_ms: Some(30_000), connect_timeout_ms: 10_000 }
+        Self { stop_on_error: true, confirm_destructive: ConfirmDestructive::Protected, statement_timeout_ms: None, protected_statement_timeout_ms: Some(30_000), connect_timeout_ms: 10_000 }
     }
 }
 
 impl Run {
-    /// The statement timeout of a connection: on `prod` the stricter of the two settings.
-    pub fn statement_timeout(&self, prod: bool) -> Option<u64> {
-        match (self.statement_timeout_ms, self.prod_statement_timeout_ms.filter(|_| prod)) {
+    /// The statement timeout of a connection: on `protected` the stricter of the two settings.
+    pub fn statement_timeout(&self, protected: bool) -> Option<u64> {
+        match (self.statement_timeout_ms, self.protected_statement_timeout_ms.filter(|_| protected)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -228,6 +229,8 @@ impl Loaded {
             }
             None => Value::Object(Map::new()),
         };
+        let mut global = global;
+        rename_old_keys(&mut global);
         let mut loaded = Self { global_path, global, settings: Settings::default(), errors };
         loaded.merge();
         loaded
@@ -263,6 +266,16 @@ impl Loaded {
     }
 }
 
+/// `run.prod_statement_timeout_ms` is the old name of `run.protected_statement_timeout_ms`: read when
+/// the new key is absent, and the next write of the file has the new key only.
+fn rename_old_keys(global: &mut Value) {
+    if let Some(run) = global.get_mut("run").and_then(Value::as_object_mut)
+        && let Some(old) = run.remove("prod_statement_timeout_ms")
+    {
+        run.entry("protected_statement_timeout_ms").or_insert(old);
+    }
+}
+
 fn read_jsonc(path: &Path) -> Result<Value, String> {
     match std::fs::File::open(path) {
         Ok(f) => serde_json::from_reader(json_comments::StripComments::new(f)).map_err(|e| e.to_string()),
@@ -293,17 +306,35 @@ mod tests {
         assert_eq!((s.results.page_size, s.results.max_rows, s.results.cell_preview_kb), (100, 10_000, 8));
         assert_eq!(s.results.null_text, "NULL");
         assert!(s.run.stop_on_error);
-        assert_eq!((s.run.confirm_destructive, s.run.statement_timeout_ms), (ConfirmDestructive::Prod, None));
+        assert_eq!((s.run.confirm_destructive, s.run.statement_timeout_ms), (ConfirmDestructive::Protected, None));
         assert_eq!(s.run.connect_timeout_ms, 10_000);
-        // prod gets 30 s unless the general one is stricter; other connections none
+        // protected gets 30 s unless the general one is stricter; other connections none
         assert_eq!((s.run.statement_timeout(true), s.run.statement_timeout(false)), (Some(30_000), None));
         let r = Run { statement_timeout_ms: Some(5_000), ..Run::default() };
         assert_eq!((r.statement_timeout(true), r.statement_timeout(false)), (Some(5_000), Some(5_000)));
-        let r = Run { statement_timeout_ms: Some(60_000), prod_statement_timeout_ms: None, ..Run::default() };
+        let r = Run { statement_timeout_ms: Some(60_000), protected_statement_timeout_ms: None, ..Run::default() };
         assert_eq!(r.statement_timeout(true), Some(60_000));
         assert_eq!((s.results.json_preview_lines, s.history.total), (0, 500));
         // an empty layer set yields exactly the defaults
         assert_eq!(Loaded::load_from(None).settings, s);
+    }
+
+    #[test]
+    fn old_protected_timeout_key_is_read_and_the_new_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join("settings.json");
+        std::fs::write(&g, r#"{"run": {"prod_statement_timeout_ms": 7000, "confirm_destructive": "prod"}}"#).unwrap();
+        let mut l = Loaded::load_from(Some(g.clone()));
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        assert_eq!(l.settings.run.protected_statement_timeout_ms, Some(7000));
+        assert_eq!(l.settings.run.confirm_destructive, ConfirmDestructive::Protected);
+        // a write has the new key only
+        l.set("font_size", 16.into()).unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&g).unwrap()).unwrap();
+        assert_eq!(written["run"]["protected_statement_timeout_ms"], 7000);
+        assert!(written["run"].get("prod_statement_timeout_ms").is_none());
+        std::fs::write(&g, r#"{"run": {"prod_statement_timeout_ms": 7000, "protected_statement_timeout_ms": 9000}}"#).unwrap();
+        assert_eq!(Loaded::load_from(Some(g)).settings.run.protected_statement_timeout_ms, Some(9000));
     }
 
     #[test]

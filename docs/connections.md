@@ -9,7 +9,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 { "driver": "postgres", "host": "localhost", "port": 5432, "database": "app", "user": "app" }
 
 // ~/.config/siesta/connections/prod-mysql.json
-{ "driver": "mysql", "url": "mysql://ro@db.internal:3306/shop", "read_only": true, "prod": true }
+{ "driver": "mysql", "url": "mysql://ro@db.internal:3306/shop", "read_only": true, "protected": true }
 ```
 
 ## Keys
@@ -25,7 +25,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `user` | The user name |
 | `ssl` | `mode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), `ca`, `cert`, `key` |
 | `read_only` | Refuse writes (see below) |
-| `prod` | Production: confirm every write (see below) |
+| `protected` | Protected: confirm every write (see below) |
 | `schema` | Postgres `search_path` |
 | `init_sql` | SQL run when a session opens |
 | `color` | The colour of the connection's dot and banner |
@@ -59,10 +59,12 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 
 | Flag | What it does |
 |---|---|
-| `"prod": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 30 s (`run.prod_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). |
+| `"protected": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 30 s (`run.protected_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). |
 | `"read_only": true` | Writes are refused before they reach the server. Postgres and MySQL sessions are also read-only on the server. |
 
-Both are safety defaults, not a security boundary. For real protection, connect with a read-only database user.
+The old name `prod` of the `protected` key, and the old `run.prod_statement_timeout_ms` setting (now `run.protected_statement_timeout_ms`), are still read. Siesta writes only the new names; `protected` wins if both are present.
+
+Both flags are safety defaults, not a security boundary. For real protection, connect with a read-only database user.
 
 An open transaction is asked about before a file or the app closes.
 

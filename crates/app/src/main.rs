@@ -1153,7 +1153,7 @@ impl Siesta {
         }))
     }
 
-    /// Above the editor: a red "Production" banner for a `prod` connection; a read-only one alone
+    /// Above the editor: a red "Protected" banner for a `protected` connection; a read-only one alone
     /// only gets a neutral badge.
     fn banner(&self, cx: &App) -> Option<AnyElement> {
         let d = self.doc()?;
@@ -1161,14 +1161,14 @@ impl Siesta {
         let c = d.conns.connections.get(name)?;
         let t = cx.theme();
         let bar = || div().flex_none().px_3().py_1().text_sm().font_weight(FontWeight::SEMIBOLD);
-        Some(match (c.prod, c.read_only) {
+        Some(match (c.protected, c.read_only) {
             (false, false) => return None,
-            (true, ro) => bar().bg(t.danger).text_color(t.danger_foreground).child(format!("Production: {name}{}", if ro { " (read only)" } else { "" })).into_any_element(),
+            (true, ro) => bar().bg(t.danger).text_color(t.danger_foreground).child(format!("Protected: {name}{}", if ro { " (read only)" } else { "" })).into_any_element(),
             (false, true) => bar().bg(t.secondary).text_color(t.muted_foreground).child(format!("Read only: {name}")).into_any_element(),
         })
     }
 
-    /// The current file's connection colour (its own, or red for prod), in the theme's shade.
+    /// The current file's connection colour (its own, or red for protected), in the theme's shade.
     fn connection_color(&self, cx: &App) -> Option<Hsla> {
         doc_color(self.doc()?, cx.theme().is_dark())
     }
@@ -1207,8 +1207,8 @@ impl Siesta {
             );
         }
         let conn_of = |n: &str| d.conns.connections.get(n);
-        let prod = current.as_deref().and_then(conn_of).is_some_and(|c| c.prod);
-        // Each connection's colour (its own, or red for prod) marks it in the picker.
+        let protected = current.as_deref().and_then(conn_of).is_some_and(|c| c.protected);
+        // Each connection's colour (its own, or red for protected) marks it in the picker.
         let dark = cx.theme().is_dark();
         let colors: std::collections::HashMap<String, Hsla> = names.iter().filter_map(|n| Some((n.clone(), format::parse_color(conn_of(n)?.display_color()?, dark)?))).collect();
         let own = current.as_ref().and_then(|n| colors.get(n).copied());
@@ -1233,8 +1233,8 @@ impl Siesta {
                 .child(h_flex().gap_1p5().child(dot(status_color)).child(label))
                 .dropdown_caret(true)
                 .small()
-                .when(prod || unknown.is_some() || mismatch.is_some(), |b| b.danger())
-                .when(!(prod || unknown.is_some() || mismatch.is_some()), |b| b.ghost())
+                .when(protected || unknown.is_some() || mismatch.is_some(), |b| b.danger())
+                .when(!(protected || unknown.is_some() || mismatch.is_some()), |b| b.ghost())
                 .tooltip(match (&unknown, mismatch) {
                     (Some(n), _) => format!("Unknown connection `{n}` (from `@connection`)"),
                     (None, Some(m)) => format!("Wrong kind of connection: {m}"),
@@ -1468,7 +1468,7 @@ impl Siesta {
 
 }
 
-/// A file's connection colour (its own, or red for prod) in the shade for a `dark` or light theme.
+/// A file's connection colour (its own, or red for protected) in the shade for a `dark` or light theme.
 fn doc_color(d: &doc::Doc, dark: bool) -> Option<Hsla> {
     if !d.sql {
         return None;
@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     /// A config dir as the real one: three connections in `connections/` (`dev` Postgres, `my`
-    /// MySQL, `live` prod) and a few files in `collections/` (the central folder).
+    /// MySQL, `live` protected) and a few files in `collections/` (the central folder).
     fn workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
@@ -1917,7 +1917,7 @@ mod tests {
         for (name, json) in [
             ("dev", r#"{"driver": "postgres", "url": "postgres://nobody@127.0.0.1:1/d"}"#),
             ("my", r#"{"driver": "mysql", "read_only": true, "url": "mysql://nobody@127.0.0.1:1/d"}"#),
-            ("live", r#"{"driver": "postgres", "prod": true, "url": "postgres://nobody@127.0.0.1:1/p"}"#),
+            ("live", r#"{"driver": "postgres", "protected": true, "url": "postgres://nobody@127.0.0.1:1/p"}"#),
         ] {
             std::fs::write(r.join(format!("connections/{name}.json")), json).unwrap();
         }
@@ -2064,7 +2064,7 @@ mod tests {
             password_enc: None,
             ssl: Default::default(),
             read_only: false,
-            prod: false,
+            protected: false,
             schema: None,
             init_sql: None,
             color: None,
@@ -2148,7 +2148,7 @@ mod tests {
         assert_eq!(visible(&mut cx).1, 1);
         // A new result for the key resets the folds.
         let (conn, stmt) = (
-            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None },
+            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None },
             crate::runner::Stmt { text: "SELECT 1".into(), kind: sql_split::Kind::Query, page: Default::default(), range: None, fresh: true, bound: None },
         );
         let o = done("SELECT 1", &[("a", "int4")], vec![vec![db_exec::Value::Int(1)]], false).result.unwrap();
@@ -2579,14 +2579,14 @@ mod tests {
             })
         });
         assert_eq!(name(&mut cx).as_deref(), Some("my"));
-        // Picking the prod one asks nothing here: the run asks (see the prod test); the line just changes.
+        // Picking the protected one asks nothing here: the run asks (see the protected test); the line just changes.
         cx.update(|window, cx| app.update(cx, |this, cx| this.select_connection(Some("live".into()), window, cx)));
         assert!(cx.pending_prompt().is_none());
         assert_eq!((name(&mut cx).as_deref(), text_of(&app, &mut cx).as_str()), (Some("live"), "-- @connection live\nSELECT 1;\n"));
     }
 
     #[gpui::test]
-    fn prod_run_asks_once_and_paging_does_not(tcx: &mut TestAppContext) {
+    fn protected_run_asks_once_and_paging_does_not(tcx: &mut TestAppContext) {
         use db_exec::Value::Int;
         let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
         let a = ws.path().join("collections/a.sql");
@@ -2599,7 +2599,7 @@ mod tests {
         assert!(!cx.has_pending_prompt() && ran(&mut cx));
         cx.update(|_, cx| app.update(cx, |this, _| this.store.last = None));
 
-        // A prod one runs a SELECT without asking, but asks for an UPDATE; Cancel runs nothing.
+        // A protected one runs a SELECT without asking, but asks for an UPDATE; Cancel runs nothing.
         cx.update(|window, cx| app.update(cx, |this, cx| this.select_connection(Some("live".into()), window, cx)));
         run(&mut cx);
         assert!(!cx.has_pending_prompt() && ran(&mut cx));
@@ -2613,7 +2613,7 @@ mod tests {
         });
         run(&mut cx);
         assert!(cx.has_pending_prompt());
-        assert!(cx.pending_prompt().unwrap().0.contains("PRODUCTION live"));
+        assert!(cx.pending_prompt().unwrap().0.contains("PROTECTED live"));
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         assert!(!ran(&mut cx));

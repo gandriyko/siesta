@@ -50,7 +50,7 @@ enum Cmd {
     /// Tables, columns and indexes of a connection (for writing correct SQL)
     Schema(SchemaArgs),
     /// MCP server on stdio for AI agents (tools: connections, test_connection,
-    /// databases, schema, list_statements, run_sql, export; on read_only and prod connections only reads)
+    /// databases, schema, list_statements, run_sql, export; on read_only and protected connections only reads)
     Mcp,
 }
 
@@ -277,11 +277,11 @@ fn open_session(env: &Env, name: &str, database: Option<&str>) -> Result<(tokio:
     Ok((rt, s, conn))
 }
 
-/// A session on `conn` with the statement timeout of the settings (on `prod` the stricter one).
+/// A session on `conn` with the statement timeout of the settings (on `protected` the stricter one).
 pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::Connection) -> Result<Session, CliError> {
     let err = |e: db_exec::DbError| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2);
     let mut s = rt.block_on(Session::open_with(conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(err)?;
-    rt.block_on(s.set_statement_timeout(env.settings.run.statement_timeout(conn.prod))).map_err(err)?;
+    rt.block_on(s.set_statement_timeout(env.settings.run.statement_timeout(conn.protected))).map_err(err)?;
     Ok(s)
 }
 
@@ -338,7 +338,7 @@ fn connections(format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
         .collect();
     rows.extend(env.conns.errors.iter().map(|(n, e)| json!({ "name": n, "error": e })));
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    emit_objects(out, format, &["name", "driver", "url", "host", "socket", "port", "ssh", "database", "user", "password", "read_only", "prod", "error"], &rows);
+    emit_objects(out, format, &["name", "driver", "url", "host", "socket", "port", "ssh", "database", "user", "password", "read_only", "protected", "error"], &rows);
     Ok(0)
 }
 

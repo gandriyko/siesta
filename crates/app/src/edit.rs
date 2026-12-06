@@ -632,7 +632,7 @@ impl Siesta {
         let Some(conn) = self.docs.iter().find(|d| *d.path == key.0).and_then(|d| d.conns.connections.get(&done.conn).map(|c| c.with_database(done.database.as_deref()))) else { return };
         let n = sql.len();
         let rows = if n == 1 { "1 row".to_string() } else { format!("{n} rows") };
-        let message = if conn.prod { format!("Update {rows} on PRODUCTION {}?", done.label()) } else { format!("Update {rows} on {}?", done.label()) };
+        let message = if conn.protected { format!("Update {rows} on PROTECTED {}?", done.label()) } else { format!("Update {rows} on {}?", done.label()) };
         let tx = if self.in_tx(&key.0) {
             "They run in the open transaction: COMMIT to keep them."
         } else {
@@ -646,7 +646,7 @@ impl Siesta {
             s.set_readonly(true, cx);
             s
         });
-        let (prod, this) = (conn.prod, cx.entity().downgrade());
+        let (protected, this) = (conn.protected, cx.entity().downgrade());
         let run = Rc::new(move |window: &mut Window, cx: &mut App| {
             window.close_dialog(cx);
             let (key, name, conn, sql) = (key.clone(), done.conn.clone(), conn.clone(), sql.clone());
@@ -663,7 +663,7 @@ impl Siesta {
                     v_flex()
                         .gap_2()
                         .child(div().h(viewport.height * 0.55).border_1().border_color(t.border).rounded_md().child(Editor::new(&viewer).readonly(true).size_full().bordered(false)))
-                        .child(div().text_sm().text_color(if prod { t.danger } else { t.muted_foreground }).child(tx)),
+                        .child(div().text_sm().text_color(if protected { t.danger } else { t.muted_foreground }).child(tx)),
                 )
                 .footer(
                     h_flex()
@@ -671,7 +671,7 @@ impl Siesta {
                         .justify_end()
                         .gap_2()
                         .child(Button::new("update-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("update-run").label("Update").map(|b| if prod { b.danger() } else { b.primary() }).on_click(move |_, window, cx| run(window, cx))),
+                        .child(Button::new("update-run").label("Update").map(|b| if protected { b.danger() } else { b.primary() }).on_click(move |_, window, cx| run(window, cx))),
                 )
         });
     }

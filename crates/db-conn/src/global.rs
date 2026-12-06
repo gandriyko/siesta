@@ -31,7 +31,7 @@ pub struct ConnectionForm {
     pub init_sql: String,
     pub color: String,
     pub read_only: bool,
-    pub prod: bool,
+    pub protected: bool,
     /// The file holds a `password_enc` (set by `read_form`; the form shows a placeholder).
     pub has_password: bool,
     /// The keys the form does not own (`ssl.ca`, unknown ones), carried so Test sees them too.
@@ -75,7 +75,8 @@ impl ConnectionForm {
                 m.insert("url".into(), without_password(self.url.trim()).into());
             }
         }
-        for (k, on) in [("read_only", self.read_only), ("prod", self.prod)] {
+        m.remove("prod");
+        for (k, on) in [("read_only", self.read_only), ("protected", self.protected)] {
             if on {
                 m.insert(k.into(), true.into());
             } else {
@@ -165,7 +166,7 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
     };
     let b = |k: &str| e.get(k).and_then(Value::as_bool).unwrap_or(false);
     let mut base = e.clone();
-    for k in ["host", "socket", "port", "database", "user", "schema", "init_sql", "color", "driver", "read_only", "prod", "password", "password_enc"] {
+    for k in ["host", "socket", "port", "database", "user", "schema", "init_sql", "color", "driver", "read_only", "protected", "prod", "password", "password_enc"] {
         base.remove(k);
     }
     if let Some(Value::Object(o)) = base.get_mut("ssl") {
@@ -219,7 +220,7 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
         init_sql: s("init_sql"),
         color: s("color"),
         read_only: b("read_only"),
-        prod: b("prod"),
+        protected: if e.get("protected").is_some_and(|v| !v.is_null()) { b("protected") } else { b("prod") },
         has_password: e.get("password_enc").is_some_and(Value::is_string),
         base,
     })
@@ -445,13 +446,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
         let mut f = form("kc-save");
-        (f.prod, f.read_only, f.ssl_mode, f.schema) = (true, true, Some(SslMode::Require), "app".into());
+        (f.protected, f.read_only, f.ssl_mode, f.schema) = (true, true, Some(SslMode::Require), "app".into());
         assert_eq!(save(d, keys, &f, None).unwrap(), None);
         // The key goes to the data dir, never next to the connection files.
         assert!(crypto::key_path(keys).is_file() && !crypto::key_path(d).exists());
         let mut j = json(d, "kc-save");
         let enc = j.as_object_mut().unwrap().remove("password_enc").unwrap();
-        assert_eq!(j, serde_json::json!({"driver": "postgres", "host": "h", "port": 5432, "prod": true, "read_only": true, "schema": "app", "ssl": {"mode": "require"}}));
+        assert_eq!(j, serde_json::json!({"driver": "postgres", "host": "h", "port": 5432, "protected": true, "read_only": true, "schema": "app", "ssl": {"mode": "require"}}));
         assert!(enc.as_str().unwrap().starts_with("v1:") && !fs::read_to_string(path_of(d, "kc-save")).unwrap().contains("secret"));
         assert!(has_password(d, "kc-save") && !has_password(d, "nope"));
         // The form comes back with an empty password field and the "stored" flag.
@@ -459,10 +460,29 @@ mod tests {
         let c = crate::Connections::load(d);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
         let c = &c.connections["kc-save"];
-        assert_eq!((c.password.as_deref(), c.prod, c.ssl.mode), (None, true, Some(SslMode::Require)));
+        assert_eq!((c.password.as_deref(), c.protected, c.ssl.mode), (None, true, Some(SslMode::Require)));
         assert_eq!(c.resolve_password_in(keys).unwrap().password.as_deref(), Some("secret"));
         assert!(c.resolve_password_in(d).is_err());
         assert!(fs::read_dir(connections_dir(d)).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn save_writes_protected_and_drops_the_old_prod_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        fs::create_dir_all(connections_dir(d)).unwrap();
+        fs::write(path_of(d, "old"), r#"{"driver": "postgres", "host": "h", "prod": true}"#).unwrap();
+        let mut f = read_form(d, "old").unwrap();
+        assert!(f.protected);
+        f.password = String::new();
+        save(d, d, &f, Some("old")).unwrap();
+        let j = json(d, "old");
+        assert_eq!((j["protected"].as_bool(), j.get("prod")), (Some(true), None));
+        // unticking removes both keys
+        f.protected = false;
+        save(d, d, &f, Some("old")).unwrap();
+        let j = json(d, "old");
+        assert!(j.get("protected").is_none() && j.get("prod").is_none());
     }
 
     #[test]
@@ -554,9 +574,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut f = form("kc-test");
         f.user = "${env:PATH}".into();
-        f.prod = true;
+        f.protected = true;
         let c = f.to_connection(tmp.path(), tmp.path(),None).unwrap();
-        assert_eq!((c.user, c.password.as_deref(), c.prod, c.port), (std::env::var("PATH").ok(), Some("secret"), true, Some(5432)));
+        assert_eq!((c.user, c.password.as_deref(), c.protected, c.port), (std::env::var("PATH").ok(), Some("secret"), true, Some(5432)));
         let mut stored = form("kc-stored");
         stored.password = "kept".into();
         save(tmp.path(), tmp.path(), &stored, None).unwrap();

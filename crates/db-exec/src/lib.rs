@@ -862,7 +862,7 @@ impl Session {
         };
         r.map_err(|e| match e {
             ExportError::Db(mut e) if timed_out(&e) => {
-                e.message = format!("{} (stopped after {} rows: raise `run.statement_timeout_ms` / `run.prod_statement_timeout_ms` or narrow the query)", e.message, w.rows());
+                e.message = format!("{} (stopped after {} rows: raise `run.statement_timeout_ms` / `run.protected_statement_timeout_ms` or narrow the query)", e.message, w.rows());
                 ExportError::Db(e)
             }
             e => e,
@@ -1375,7 +1375,7 @@ fn mysql_ambiguous(sql: &str, sql_mode: &str) -> Option<&'static str> {
 mod tests {
     #[test]
     fn socket_hosts_and_default_user() {
-        let mut c = Connection { name: "t".into(), driver: Driver::Postgres, url: None, host: None, socket: Some(Socket::Path("/tmp".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None };
+        let mut c = Connection { name: "t".into(), driver: Driver::Postgres, url: None, host: None, socket: Some(Socket::Path("/tmp".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None };
         let o = pg_options(&c).unwrap();
         assert!(!matches!(o.get_username(), "" | "anonymous" | "unknown"));
         assert_eq!(Opts::Pg(o).target(), None);
@@ -1384,7 +1384,7 @@ mod tests {
         c.user = None;
         c.url = Some("postgres://alice@h/d".into());
         assert_eq!(pg_options(&c).unwrap().get_username(), "alice");
-        let m = Connection { name: "t".into(), driver: Driver::MySql, url: None, host: None, socket: Some(Socket::Path("/tmp/mysql.sock".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None };
+        let m = Connection { name: "t".into(), driver: Driver::MySql, url: None, host: None, socket: Some(Socket::Path("/tmp/mysql.sock".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None };
         let o = mysql_options(&m).unwrap();
         assert!(o.get_socket().is_some());
         assert_eq!(Opts::My(o).target(), None);
@@ -1394,7 +1394,7 @@ mod tests {
     use Dialect::{MySql as MY, Postgres as PG};
 
     fn base(driver: Driver) -> Connection {
-        Connection { name: "t".into(), driver, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None }
+        Connection { name: "t".into(), driver, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None }
     }
 
     #[test]

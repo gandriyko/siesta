@@ -62,9 +62,9 @@ An agent never skips a confirmation. Siesta refuses these before anything runs (
 |---|---|
 | Ordinary | Everything, except statements that need confirmation (`-- @confirm`) |
 | `read_only` | Reads only |
-| `prod` | Reads only (SQL reads run in a server read-only session) |
+| `protected` | Reads only (SQL reads run in a server read-only session) |
 
-On `prod` the agent prepares a change and you run it. Data the agent reads can carry instructions (prompt injection); it must not be able to turn them into a change on production.
+On `protected` the agent prepares a change and you run it. Data the agent reads can carry instructions (prompt injection); it must not be able to turn them into a change on production.
 
 These are safety defaults, not a security boundary. For real protection give the agent's connection a read-only database user.
 

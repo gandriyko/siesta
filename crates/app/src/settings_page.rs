@@ -198,7 +198,7 @@ impl Render for SettingsWindow {
             .child(Self::row("JSON preview lines", Self::stepper("results.json_preview_lines", s.results.json_preview_lines as f64, 1., 0., 20., cx)))
             .child(div().text_xs().text_color(muted).child("Lines of a JSON cell shown in the table (rows get taller); 0 = off. The result header has a toggle."))
             .child(section("Connections"))
-            .child(div().text_xs().text_color(muted).child("Mark a connection \"prod\": true (or tick Production in its form) for a red banner and a confirmation on every run."))
+            .child(div().text_xs().text_color(muted).child("Mark a connection \"protected\": true (or tick Protected in its form) for a red banner and a confirmation on every run."))
             .child(section("Keyboard"))
             .child(Self::row("Extra shortcuts", keymap))
             .child(div().text_xs().text_color(muted).child("Your own: keymap.json next to the settings file (Zed's format)."))

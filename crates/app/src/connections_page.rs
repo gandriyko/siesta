@@ -23,7 +23,7 @@ pub(crate) struct ConnRow {
     /// `host:port/database`, or the URL with its password masked.
     pub target: String,
     pub color: Option<String>,
-    pub prod: bool,
+    pub protected: bool,
     pub read_only: bool,
     /// The file holds an encrypted password (or the URL has one).
     pub password: bool,
@@ -74,7 +74,7 @@ pub(crate) fn build_rows(c: &Connections, current: Option<&str>, filter: &str) -
                 driver: conn.map(|c| c.driver),
                 target: conn.map(target_of).unwrap_or_default(),
                 color: conn.and_then(|c| c.display_color().map(str::to_string)),
-                prod: conn.is_some_and(|c| c.prod),
+                protected: conn.is_some_and(|c| c.protected),
                 read_only: conn.is_some_and(|c| c.read_only),
                 password: conn.is_some_and(|c| c.has_password()),
                 used: current == Some(name.as_str()),
@@ -213,7 +213,7 @@ impl ConnectionsPage {
                     .child(div().flex_none().size(fs * 0.7).rounded_full().bg(dot))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(r.name.clone()))
                     .child(div().text_xs().text_color(muted).child(driver))
-                    .when(r.prod, |el| el.child(badge("Production", t.danger, t.danger_foreground)))
+                    .when(r.protected, |el| el.child(badge("Protected", t.danger, t.danger_foreground)))
                     .when(r.read_only, |el| el.child(badge("Read only", t.secondary, t.secondary_foreground)))
                     .when(r.used, |el| el.child(badge("used by this file", t.accent, t.accent_foreground)))
                     .child(div().flex_1())
@@ -288,7 +288,7 @@ mod tests {
     use super::build_rows;
     use db_conn::{Connection, Connections, Driver};
 
-    fn conn(name: &str, prod: bool, ro: bool) -> Connection {
+    fn conn(name: &str, protected: bool, ro: bool) -> Connection {
         Connection {
             name: name.into(),
             driver: Driver::Postgres,
@@ -303,7 +303,7 @@ mod tests {
             password_enc: None,
             ssl: Default::default(),
             read_only: ro,
-            prod,
+            protected,
             schema: None,
             init_sql: None,
             color: None,
@@ -313,14 +313,14 @@ mod tests {
     #[test]
     fn rows_are_flat_and_carry_badges() {
         let mut c = Connections::default();
-        for (n, prod, ro) in [("b", true, true), ("a", false, false)] {
-            c.connections.insert(n.into(), conn(n, prod, ro));
+        for (n, protected, ro) in [("b", true, true), ("a", false, false)] {
+            c.connections.insert(n.into(), conn(n, protected, ro));
         }
         c.connections.get_mut("a").unwrap().url = Some("postgres://u:secret@h/d".into());
         c.errors.insert("broken".into(), "no driver".into());
         c.connections.get_mut("b").unwrap().password_enc = Some("v1:x".into());
         let rows = build_rows(&c, Some("b"), "");
-        let seen: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.prod, r.read_only, r.used, r.error.is_some(), r.password)).collect();
+        let seen: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.protected, r.read_only, r.used, r.error.is_some(), r.password)).collect();
         assert_eq!(seen, [("a", false, false, false, false, true), ("b", true, true, true, false, true), ("broken", false, false, false, true, false)]);
         assert_eq!((rows[0].target.as_str(), rows[1].target.as_str()), ("postgres://u:***@h/d", "h:5432/d"));
         c.connections.get_mut("b").unwrap().ssh = Some("deploy@bastion:2222".into());

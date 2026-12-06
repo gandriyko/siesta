@@ -28,7 +28,7 @@ siesta run reports.sql users_by_day --output json         # machine-readable (th
 siesta exec -c dev-pg 'SELECT count(*) FROM users'        # no file needed
 siesta exec -c dev-pg -d app_test 'SELECT current_database()'
 siesta exec -c prod-mysql --read-only 'SELECT 1'          # writes are refused (exit 4)
-siesta run cleanup.sql                                     # on prod, non-read statements ask [y/N]
+siesta run cleanup.sql                                     # on protected, non-read statements ask [y/N]
 siesta schema -c dev-pg users                             # columns before writing a query
 ```
 
@@ -42,7 +42,7 @@ siesta schema -c dev-pg users                             # columns before writi
 | `--max-rows N` | Rows per statement (default 100) |
 | `--param NAME=VALUE` | Value of a query parameter (repeatable) |
 | `--read-only` | Refuse writes |
-| `--yes` | Skip confirmations; on a `prod` connection only in a terminal |
+| `--yes` | Skip confirmations; on a `protected` connection only in a terminal |
 
 ## Query parameters
 

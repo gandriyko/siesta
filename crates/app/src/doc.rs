@@ -38,7 +38,7 @@ pub struct Doc {
     pub conflict: bool,
     /// The file's mtime when it was last read or written: a newer one means it changed on disk.
     pub mtime: Option<std::time::SystemTime>,
-    /// The tab's name until the first save, for a file opened from CONNECTIONS (`prod · rates`).
+    /// The tab's name until the first save, for a file opened from CONNECTIONS (`protected · rates`).
     pub title: Option<String>,
     /// What the completion provider reads: connection, dialect, schema cache.
     pub lang: std::rc::Rc<std::cell::RefCell<crate::lang::Ctx>>,

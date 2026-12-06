@@ -18,7 +18,7 @@ From an agent, use the CLI only; never launch the GUI.
   boundary; a read-only database user is the real protection.
 - A refused statement (exit `4`) is a question for the user: show them the statement and the
   connection; they run it themselves. In a Claude Code shell (`CLAUDECODE` set) the CLI applies the
-  same rules as the MCP tools (see MCP below): `--yes` and prompts are ignored, and on a `prod`
+  same rules as the MCP tools (see MCP below): `--yes` and prompts are ignored, and on a `protected`
   connection only reads run.
 - Never write passwords into a connection file; they live only encrypted (`password_enc`, local key in
   `~/.siesta/key`; `siesta connections set-password NAME`, done by the user). Never read or print the key. `siesta connections` shows connections
@@ -62,7 +62,7 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
 - `--param NAME=VALUE` — the value of a query parameter (repeatable), see below. A missing one is exit `3`
   (`missing_param`); a person in a terminal is asked instead.
 - `--read-only` — force the connection read-only.
-- `--yes` — skip the confirmations (`-- @confirm`, destructive statements under the setting; on a `prod` connection only in a terminal, see Safety).
+- `--yes` — skip the confirmations (`-- @confirm`, destructive statements under the setting; on a `protected` connection only in a terminal, see Safety).
 
 Query parameters: `:name` or `:'name'` in an SQL statement (psql variables: `psql -v name=…` runs the same
 file). Values are put in as literals — never quote them yourself, never paste them into the SQL. `:'name'`
@@ -79,7 +79,7 @@ The app asks for the values in a dialog.
 - `--download NAME` — write `~/Downloads/NAME` (`.csv`, `.json`, `.jsonl`; a plain name; never overwrites; at most
   1 GiB) and print `{"path", "rows"}`.
 - `-c`, `-d`, `--param`, `--read-only`, `--yes` as for `run`. Errors go to stderr; stdout carries only data.
-- The statement timeout applies (30 s on `prod` by default).
+- The statement timeout applies (30 s on `protected` by default).
 
 `schema` options:
 
@@ -121,7 +121,7 @@ in Claude Code) cancels its statement on the server and gets no reply. `run_sql`
 before anything runs — ask the user to run these:
 
 - writes on a `read_only` connection (`read_only_refused`);
-- writes on a `prod` connection (`prod_refused`): an agent only reads there, as on `read_only`.
+- writes on a `protected` connection (`protected_refused`): an agent only reads there, as on `read_only`.
   Reads run in a read-only session, so a function that writes inside a `SELECT` fails with SQLSTATE
   `25006`; MySQL `/*! … */` comments are refused. Prepare an `UPDATE` and give it to the user;
 - statements that need confirmation (`confirmation_required`: `-- @confirm`, and destructive ones
@@ -227,7 +227,7 @@ POST /_sql?format=json
 - Kinds: `_search` is a query; `GET`, `HEAD` and reading `POST`s (`_count`, `_msearch`, `_mget`, `_sql`,
   `_field_caps`, `_validate`, `_explain`, `_analyze`, …) are reads; everything else writes.
   `read_only` refuses writes on the client only (Elasticsearch has no read-only session).
-  On `prod`, an agent only reads (`prod_refused`). Paths are judged as sent (`..`, `%2e` resolved; `%2F` is never a read).
+  On `protected`, an agent only reads (`protected_refused`). Paths are judged as sent (`..`, `%2e` resolved; `%2F` is never a read).
   `run.confirm_destructive = always` asks for deleting an index, `_delete_by_query`, `_update_by_query`
   without a query and `_close`.
 - Ctrl+C drops the request; Elasticsearch may still finish it (bounded by `run.statement_timeout_ms`).
@@ -266,7 +266,7 @@ db.orders.aggregate([{ $group: { _id: '$customer', n: { $sum: 1 } } }])
 - Kinds: `find` / `aggregate` are queries; the other reading methods, `show` and `runCommand` of reading
   commands (`ping`, `find`, `count`, `listCollections`, `dbStats`, …) are reads; an `$out` / `$merge` key
   anywhere makes a statement a write; everything else writes. `read_only` refuses writes on the client only.
-  On `prod`, an agent only reads (`prod_refused`).
+  On `protected`, an agent only reads (`protected_refused`).
   `run.confirm_destructive = always` asks for `drop`, `dropDatabase`, `dropIndex` and `deleteMany` /
   `updateMany` with an empty filter.
 - Ctrl+C drops the command; MongoDB may still finish it (reads stop at `run.statement_timeout_ms` via `maxTimeMS`).
@@ -287,7 +287,7 @@ on stderr, so JSON on stdout stays clean.
 // ~/.config/siesta/connections/dev-pg.json
 { "driver": "postgres", "host": "localhost", "port": 5432, "database": "app", "user": "app" }
 // ~/.config/siesta/connections/prod-mysql.json
-{ "driver": "mysql", "url": "mysql://ro@db.internal:3306/shop", "read_only": true, "prod": true }
+{ "driver": "mysql", "url": "mysql://ro@db.internal:3306/shop", "read_only": true, "protected": true }
 // ~/.config/siesta/connections/es-dev.json
 { "driver": "elasticsearch", "url": "https://es.internal:9200", "user": "elastic" }
 // ~/.config/siesta/connections/mongo-dev.json
@@ -304,7 +304,7 @@ on stderr, so JSON on stdout stays clean.
   `user` + password is basic auth; a password without `user` is an API key. No `database`, `socket`,
   `schema` or `init_sql`.
 - Keys: `driver` (`postgres` | `mysql` | `elasticsearch` | `mongodb`; MariaDB is `mysql`), or `url`, or `host` / `socket` / `port` / `database`
-  (the default database, optional: a file or `-d` can pick any other the credentials can access) / `user`; `ssl` (`mode`, `ca`, `cert`, `key`), `read_only`, `prod` (production: every
+  (the default database, optional: a file or `-d` can pick any other the credentials can access) / `user`; `ssl` (`mode`, `ca`, `cert`, `key`), `read_only`, `protected` (production: every
   non-read statement needs confirmation in a terminal), `schema` (Postgres `search_path`), `init_sql`, `color`.
   `socket`: `true` connects through the local Unix socket found at connect time (Postgres: a folder with `.s.PGSQL.<port>` among `/tmp`,
   `/var/run/postgresql`, Homebrew's; MySQL: the usual `mysql.sock` / `mysqld.sock` files), or a path (Postgres: the folder, MySQL: the file); `host` is then ignored.
@@ -330,15 +330,15 @@ on stderr, so JSON on stdout stays clean.
 
 ## Safety
 
-- On a connection with `"prod": true` every statement that is not a plain read (DML, DDL, `SELECT … INTO`, `FOR UPDATE`, `SET`, `BEGIN`, `CALL`, …) needs confirmation; `SELECT` / `SHOW` / `DESCRIBE` / `EXPLAIN` run without it. Elsewhere a
+- On a connection with `"protected": true` every statement that is not a plain read (DML, DDL, `SELECT … INTO`, `FOR UPDATE`, `SET`, `BEGIN`, `CALL`, …) needs confirmation; `SELECT` / `SHOW` / `DESCRIBE` / `EXPLAIN` run without it. Elsewhere a
   statement needs it when it has `-- @confirm`, or, with the setting `run.confirm_destructive` = `always`,
   when it is `UPDATE` / `DELETE` without `WHERE`, `DROP`, `TRUNCATE` or `ALTER`.
 - Without a terminal the CLI never asks: it exits `4` (error code `confirmation_required`) before running
-  anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `prod` connection without a terminal: that is refused with `prod_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
-- On a `prod` connection a statement stops after `run.prod_statement_timeout_ms` (default 30 s; on MySQL
+  anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `protected` connection without a terminal: that is refused with `protected_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
+- On a `protected` connection a statement stops after `run.protected_statement_timeout_ms` (default 30 s; on MySQL
   only `SELECT`). A query that hits it is too heavy for production: narrow it (an indexed `WHERE`, a
   `LIMIT`), check it with `EXPLAIN`, don't retry it unchanged.
-- `siesta connections` shows the `prod` flag of every connection. For a prod connection prefer `--read-only`
+- `siesta connections` shows the `protected` flag of every connection. For a protected connection prefer `--read-only`
   and ask the user before every run.
 - `--read-only` and `"read_only": true` set a read-only session on the server, plus a client-side check by
   statement text: anything that writes (INSERT, UPDATE, DELETE, DDL, `SELECT … INTO`, `FOR UPDATE`,

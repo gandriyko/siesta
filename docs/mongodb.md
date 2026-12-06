@@ -58,7 +58,7 @@ db.orders.updateOne({ _id: 7 }, { $set: { status: 'paid' } })
 
 - Reading methods, `show` and reading commands (`ping`, `find`, `count`, `listCollections`, …) are reads. Everything else writes.
 - An `$out` or `$merge` stage makes an aggregation a write.
-- `prod` and `read_only` work as for SQL. `read_only` is checked only in Siesta.
+- `protected` and `read_only` work as for SQL. `read_only` is checked only in Siesta.
 - Cancel drops the command; MongoDB may still finish it.
 
 ## Schema

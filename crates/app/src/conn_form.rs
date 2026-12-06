@@ -118,7 +118,7 @@ pub(crate) struct ConnForm {
     pub driver: Option<Driver>,
     ssl: Option<SslMode>,
     read_only: bool,
-    prod: bool,
+    protected: bool,
     error: Option<String>,
     test: Test,
     running: Option<Running>,
@@ -257,7 +257,7 @@ impl ConnForm {
             driver: f.driver,
             ssl: f.ssl_mode,
             read_only: f.read_only,
-            prod: f.prod,
+            protected: f.protected,
             base: f.base,
             error: None,
             test: Test::Idle,
@@ -367,7 +367,7 @@ impl ConnForm {
             init_sql: v(&self.init_sql),
             color: self.color.clone(),
             read_only: self.read_only,
-            prod: self.prod,
+            protected: self.protected,
             has_password: self.has_password,
             base: with_ssh(&self.base, &v(&self.ssh), self.socket),
         }
@@ -691,7 +691,7 @@ impl Render for ConnForm {
             // `search_path` exists only in Postgres; MySQL's schema is the database.
             .when(self.driver.is_none_or(|d| d == Driver::Postgres), |f| f.child(field("Schema (search_path)", &self.schema)))
             .when(sql, |f| f.child(field("Init SQL", &self.init_sql)))
-            .child(h_flex().gap_4().child(flag("conn-ro", "Read only", self.read_only, |t, v| t.read_only = v, cx)).child(flag("conn-prod", "Production", self.prod, |t, v| t.prod = v, cx)))
+            .child(h_flex().gap_4().child(flag("conn-ro", "Read only", self.read_only, |t, v| t.read_only = v, cx)).child(flag("conn-protected", "Protected", self.protected, |t, v| t.protected = v, cx)))
             .child(div().text_xs().text_color(muted).child(location))
             .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
             .children(status)

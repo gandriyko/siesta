@@ -52,9 +52,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether a statement of this kind asks for confirmation on a `prod` connection: everything
+    /// Whether a statement of this kind asks for confirmation on a `protected` connection: everything
     /// that is not a plain read (`Other`: DML, DDL, `SELECT … INTO`, `FOR UPDATE`, SET, BEGIN, CALL…).
-    pub fn needs_prod_confirm(self) -> bool {
+    pub fn needs_protected_confirm(self) -> bool {
         self == Kind::Other
     }
 }
@@ -537,7 +537,7 @@ fn classify(words: &[(u32, &str)]) -> Kind {
     if locks || top.iter().any(|w| is(w, &["into"])) { Kind::Other } else { Kind::Query }
 }
 
-/// The statement (text as returned by `Statement::text`) needs a confirmation on production:
+/// The statement (text as returned by `Statement::text`) needs a confirmation on a protected connection:
 /// `DROP`, `TRUNCATE`, `ALTER`, and `UPDATE` / `DELETE` without a top-level `WHERE`.
 /// A token check, not a parser: comments, strings and quoted names are skipped, and a `WHERE`
 /// inside a subquery does not count.
@@ -895,9 +895,9 @@ mod tests {
     }
 
     #[test]
-    fn prod_confirm_only_for_non_reads() {
-        assert!(!Kind::Query.needs_prod_confirm() && !Kind::Read.needs_prod_confirm());
-        assert!(Kind::Other.needs_prod_confirm());
+    fn protected_confirm_only_for_non_reads() {
+        assert!(!Kind::Query.needs_protected_confirm() && !Kind::Read.needs_protected_confirm());
+        assert!(Kind::Other.needs_protected_confirm());
     }
 
     #[test]

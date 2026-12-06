@@ -2,7 +2,7 @@
 //! Each tool runs this binary's CLI command with `--output json` and returns what it printed,
 //! so tools behave exactly like the commands the skill documents.
 //! SQL never runs with `--yes` and stdin is closed: `read_only` connections refuse writes, and
-//! whatever needs confirmation (`prod`, `-- @confirm`, `run.confirm_destructive`) is refused too.
+//! whatever needs confirmation (`protected`, `-- @confirm`, `run.confirm_destructive`) is refused too.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-/// Set for the child commands: on a `prod` connection an agent only reads (`prod_refused` otherwise).
+/// Set for the child commands: on a `protected` connection an agent only reads (`protected_refused` otherwise).
 pub(crate) const AGENT_ENV: &str = "SIESTA_MCP";
 
 /// `tools/call` requests in progress: request id (JSON text) → child pid, once spawned.
@@ -106,7 +106,7 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
                 Elasticsearch connection `run_sql` takes Kibana console requests instead of SQL: a `METHOD /path` line, then a JSON body. \
                 On a MongoDB connection it takes mongosh calls: `db.<collection>.find({…}).sort({…})`, `aggregate([…])`, `updateOne(…)`, \
                 `db.runCommand({…})`, `show collections` (one call per statement; no variables or functions). `run_sql` can write, except on `read_only` \
-                and `prod` connections, where it only reads. Anything refused (exit 4) is for the user to run.",
+                and `protected` connections, where it only reads. Anything refused (exit 4) is for the user to run.",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
@@ -303,7 +303,7 @@ fn tools() -> Value {
                "annotations": {"readOnlyHint": read_only}})
     };
     json!([
-        tool("connections", "Every connection: name, driver, host, ssh (SSH tunnel), database, user, read_only, prod; secrets masked.", json!({}), &[], true),
+        tool("connections", "Every connection: name, driver, host, ssh (SSH tunnel), database, user, read_only, protected; secrets masked.", json!({}), &[], true),
         tool("test_connection", "Open a connection and report the server version.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",
@@ -320,7 +320,7 @@ fn tools() -> Value {
             requests in Kibana console format (`GET /index/_search` then a JSON body); search hits come back as rows (`_id` + `_source` fields), \
             other responses as one `response` JSON cell. On a MongoDB connection `sql` holds mongosh calls, one per line or `;` \
             (`db.orders.find({status: 'new'}).sort({at: -1})`, `db.orders.aggregate([…])`); documents come back as rows. Refused with exit 4 before anything runs: \
-            writes on a `read_only` connection (`read_only_refused`) or a `prod` one (`prod_refused`); statements that need confirmation (`-- @confirm`, \
+            writes on a `read_only` connection (`read_only_refused`) or a `protected` one (`protected_refused`); statements that need confirmation (`-- @confirm`, \
             destructive ones when `run.confirm_destructive` is `always`) — ask the user to run those.",
             json!({"sql": s("SQL text, Elasticsearch requests or MongoDB calls (by the connection's driver); one or several statements"), "file": s("A .sql / .es / .mongodb.js file to run instead of `sql`"),
                    "statements": json!({"type": "array", "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; none = all"}),

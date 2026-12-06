@@ -25,7 +25,7 @@ pub fn connection(driver: Driver) -> Connection {
         password_enc: None,
         ssl: Ssl::default(),
         read_only: false,
-        prod: false,
+        protected: false,
         schema: None,
         init_sql: None,
         color: None,
