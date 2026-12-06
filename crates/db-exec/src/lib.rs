@@ -10,6 +10,7 @@
 mod es;
 mod export;
 pub mod history;
+pub mod plan;
 mod mongo;
 mod schema;
 mod source;
