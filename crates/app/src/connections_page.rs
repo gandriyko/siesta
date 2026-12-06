@@ -34,6 +34,13 @@ pub(crate) struct ConnRow {
 }
 
 fn target_of(c: &Connection) -> String {
+    match &c.ssh {
+        Some(ssh) => format!("{} via {ssh}", direct_target(c)),
+        None => direct_target(c),
+    }
+}
+
+fn direct_target(c: &Connection) -> String {
     if c.url.is_some() {
         return db_conn::masked(c)["url"].as_str().unwrap_or_default().to_string();
     }
@@ -316,6 +323,9 @@ mod tests {
         let seen: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.prod, r.read_only, r.used, r.error.is_some(), r.password)).collect();
         assert_eq!(seen, [("a", false, false, false, false, true), ("b", true, true, true, false, true), ("broken", false, false, false, true, false)]);
         assert_eq!((rows[0].target.as_str(), rows[1].target.as_str()), ("postgres://u:***@h/d", "h:5432/d"));
+        c.connections.get_mut("b").unwrap().ssh = Some("deploy@bastion:2222".into());
+        assert_eq!(build_rows(&c, None, "")[1].target, "h:5432/d via deploy@bastion:2222");
+        c.connections.get_mut("b").unwrap().ssh = None;
         // The filter matches names, drivers and targets.
         assert_eq!(build_rows(&c, None, "BRO").iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["broken"]);
         assert_eq!(build_rows(&c, None, "postgres").len(), 2);

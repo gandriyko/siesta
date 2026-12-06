@@ -303,7 +303,7 @@ fn tools() -> Value {
                "annotations": {"readOnlyHint": read_only}})
     };
     json!([
-        tool("connections", "Every connection: name, driver, host, database, user, read_only, prod; secrets masked.", json!({}), &[], true),
+        tool("connections", "Every connection: name, driver, host, ssh (SSH tunnel), database, user, read_only, prod; secrets masked.", json!({}), &[], true),
         tool("test_connection", "Open a connection and report the server version.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",

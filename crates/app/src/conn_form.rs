@@ -8,6 +8,7 @@ use std::{
 };
 
 use db_conn::{ConnectionForm, Driver, SslMode};
+use serde_json::Value;
 use db_exec::{DbError, Session};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
@@ -86,7 +87,7 @@ pub(crate) struct ConnForm {
     target: Option<PathBuf>,
     /// The connection being edited (`None`: a new one).
     original: Option<String>,
-    /// Keys of the file the form does not show (kept on save).
+    /// Keys of the file the form does not show (kept on save); `ssh` is edited in its field and written back through this map.
     base: serde_json::Map<String, serde_json::Value>,
     /// The file holds an encrypted password (an empty password field keeps it).
     has_password: bool,
@@ -104,6 +105,8 @@ pub(crate) struct ConnForm {
     /// Re-detects the socket when the port changes.
     _port_sub: Subscription,
     pub port: Entity<InputState>,
+    /// The SSH server to tunnel through; disabled with a Unix socket.
+    ssh: Entity<InputState>,
     database: Entity<InputState>,
     user: Entity<InputState>,
     pub password: Entity<InputState>,
@@ -124,6 +127,22 @@ pub(crate) struct ConnForm {
     loading_dbs: Option<Running>,
     /// "Loading…" or why the list could not be read; muted under the field.
     db_note: Option<String>,
+}
+
+/// The `ssh` the file holds, shown in the SSH field.
+fn initial_ssh(base: &serde_json::Map<String, Value>) -> String {
+    base.get("ssh").and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+/// `base` with the SSH field's value: empty (or a Unix socket, which is local) removes the key.
+fn with_ssh(base: &serde_json::Map<String, Value>, text: &str, socket: bool) -> serde_json::Map<String, Value> {
+    let mut base = base.clone();
+    match text.trim() {
+        "" => base.remove("ssh"),
+        _ if socket => base.remove("ssh"),
+        t => base.insert("ssh".into(), t.into()),
+    };
+    base
 }
 
 impl ConnForm {
@@ -179,6 +198,7 @@ impl ConnForm {
             socket: f.socket,
             socket_path: input("", &f.socket_path, window, cx),
             port,
+            ssh: input("bastion or user@host:port", &initial_ssh(&f.base), window, cx),
             database: input("", &f.database, window, cx),
             user: input("", &f.user, window, cx),
             password,
@@ -300,15 +320,30 @@ impl ConnForm {
             read_only: self.read_only,
             prod: self.prod,
             has_password: self.has_password,
-            base: self.base.clone(),
+            base: with_ssh(&self.base, &v(&self.ssh), self.socket),
         }
+    }
+
+    /// `collect`, with the SSH field checked (Save and Test show the error like any other field).
+    fn collect_checked(&self, cx: &App) -> Result<ConnectionForm, String> {
+        let form = self.collect(cx);
+        if let Some(Value::String(s)) = form.base.get("ssh") {
+            db_conn::ssh_destination(s).map_err(|e| format!("SSH: {e}"))?;
+        }
+        Ok(form)
     }
 
     /// Writes the file with the encrypted password; on success the dialog closes and the file it was
     /// opened for picks the connection. If only the password could not be stored, the connection
     /// is saved, every file sees it, and the form stays open with the error.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = self.collect(cx);
+        let form = match self.collect_checked(cx) {
+            Ok(f) => f,
+            Err(e) => {
+                self.error = Some(e);
+                return cx.notify();
+            }
+        };
         let name = form.name.trim().to_string();
         let renamed = self.original.clone().filter(|o| *o != name);
         let password_error = match db_conn::save(&self.dir, &self.keys, &form, self.original.as_deref()) {
@@ -340,7 +375,7 @@ impl ConnForm {
 
     /// A throwaway session with the form's values; the result is shown in the form, nothing is saved.
     pub fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let conn = match self.collect(cx).to_connection(&self.dir, &self.keys, self.original.as_deref()) {
+        let conn = match self.collect_checked(cx).and_then(|f| f.to_connection(&self.dir, &self.keys, self.original.as_deref())) {
             Ok(c) => c,
             Err(e) => {
                 self.test = Test::Failed(e);
@@ -578,6 +613,9 @@ impl Render for ConnForm {
                     // A MySQL socket is a file: no port.
                     .when(!(self.socket && self.driver == Some(Driver::MySql)), |r| r.child(div().w(px(100.)).child(field("Port", &self.port)))),
             )
+            // A socket is local: nothing to tunnel.
+            .child(Self::field("SSH", muted, Input::new(&self.ssh).disabled(self.socket)))
+            .child(div().text_xs().text_color(muted).child("Through `ssh` with your keys and ssh-agent. Host and port are as the SSH server sees them."))
             .when(sql, |f| {
                 f.child(
                     Checkbox::new("conn-socket")
@@ -701,5 +739,40 @@ impl Siesta {
         self.connection_changed(window, cx);
         self.close_connection_sessions(name);
         self.conn_form = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it brings `gpui::test`, which shadows `#[test]`.
+    use super::{initial_ssh, with_ssh};
+
+    #[test]
+    fn ssh_field_round_trips_through_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
+        std::fs::create_dir_all(db_conn::connections_dir(d)).unwrap();
+        let file = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(db_conn::connections_dir(d).join("t.json")).unwrap()).unwrap() };
+        std::fs::write(db_conn::connections_dir(d).join("t.json"), r#"{"driver": "postgres", "host": "db", "ssh": "deploy@bastion:2222"}"#).unwrap();
+        // The file's value loads into the field and survives a save.
+        let mut f = db_conn::read_form(d, "t").unwrap();
+        assert_eq!(initial_ssh(&f.base), "deploy@bastion:2222");
+        f.base = with_ssh(&f.base, "deploy@bastion:2222", false);
+        db_conn::save(d, keys, &f, Some("t")).unwrap();
+        assert_eq!(file()["ssh"], "deploy@bastion:2222");
+        // An edit is trimmed and saved; Test sees it.
+        f.base = with_ssh(&f.base, " bastion ", false);
+        assert_eq!(f.to_connection(d, keys, Some("t")).unwrap().ssh.as_deref(), Some("bastion"));
+        db_conn::save(d, keys, &f, Some("t")).unwrap();
+        assert_eq!(file()["ssh"], "bastion");
+        // A Unix socket is local: no tunnel is written.
+        let g = db_conn::ConnectionForm { socket: true, base: with_ssh(&f.base, "bastion", true), ..f.clone() };
+        db_conn::save(d, keys, &g, Some("t")).unwrap();
+        assert!(file().get("ssh").is_none());
+        // Cleared: the key is gone.
+        f.base = with_ssh(&f.base, "  ", false);
+        db_conn::save(d, keys, &f, Some("t")).unwrap();
+        assert!(file().get("ssh").is_none());
+        assert_eq!(initial_ssh(&db_conn::read_form(d, "t").unwrap().base), "");
     }
 }

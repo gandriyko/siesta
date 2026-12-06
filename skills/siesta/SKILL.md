@@ -24,6 +24,9 @@ From an agent, use the CLI only; never launch the GUI.
   `~/.siesta/key`; `siesta connections set-password NAME`, done by the user). Never read or print the key. `siesta connections` shows connections
   with secrets masked and whether a password is set. A failed `test` / `databases` says in `hint` what to ask the user.
   `PG*` environment variables and `~/.pgpass` are not read.
+- A connection may go through an SSH tunnel: its `ssh` key (`[user@]host[:port]`, shown in `siesta connections`) makes
+  Siesta run the system `ssh`. It uses keys and ssh-agent only, never a password. An unknown host key is an error: the user
+  runs `ssh <host>` once. `host` and `port` of the connection are as the SSH server sees them.
 - Results are capped at 100 rows by default; check `rows_truncated`. Narrow the query
   (`WHERE`, `LIMIT`, `count(*)`, aggregates) instead of raising `--max-rows` for a big table.
 
