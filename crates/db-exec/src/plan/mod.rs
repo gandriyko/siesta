@@ -603,6 +603,37 @@ Nested Loop  (cost=0.00..10.00 rows=1 width=4) (actual time=0.1..1.0 rows=1 loop
         assert_eq!(p.nodes[0].label, "Result");
     }
 
+    #[test]
+    fn json_several_plans_and_triggers() {
+        let p = pg_json(
+            r#"[{"Plan": {"Node Type": "Result", "Total Cost": 0.01}, "Planning Time": 0.1},
+               {"Plan": {"Node Type": "ModifyTable", "Operation": "Delete", "Relation Name": "t", "Alias": "t", "Total Cost": 1.0},
+                "Triggers": [{"Trigger Name": "RI_ConstraintTrigger_c_1", "Constraint Name": "fk", "Relation": "u", "Time": 0.5, "Calls": 3},
+                             {"Trigger Name": "trg", "Relation": "t", "Time": 1.25, "Calls": 1}], "Execution Time": 2.0}]"#,
+        )
+        .unwrap();
+        let labels: Vec<&str> = p.nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["Result", "Delete on t"]);
+        assert_eq!(p.nodes[1].depth, 0);
+        assert_eq!(
+            p.summary,
+            ["Planning Time: 0.100 ms", "Trigger for constraint fk on u: time=0.500 calls=3", "Trigger trg on t: time=1.250 calls=1", "Execution Time: 2.000 ms"]
+        );
+    }
+
+    #[test]
+    fn odd_input_does_not_panic() {
+        let p = pg("EXPLAIN SELECT 1", "Seq Scan on \"таблица\" ü  (cost=0.00..1e999 rows=99999999999999999999999 width=99999999999999999999)").unwrap();
+        assert_eq!(p.nodes[0].label, "Seq Scan on \"таблица\" ü");
+        assert_eq!(p.nodes[0].total_cost, None);
+        let p = mysql("EXPLAIN ANALYZE SELECT 1", "-> Table scan on `таблица`  (cost=1 rows=2) (actual time=1..2 rows=3 loops=1e999)").unwrap();
+        assert_eq!(p.nodes[0].actual.unwrap().loops, 1.0);
+        for text in ["", "->", "-> ", "  ->", "\u{a0}-> x", "-> (cost=", "-> a (actual ", "-> a (cost=1 (actual time=.. rows= loops="] {
+            let _ = mysql("EXPLAIN ANALYZE SELECT 1", text);
+            let _ = pg("EXPLAIN SELECT 1", text);
+        }
+    }
+
     fn mysql(sql: &str, text: &str) -> Option<Plan> {
         parse(sql, Dialect::MySql, &outcome("EXPLAIN", &[text]))
     }

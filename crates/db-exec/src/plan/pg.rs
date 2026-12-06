@@ -200,12 +200,21 @@ fn json_node(p: &Map<String, Json>, depth: usize, parent: Option<usize>, nodes: 
     Some(())
 }
 
-/// Nodes and summary lines of `EXPLAIN (FORMAT JSON)`: an array with one `{ "Plan": … }` object.
+/// Nodes and summary lines of `EXPLAIN (FORMAT JSON)`: an array of `{ "Plan": … }` objects
+/// (several when rules rewrite the statement into more queries; each plan is a root).
 fn from_json(v: &Json) -> Option<(Vec<Node>, Vec<String>)> {
-    let top = v.as_array()?.first()?.as_object()?;
+    let tops = v.as_array()?;
     let mut nodes = Vec::new();
-    json_node(top.get("Plan")?.as_object()?, 0, None, &mut nodes)?;
     let mut summary = Vec::new();
+    for top in tops {
+        let top = top.as_object()?;
+        json_node(top.get("Plan")?.as_object()?, 0, None, &mut nodes)?;
+        json_summary(top, &mut summary);
+    }
+    (!nodes.is_empty()).then_some((nodes, summary))
+}
+
+fn json_summary(top: &Map<String, Json>, summary: &mut Vec<String>) {
     let ms = |k: &str| top.get(k).and_then(Json::as_f64).map(|t| format!("{k}: {t:.3} ms"));
     if let Some(Json::Object(s)) = top.get("Settings") {
         summary.push(format!("Settings: {}", s.iter().map(|(k, v)| format!("{k} = '{}'", show(v))).collect::<Vec<_>>().join(", ")));
@@ -217,14 +226,22 @@ fn from_json(v: &Json) -> Option<(Vec<Node>, Vec<String>)> {
     summary.extend(ms("Planning Time"));
     for t in top.get("Triggers").and_then(Json::as_array).into_iter().flatten() {
         let g = |k: &str| t.get(k).map_or(String::new(), show);
-        summary.push(format!("Trigger {} on {}: time={} calls={}", g("Trigger Name"), g("Relation"), g("Time"), g("Calls")));
+        // As the text format: constraint triggers are named by their constraint.
+        let mut line = match t.get("Constraint Name") {
+            Some(c) => format!("Trigger for constraint {}", show(c)),
+            None => format!("Trigger {}", g("Trigger Name")),
+        };
+        if t.get("Relation").is_some() {
+            line.push_str(&format!(" on {}", g("Relation")));
+        }
+        let time = t.get("Time").and_then(Json::as_f64).map_or_else(|| g("Time"), |t| format!("{t:.3}"));
+        summary.push(format!("{line}: time={time} calls={}", g("Calls")));
     }
     if let Some(Json::Object(j)) = top.get("JIT") {
         summary.push("JIT:".into());
         summary.extend(j.iter().map(|(k, v)| format!("  {k}: {}", show_object(v))));
     }
     summary.extend(ms("Execution Time"));
-    Some((nodes, summary))
 }
 
 /// Like [`show`], with objects as `key=value` pairs.
