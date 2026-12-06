@@ -661,7 +661,6 @@ impl Render for ConnForm {
         let testing = matches!(self.test, Test::Running);
         let status = self.status(cx);
         let editing = self.original.is_some();
-        let location = format!("Saved to {}; the password is kept only encrypted (key: {}).", db_conn::connections_dir(&self.dir).display(), db_conn::crypto::key_path(&self.keys).display());
         // Elasticsearch is HTTP: no socket, database, schema or init SQL; the password may be an API key.
         // MongoDB: no socket, schema or init SQL either, but databases.
         let es = self.driver == Some(Driver::Elastic);
@@ -711,7 +710,6 @@ impl Render for ConnForm {
             .child(field("Statement timeout (s)", &self.timeout))
             .child(div().text_xs().text_color(muted).child("Empty: from settings. 0: no limit."))
             .child(h_flex().gap_4().child(flag("conn-ro", "Read only", "Nobody writes: Siesta refuses every write, for people and agents alike, and the server session is read-only. For replicas and databases you only look at. Not a security boundary: use a read-only database user for that.", self.read_only, |t, v| t.read_only = v, cx)).child(flag("conn-protected", "Protected", "Writes need your confirmation, one by one; agents only read. Red colour and plate, statement time limited (60 s by default). For production databases you sometimes change on purpose. With Read only too, nobody writes.", self.protected, |t, v| t.protected = v, cx)))
-            .child(div().text_xs().text_color(muted).child(location))
             .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
             .children(status)
             .child(
