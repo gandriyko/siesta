@@ -2100,6 +2100,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn plan_tab_folds_and_renders(cx: &mut TestAppContext) {
+        use crate::results::Tab;
+        use db_exec::Value::Text;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        let lines = [
+            "Nested Loop  (cost=0.00..9.00 rows=1 width=4) (actual time=0.010..1.200 rows=500 loops=1)",
+            "  ->  Seq Scan on t  (cost=0.00..1.00 rows=1 width=4) (actual time=0.005..0.300 rows=1 loops=1)",
+            "        Filter: (id > 0)",
+            "  ->  Index Scan using u_pkey on u  (cost=0.00..8.00 rows=1 width=4) (actual time=0.001..0.002 rows=1 loops=500)",
+            "Planning Time: 0.100 ms",
+            "Execution Time: 1.300 ms",
+        ];
+        let rows = lines.iter().map(|l| vec![Text((*l).into())]).collect();
+        let mut d = done("EXPLAIN ANALYZE SELECT 1", &[("QUERY PLAN", "text")], rows, false);
+        let plan = db_exec::plan::parse(&d.text, sql_split::Dialect::Postgres, d.outcome().unwrap()).expect("plan");
+        assert!(plan.has_children(0));
+        d.plan = Some(std::sync::Arc::new(plan));
+        d.text = "SELECT 1".into();
+        let key = (a.clone(), "SELECT 1".to_string());
+        cx.update(|_, cx| {
+            app.update(cx, |this, _| {
+                this.store.put(key.clone(), d);
+                this.store.entries.get_mut(&key).unwrap().tab = Tab::Plan;
+            })
+        });
+        assert_eq!(shown_at(&app, &mut cx, 0).as_deref(), Some("SELECT 1"));
+        cx.run_until_parked();
+        let visible = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let this = app.read(cx);
+                let e = &this.store.entries[&key];
+                (e.plan_folded.clone(), e.done.as_ref().and_then(|d| d.plan.as_ref()).map_or(0, |p| p.visible(&e.plan_folded).len()))
+            })
+        };
+        cx.update(|_, cx| app.update(cx, |this, cx| this.toggle_plan_node(0, cx)));
+        cx.run_until_parked();
+        let (folded, n) = visible(&mut cx);
+        assert!(folded.contains(&0));
+        assert_eq!(n, 1);
+        cx.update(|_, cx| app.update(cx, |this, cx| this.fold_plan(false, cx)));
+        assert!(visible(&mut cx).0.is_empty());
+        cx.update(|_, cx| app.update(cx, |this, cx| this.fold_plan(true, cx)));
+        assert_eq!(visible(&mut cx).1, 1);
+        // A new result for the key resets the folds.
+        let (conn, stmt) = (
+            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, prod: false, schema: None, init_sql: None, color: None },
+            crate::runner::Stmt { text: "SELECT 1".into(), kind: sql_split::Kind::Query, page: Default::default(), range: None, fresh: true, bound: None },
+        );
+        let o = done("SELECT 1", &[("a", "int4")], vec![vec![db_exec::Value::Int(1)]], false).result.unwrap();
+        let report = crate::runner::Report { results: vec![Ok(o)], in_tx: false, live: true, skipped: false };
+        cx.update(|window, cx| app.update(cx, |this, cx| this.finish(a.clone(), "dev".into(), conn, vec![stmt], vec![key.clone()], report, window, cx)));
+        assert!(visible(&mut cx).0.is_empty());
+    }
+
+    #[gpui::test]
     fn result_follows_the_cursor(cx: &mut TestAppContext) {
         use db_exec::Value::Int;
         let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
