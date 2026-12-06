@@ -12,7 +12,7 @@
 | **Sidebar → DB** | The connection's schemas, tables, columns and indexes |
 | **Editor** | One tab per file; the statement under the cursor is highlighted, a ▶ next to its line runs it |
 | **Pickers (top right)** | The file's connection and database |
-| **Result panel** | The last result of each statement: Table, JSON, Raw, Messages, Query |
+| **Result panel** | The last result of each statement: Plan (EXPLAIN), Table, JSON, Raw, Messages, Query |
 
 Open tabs and cursors come back on the next launch.
 
@@ -35,6 +35,7 @@ Open tabs and cursors come back on the next launch.
 
 - **Paging, sorting and filters** run on the server, for any query. Filter syntax: `text` (contains), `=42`, `!=0`, `>10`, `<=2026-01-01`, `null`, `!null`, `a,b,c` (one of).
 - **Count all** counts the rows of the whole query.
+- **Plan** shows `EXPLAIN` output as a collapsible tree (Postgres text and `FORMAT JSON`, MySQL `FORMAT=TREE` / `EXPLAIN ANALYZE`): estimated and actual rows, time and loops, and each node's share of the time (or of the estimated cost without `ANALYZE`). The slowest node is highlighted. Other `EXPLAIN` output (MariaDB, `FORMAT=JSON` on MySQL / MariaDB) stays a table.
 - **JSON** shows the page as foldable JSON with a JSONPath filter (`$[*].user.address.city`).
 - **Raw** shows the server's own JSON (Elasticsearch and MongoDB only).
 - **Cell values:** JSON / JSONB is shown as JSON, with a preview on hover; a double click opens the value with search.
