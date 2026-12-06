@@ -145,6 +145,14 @@ fn with_ssh(base: &serde_json::Map<String, Value>, text: &str, socket: bool) -> 
     base
 }
 
+/// The shape of the `ssh` value. A `${env:}` value is resolved (and checked) when the connection is opened or tested.
+fn check_ssh(base: &serde_json::Map<String, Value>) -> Result<(), String> {
+    match base.get("ssh") {
+        Some(Value::String(s)) if !s.contains("${") => db_conn::ssh_destination(s).map(drop).map_err(|e| format!("SSH: {e}")),
+        _ => Ok(()),
+    }
+}
+
 impl ConnForm {
     #[allow(clippy::too_many_arguments)]
     fn new(app: WeakEntity<Siesta>, dir: PathBuf, keys: PathBuf, target: Option<PathBuf>, original: Option<String>, f: ConnectionForm, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -327,9 +335,7 @@ impl ConnForm {
     /// `collect`, with the SSH field checked (Save and Test show the error like any other field).
     fn collect_checked(&self, cx: &App) -> Result<ConnectionForm, String> {
         let form = self.collect(cx);
-        if let Some(Value::String(s)) = form.base.get("ssh") {
-            db_conn::ssh_destination(s).map_err(|e| format!("SSH: {e}"))?;
-        }
+        check_ssh(&form.base)?;
         Ok(form)
     }
 
@@ -745,7 +751,16 @@ impl Siesta {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it brings `gpui::test`, which shadows `#[test]`.
-    use super::{initial_ssh, with_ssh};
+    use super::{check_ssh, initial_ssh, with_ssh};
+
+    #[test]
+    fn ssh_field_is_checked_but_env_values_pass() {
+        let base = |t: &str| with_ssh(&Default::default(), t, false);
+        assert!(check_ssh(&base("")).is_ok() && check_ssh(&base("deploy@bastion:2222")).is_ok() && check_ssh(&base("${env:BASTION}")).is_ok());
+        assert!(check_ssh(&base("-oProxyCommand=x")).unwrap_err().starts_with("SSH: "));
+        // A socket drops the value, so it is not checked.
+        assert!(check_ssh(&with_ssh(&Default::default(), "-bad", true)).is_ok());
+    }
 
     #[test]
     fn ssh_field_round_trips_through_the_file() {
