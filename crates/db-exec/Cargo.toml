@@ -15,7 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: Elasticsearch documents keep their field order as columns.
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["time", "sync", "macros"] }
+tokio = { version = "1", features = ["time", "sync", "macros", "process", "net", "io-util", "rt"] }
 # Elasticsearch over HTTP, the same client as Respite's.
 reqwest = "0.13"
 # MongoDB: the official driver (commands, cursors, SRV / TLS / auth from the URI); bson's extended JSON bridges the parsed mongosh literals.

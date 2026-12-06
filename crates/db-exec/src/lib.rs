@@ -14,6 +14,9 @@ pub mod plan;
 mod mongo;
 mod schema;
 mod source;
+// Used by the session wiring (next step); standalone until then.
+#[allow(dead_code)]
+mod tunnel;
 mod value;
 mod wrap;
 
