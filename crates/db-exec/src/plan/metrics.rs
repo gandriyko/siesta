@@ -22,16 +22,21 @@ fn token<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// A finite number: `inf` / `NaN` parse in Rust but would poison the weights.
+fn finite(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 fn number(s: &str, key: &str) -> Option<f64> {
-    token(s, key)?.parse().ok()
+    finite(token(s, key)?)
 }
 
 /// `a..b` or a single `b` (then `a` is `None`).
 fn range(s: &str, key: &str) -> Option<(Option<f64>, f64)> {
     let t = token(s, key)?;
     match t.split_once("..") {
-        Some((a, b)) => Some((a.parse().ok(), b.parse().ok()?)),
-        None => Some((None, t.parse().ok()?)),
+        Some((a, b)) => Some((finite(a), finite(b)?)),
+        None => Some((None, finite(t)?)),
     }
 }
 
@@ -66,10 +71,27 @@ pub(super) fn split_header(line: &str) -> (String, Metrics) {
     (label.trim_end().to_string(), m)
 }
 
-/// The relation of a label: after ` on `, up to ` using ` / ` (` / the end.
+/// The relation of a label: the first name after the first ` on ` outside double quotes
+/// (`public.orders` of `Seq Scan on public.orders o`), without its alias.
 pub(super) fn relation(label: &str) -> Option<String> {
-    let rest = &label[label.find(" on ")? + 4..];
-    let end = [" using ", " ("].iter().filter_map(|m| rest.find(m)).min().unwrap_or(rest.len());
-    let rel = rest[..end].trim();
+    let mut quoted = false;
+    let mut start = None;
+    for (i, c) in label.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if !quoted && label[i..].starts_with(" on ") {
+            start = Some(i + 4);
+            break;
+        }
+    }
+    let rest = label[start?..].trim_start();
+    let mut quoted = false;
+    let end = rest.char_indices().find(|&(_, c)| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        !quoted && c.is_whitespace()
+    });
+    let rel = &rest[..end.map_or(rest.len(), |(i, _)| i)];
     (!rel.is_empty()).then(|| rel.to_string())
 }

@@ -28,7 +28,7 @@ fn is_summary_start(line: &str) -> bool {
 /// A line that names the sub-plan the next node belongs to.
 fn is_group(trimmed: &str) -> bool {
     let word = |p: &str| trimmed.strip_prefix(p).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
-    !trimmed.contains("(cost=") && (word("InitPlan ") || word("SubPlan ") || trimmed.strip_prefix("CTE ").is_some_and(|r| !r.is_empty() && !r.contains(char::is_whitespace)))
+    !trimmed.contains("(cost=") && (word("InitPlan ") || word("SubPlan ") || trimmed.strip_prefix("CTE ").is_some_and(|r| !r.is_empty() && (r.starts_with('"') && r.ends_with('"') || !r.contains(char::is_whitespace))))
 }
 
 fn from_text(text: &str) -> Option<(Vec<Node>, Vec<String>)> {

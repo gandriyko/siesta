@@ -43,7 +43,7 @@ pub struct Node {
     pub group: Option<String>,
     /// `Index Scan using t_pkey on t`.
     pub label: String,
-    /// After ` on ` in the label, up to ` using ` / ` (` / the end (`public.orders o`).
+    /// The name after ` on ` in the label, without the alias (`public.orders`).
     pub relation: Option<String>,
     pub startup_cost: Option<f64>,
     pub total_cost: Option<f64>,
@@ -140,6 +140,7 @@ fn finish(mut nodes: Vec<Node>, summary: Vec<String>) -> Plan {
             Basis::Cost => n.total_cost.unwrap_or(0.0),
             Basis::None => 0.0,
         })
+        .map(|w| if w.is_finite() { w } else { 0.0 })
         .collect();
     let mut children = vec![0.0; nodes.len()];
     for (i, n) in nodes.iter().enumerate() {
@@ -410,7 +411,7 @@ Hash Join
         assert_eq!(p.slowest, None);
         assert!(p.nodes.iter().all(|n| n.self_weight == 0.0 && n.share == 0.0 && n.total_cost.is_none()));
         assert_eq!(p.nodes.len(), 4);
-        assert_eq!(p.nodes[1].relation.as_deref(), Some("public.orders o"));
+        assert_eq!(p.nodes[1].relation.as_deref(), Some("public.orders"));
     }
 
     #[test]
@@ -424,11 +425,50 @@ Nested Loop  (cost=0.00..10.00 rows=1 width=4)
   ->  Hash Join  (cost=0.15..8.17 rows=1 width=4)",
         )
         .unwrap();
-        assert_eq!(p.nodes[1].relation.as_deref(), Some("public.orders o"));
+        assert_eq!(p.nodes[1].relation.as_deref(), Some("public.orders"));
         assert_eq!(p.nodes[2].relation.as_deref(), Some("t"));
         assert_eq!(p.nodes[2].label, "Index Scan using t_pkey on t");
         assert_eq!(p.nodes[3].relation, None);
         assert_eq!(p.nodes[0].relation, None);
+        for (label, want) in [
+            ("Index Scan using idx on t x", Some("t")),
+            ("Index Scan using \"idx on x\" on \"my table\" x", Some("\"my table\"")),
+            ("Seq Scan on public.\"a b\" t_1", Some("public.\"a b\"")),
+            ("Function Scan on generate_series g", Some("generate_series")),
+            ("Hash Join", None),
+        ] {
+            assert_eq!(metrics::relation(label).as_deref(), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn non_finite_numbers_are_ignored() {
+        let p = pg(
+            "EXPLAIN ANALYZE SELECT 1",
+            "\
+Nested Loop  (cost=0.00..inf rows=1 width=4) (actual time=0.1..1e308 rows=1 loops=1e308)
+  ->  Seq Scan on a  (cost=0.00..1.00 rows=NaN width=4) (actual time=0.1..0.2 rows=1 loops=1)",
+        )
+        .unwrap();
+        assert!(p.nodes.iter().all(|n| n.self_weight.is_finite() && n.share.is_finite()));
+        assert_eq!(p.nodes[0].total_cost, None);
+    }
+
+    #[test]
+    fn quoted_cte_group_and_indented_root_detail() {
+        let p = pg(
+            "EXPLAIN SELECT 1",
+            "\
+Nested Loop  (cost=0.00..10.00 rows=1 width=4)
+  Filter: (a > 1)
+  CTE \"my cte\"
+    ->  Seq Scan on o  (cost=0.00..1.00 rows=1 width=4)
+Settings: work_mem = '1MB'",
+        )
+        .unwrap();
+        assert_eq!(p.nodes[0].details, ["Filter: (a > 1)"]);
+        assert_eq!(p.nodes[1].group.as_deref(), Some("CTE \"my cte\""));
+        assert_eq!(p.summary, ["Settings: work_mem = '1MB'"]);
     }
 
     #[test]
