@@ -1,7 +1,8 @@
 //! `EXPLAIN` output as a tree of nodes with metrics, parsed from the rows the server returned.
-//! No GUI dependency. Postgres text and JSON are parsed here; MySQL formats plug into [`parse`].
+//! No GUI dependency. Postgres text and JSON are parsed here; MySQL's tree format is in `mysql`.
 
 mod metrics;
+mod mysql;
 mod pg;
 
 use std::collections::HashSet;
@@ -176,7 +177,7 @@ pub fn parse(text: &str, dialect: Dialect, o: &Outcome) -> Option<Plan> {
     }
     let (nodes, summary) = match dialect {
         Dialect::Postgres => pg::parse(o)?,
-        // ponytail: T4 plugs `mysql::parse(o)` in here.
+        Dialect::MySql => mysql::parse(o)?,
         _ => return None,
     };
     Some(finish(nodes, summary))
@@ -602,6 +603,88 @@ Nested Loop  (cost=0.00..10.00 rows=1 width=4) (actual time=0.1..1.0 rows=1 loop
         assert_eq!(p.nodes[0].label, "Result");
     }
 
+    fn mysql(sql: &str, text: &str) -> Option<Plan> {
+        parse(sql, Dialect::MySql, &outcome("EXPLAIN", &[text]))
+    }
+
+    const MYSQL_ANALYZE: &str = "\
+-> Nested loop inner join  (cost=4.70 rows=6) (actual time=0.064..0.087 rows=6 loops=1)
+    -> Filter: (t1.a is not null)  (cost=0.65 rows=3) (actual time=0.031..0.037 rows=3 loops=1)
+        -> Table scan on t1  (cost=0.65 rows=3) (actual time=0.029..0.034 rows=3 loops=1)
+    -> Index lookup on t2 using idx_a (a=t1.a)  (cost=1.08 rows=2) (actual time=0.013..0.015 rows=2 loops=3)
+";
+
+    #[test]
+    fn mysql_explain_analyze() {
+        let p = mysql("EXPLAIN ANALYZE SELECT 1", MYSQL_ANALYZE).unwrap();
+        let labels: Vec<&str> = p.nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["Nested loop inner join", "Filter: (t1.a is not null)", "Table scan on t1", "Index lookup on t2 using idx_a (a=t1.a)"]);
+        let depths: Vec<usize> = p.nodes.iter().map(|n| n.depth).collect();
+        assert_eq!(depths, [0, 1, 2, 1]);
+        let parents: Vec<Option<usize>> = p.nodes.iter().map(|n| n.parent).collect();
+        assert_eq!(parents, [None, Some(0), Some(1), Some(0)]);
+        assert_eq!(p.nodes[3].relation.as_deref(), Some("t2"));
+        assert_eq!(p.nodes[2].relation.as_deref(), Some("t1"));
+        assert_eq!((p.nodes[0].startup_cost, p.nodes[0].total_cost, p.nodes[0].est_rows), (None, Some(4.70), Some(6.0)));
+        assert_eq!(p.nodes[3].actual, Some(Actual { time_ms: Some((0.013, 0.015)), rows: 2.0, loops: 3.0 }));
+        assert_eq!(p.basis, Basis::Time);
+        assert!(p.summary.is_empty() && p.planning_ms.is_none() && p.execution_ms.is_none());
+        // Own time: join 0.087 - 0.037 - 0.045 = 0.005, filter 0.003, scan 0.034, lookup 0.045.
+        assert_eq!(p.slowest, Some(3));
+        assert!((p.nodes[3].self_weight - 0.045).abs() < 1e-9);
+        assert!((p.nodes.iter().map(|n| n.share).sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mysql_tree_without_analyze_weighs_by_cost() {
+        let p = mysql(
+            "EXPLAIN FORMAT=TREE SELECT 1",
+            "-> Nested loop inner join  (cost=4.70 rows=6)\n    -> Table scan on t1  (cost=0.65 rows=3)\n    -> Index lookup on t2 using idx_a (a=t1.a)  (cost=1.08 rows=1e+6)",
+        )
+        .unwrap();
+        assert_eq!(p.basis, Basis::Cost);
+        assert!(p.nodes.iter().all(|n| n.actual.is_none()));
+        assert_eq!(p.nodes[2].est_rows, Some(1e6));
+        assert_eq!(p.nodes[2].label, "Index lookup on t2 using idx_a (a=t1.a)");
+        assert_eq!(p.slowest, Some(0));
+    }
+
+    #[test]
+    fn mysql_lines_without_metrics_and_details() {
+        let p = mysql(
+            "EXPLAIN ANALYZE SELECT 1",
+            "\
+-> Filter: (t.a > (select #2))  (cost=0.35 rows=1) (actual time=0.5..0.6 rows=1 loops=1)
+    -> Table scan on t  (cost=0.35 rows=1) (actual time=0.1..0.2 rows=1 loops=1)
+    -> Select #2 (subquery in condition; run only once)
+        -> Aggregate: max(u.b)  (cost=0.45 rows=1) (actual time=0.2..0.2 rows=1 loops=1)
+Extra line",
+        )
+        .unwrap();
+        assert_eq!(p.nodes[2].label, "Select #2 (subquery in condition; run only once)");
+        assert_eq!(p.nodes[2].total_cost, None);
+        assert!(p.nodes[2].actual.is_none());
+        assert_eq!(p.nodes[3].parent, Some(2));
+        assert_eq!(p.nodes[3].details, ["Extra line"]);
+        let never = mysql("EXPLAIN ANALYZE SELECT 1", "-> Table scan on t  (cost=0.35 rows=1) (never executed)").unwrap();
+        assert!(never.nodes[0].never_executed);
+    }
+
+    #[test]
+    fn mysql_unreadable_outputs() {
+        // MariaDB table output, FORMAT=JSON, a Postgres dialect plan, a JSON cell.
+        assert!(mysql("EXPLAIN SELECT 1", "1").is_none());
+        assert!(mysql("EXPLAIN FORMAT=JSON SELECT 1", "{\"query_block\": {\"select_id\": 1}}").is_none());
+        assert!(mysql("EXPLAIN SELECT 1", "Seq Scan on t  (cost=0.00..1.00 rows=1 width=4)").is_none());
+        let mut o = outcome("EXPLAIN", &["-> Table scan on t"]);
+        o.rows[0][0] = Value::Json(serde_json::json!({"query_block": 1}));
+        assert!(parse("EXPLAIN FORMAT=JSON SELECT 1", Dialect::MySql, &o).is_none());
+        // Two columns (MariaDB `EXPLAIN` table).
+        let mut o = outcome("id", &["1"]);
+        o.columns.push(Column { name: "select_type".into(), type_name: "text".into() });
+        assert!(parse("EXPLAIN SELECT 1", Dialect::MySql, &o).is_none());
+    }
+
     #[test]
     fn not_a_readable_plan() {
         let text = HASH_JOIN.lines().collect::<Vec<_>>();
@@ -633,8 +716,7 @@ Nested Loop  (cost=0.00..10.00 rows=1 width=4) (actual time=0.1..1.0 rows=1 loop
         assert!(parse("EXPLAIN (FORMAT XML) SELECT 1", Dialect::Postgres, &xml).is_none());
         let json = outcome("QUERY PLAN", &["[", "  {", "    \"Plan\": {}", "  }", "]"]);
         assert!(parse("EXPLAIN (FORMAT JSON) SELECT 1", Dialect::Postgres, &json).is_none());
-        // Dialects without a parser yet.
-        assert!(parse("EXPLAIN SELECT 1", Dialect::MySql, &outcome("EXPLAIN", &["-> Table scan on t"])).is_none());
+        // Dialects without a parser.
         assert!(parse("EXPLAIN SELECT 1", Dialect::Elastic, &ok()).is_none());
     }
 }
