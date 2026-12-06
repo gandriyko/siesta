@@ -720,7 +720,7 @@ impl Render for ConnForm {
             )
             .when(!es, |f| f.child(Self::field("Database", muted, database)).children(db_note))
             .child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))))
-            .child(h_flex().gap_2().items_end().child(div().flex_1().child(Self::field("Color", muted, color))).child(div().flex_1().pb_1().child(flags)));
+            .child(h_flex().gap_2().items_end().child(div().flex_1().child(Self::field("Color", muted, color))).child(div().flex_1().pb(px(7.)).child(flags)));
         let advanced = v_flex()
             .gap_2()
             // A socket is local: nothing to tunnel.
