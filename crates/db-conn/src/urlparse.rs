@@ -14,12 +14,16 @@ pub struct ParsedUrl {
     pub port: Option<u16>,
     pub database: String,
     pub ssl_mode: Option<SslMode>,
+    /// `mongodb+srv://`: `host` is the DNS name the servers are looked up under.
+    pub srv: bool,
+    /// MongoDB: the query string as written (`appName=x&directConnection=true`), applied by the driver.
+    pub options: String,
     /// Names of the query parameters that were not used.
     pub ignored: Vec<String>,
 }
 
 /// [`parse_url`]'s answer for a MongoDB URL the fields can't hold.
-pub const MONGO_URL_KEPT: &str = "mongodb+srv, several hosts or options: kept as the URL (its password goes to the password field)";
+pub const MONGO_URL_KEPT: &str = "Several hosts: kept as the URL (its password goes to the password field)";
 
 /// The decoded password of a URL's user info (`user:pw@`).
 pub fn url_password(url: &str) -> Option<String> {
@@ -59,10 +63,11 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
             _ => None,
         })
         .ok_or("Unsupported scheme")?;
-    // The fields hold one host, a port and a database; anything more stays in the url.
-    if driver == Driver::Mongo && (scheme != "mongodb" || rest.contains('?') || rest.split('/').next().unwrap_or("").contains(',')) {
+    // The fields hold one host; several stay in the url.
+    if driver == Driver::Mongo && (!matches!(scheme, "mongodb" | "mongodb+srv") || rest.split(['/', '?']).next().unwrap_or("").contains(',')) {
         return Err(MONGO_URL_KEPT.into());
     }
+    let srv = scheme == "mongodb+srv";
     if driver == Driver::Elastic {
         // `https://` is TLS with the certificate checked; the path (a proxy prefix) is not supported.
         let mut p = parse_url(&format!("postgres://{rest}"))?;
@@ -83,8 +88,12 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
         None => hostport.split_once(':').unwrap_or((hostport, "")),
     };
     let port = if port.is_empty() { None } else { Some(port.parse::<u16>().map_err(|_| "Invalid port")?) };
+    if srv && port.is_some() {
+        return Err("mongodb+srv takes no port (it comes from DNS)".into());
+    }
     let mut p = ParsedUrl {
         driver: Some(driver),
+        srv,
         user: decode(user),
         password: decode(password),
         host: decode(host),
@@ -92,6 +101,10 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
         database: decode(path.strip_prefix('/').unwrap_or_default()),
         ..Default::default()
     };
+    if driver == Driver::Mongo {
+        p.options = query.to_string();
+        return if p.host.is_empty() { Err("Missing host".into()) } else { Ok(p) };
+    }
     for (k, v) in query.split('&').filter(|s| !s.is_empty()).map(|s| s.split_once('=').unwrap_or((s, ""))) {
         let v = decode(v);
         // A Unix socket: libpq's `?host=/dir`, MySQL's `?socket=/file`.
@@ -174,7 +187,14 @@ mod tests {
             assert_eq!(ok(url), own(want), "{url}");
         }
         assert_eq!(ok("mongodb://u:p@m:27018/shop"), own((Some(Mongo), "u", "p", "m", Some(27018), "shop", None, none.clone())));
-        for url in ["mongodb+srv://u:p@c.example.net/shop", "mongodb://m/shop?authSource=admin", "mongodb://a:1,b:2/shop"] {
+        let p = parse_url("mongodb+srv://u:p@c.example.net/shop").unwrap();
+        assert_eq!((p.srv, p.host.as_str(), p.port, p.user.as_str(), p.database.as_str()), (true, "c.example.net", None, "u", "shop"));
+        assert!(!parse_url("mongodb://m/shop").unwrap().srv);
+        assert!(parse_url("mongodb+srv://c.example.net:27017/shop").unwrap_err().contains("no port"));
+        let p = parse_url("mongodb+srv://c.example.net/?retryWrites=true&appName=x").unwrap();
+        assert_eq!((p.srv, p.database.as_str(), p.options.as_str()), (true, "", "retryWrites=true&appName=x"));
+        assert_eq!(parse_url("mongodb://m?directConnection=true").unwrap().options, "directConnection=true");
+        for url in ["mongodb://a:1,b:2/shop", "mongodb://a,b?replicaSet=rs"] {
             assert_eq!(parse_url(url), Err(MONGO_URL_KEPT.into()), "{url}");
         }
         for (url, err) in [("ftp://h/db", "Unsupported scheme"), ("h/db", "Unsupported scheme"), ("postgres://", "Missing host"), ("postgres://u:p@/db", "Missing host"), ("postgres://h:x/db", "Invalid port")] {

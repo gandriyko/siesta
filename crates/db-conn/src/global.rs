@@ -22,6 +22,10 @@ pub struct ConnectionForm {
     pub socket: bool,
     pub socket_path: String,
     pub port: String,
+    /// MongoDB over `mongodb+srv://`: `host` is the DNS name, there is no port.
+    pub srv: bool,
+    /// MongoDB URL options (`appName=x&directConnection=true`), saved as the query of `url`.
+    pub options: String,
     pub database: String,
     pub user: String,
     /// A new password to store (encrypted); empty keeps the stored one.
@@ -73,12 +77,36 @@ impl ConnectionForm {
         };
         let driver = self.driver.ok_or("driver is required")?;
         m.insert("driver".into(), driver.name().into());
-        // A MongoDB url the fields can't hold (SRV, several hosts, options) is kept, without its
-        // password (the form moves it to the password field); the URL field owns it.
+        // A MongoDB url with several hosts is kept, without its password (the form moves it to the
+        // password field); the URL field owns it. SRV or options go into a url built from the fields.
         if driver == Driver::Mongo {
             m.remove("url");
-            if !self.url.trim().is_empty() && parse_url(&self.url).is_err() {
+            let kept = !self.url.trim().is_empty() && parse_url(&self.url).is_err();
+            if kept {
                 m.insert("url".into(), without_password(self.url.trim()).into());
+            }
+            if self.srv {
+                // The port comes from DNS; one set here would replace the looked-up servers.
+                m.remove("port");
+            }
+            let options = self.options.trim().trim_start_matches('?');
+            if !kept && (self.srv || !options.is_empty()) {
+                let host = match self.host.trim() {
+                    "" if !self.srv => "localhost",
+                    h => h,
+                };
+                if host.is_empty() || host.contains(['/', '?', '@', ',']) || (self.srv && host.contains(':')) {
+                    return Err(if self.srv { "mongodb+srv needs one host name, without a port" } else { "MongoDB needs one host" }.into());
+                }
+                let mut url = format!("mongodb{}://{host}", if self.srv { "+srv" } else { "" });
+                if let Some(port) = m.remove("port") {
+                    url = format!("{url}:{port}");
+                }
+                if !options.is_empty() {
+                    url = format!("{url}/?{options}");
+                }
+                m.remove("host");
+                m.insert("url".into(), url.into());
             }
         }
         m.remove("prod");
@@ -210,7 +238,10 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
     // A kept MongoDB url shows in the URL field; a password written in it moves to the password field.
     let kept = (driver == Some(Driver::Mongo) && base.contains_key("url")).then(|| s("url"));
     let p = crate::ParsedUrl { password: kept.as_deref().and_then(crate::url_password).unwrap_or(p.password), ..p };
+    let srv = driver == Some(Driver::Mongo) && (p.srv || kept.as_deref().is_some_and(|u| u.starts_with("mongodb+srv://")));
     Some(ConnectionForm {
+        srv,
+        options: p.options.clone(),
         name: name.into(),
         driver,
         url: kept.unwrap_or_default(),
@@ -394,14 +425,14 @@ mod tests {
     fn mongo_url_the_fields_cant_hold_is_kept_without_its_password() {
         let tmp = tempfile::tempdir().unwrap();
         let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
-        let srv = "mongodb+srv://app:p%40ss@cluster0.example.net/shop?retryWrites=true";
-        let f = ConnectionForm { name: "m".into(), driver: Some(Driver::Mongo), url: srv.into(), password: "p@ss".into(), ..Default::default() };
+        let rs = "mongodb://app:p%40ss@a:27017,b:27017/shop?replicaSet=rs";
+        let f = ConnectionForm { name: "m".into(), driver: Some(Driver::Mongo), url: rs.into(), password: "p@ss".into(), ..Default::default() };
         save(d, keys, &f, None).unwrap();
-        assert_eq!(json(d, "m")["url"], "mongodb+srv://app@cluster0.example.net/shop?retryWrites=true");
+        assert_eq!(json(d, "m")["url"], "mongodb://app@a:27017,b:27017/shop?replicaSet=rs");
         let r = read_form(d, "m").unwrap();
-        assert_eq!((r.driver, r.url.as_str()), (Some(Driver::Mongo), "mongodb+srv://app@cluster0.example.net/shop?retryWrites=true"));
+        assert_eq!((r.driver, r.url.as_str()), (Some(Driver::Mongo), "mongodb://app@a:27017,b:27017/shop?replicaSet=rs"));
         // A hand-written url with a password: the form shows it in the password field, saving encrypts it.
-        fs::write(path_of(d, "hand"), format!(r#"{{"url": "{srv}"}}"#)).unwrap();
+        fs::write(path_of(d, "hand"), format!(r#"{{"url": "{rs}"}}"#)).unwrap();
         let r = read_form(d, "hand").unwrap();
         assert_eq!(r.password, "p@ss");
         save(d, keys, &r, Some("hand")).unwrap();
@@ -423,6 +454,44 @@ mod tests {
         save(d, keys, &f, Some("t")).unwrap();
         assert_eq!(json(d, "t")["ssh"], "deploy@bastion:2222");
         assert_eq!(crate::Connections::load(d).connections["t"].ssh.as_deref(), Some("deploy@bastion:2222"));
+    }
+
+    #[test]
+    fn mongo_srv_is_a_host_without_a_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
+        let f = ConnectionForm { name: "s".into(), driver: Some(Driver::Mongo), srv: true, host: "cluster0.example.net".into(), port: "27017".into(), user: "app".into(), database: "shop".into(), ..Default::default() };
+        save(d, keys, &f, None).unwrap();
+        let j = json(d, "s");
+        assert_eq!((j["url"].as_str(), j.get("host"), j.get("port"), j["user"].as_str()), (Some("mongodb+srv://cluster0.example.net"), None, None, Some("app")));
+        let r = read_form(d, "s").unwrap();
+        assert_eq!((r.srv, r.host.as_str(), r.port.as_str(), r.url.as_str(), r.database.as_str()), (true, "cluster0.example.net", "", "", "shop"));
+        assert!(save(d, keys, &ConnectionForm { host: "a:27017".into(), ..r.clone() }, Some("s")).is_err());
+        // A hand-written SRV url without options splits into the fields.
+        fs::write(path_of(d, "hand"), r#"{"url": "mongodb+srv://app@cluster0.example.net/shop"}"#).unwrap();
+        let r = read_form(d, "hand").unwrap();
+        assert_eq!((r.srv, r.host.as_str(), r.user.as_str(), r.database.as_str(), r.url.as_str()), (true, "cluster0.example.net", "app", "shop", ""));
+    }
+
+    #[test]
+    fn mongo_options_are_the_query_of_the_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, keys) = (&tmp.path().join("config"), &tmp.path().join("data"));
+        let f = ConnectionForm { name: "o".into(), driver: Some(Driver::Mongo), host: "h".into(), port: "27018".into(), options: "?appName=x&directConnection=true".into(), ..Default::default() };
+        save(d, keys, &f, None).unwrap();
+        let j = json(d, "o");
+        assert_eq!((j["url"].as_str(), j.get("host"), j.get("port")), (Some("mongodb://h:27018/?appName=x&directConnection=true"), None, None));
+        let r = read_form(d, "o").unwrap();
+        assert_eq!((r.host.as_str(), r.port.as_str(), r.options.as_str(), r.url.as_str()), ("h", "27018", "appName=x&directConnection=true", ""));
+        // No host: localhost. SRV with options.
+        save(d, keys, &ConnectionForm { host: String::new(), port: String::new(), ..r.clone() }, Some("o")).unwrap();
+        assert_eq!(json(d, "o")["url"], "mongodb://localhost/?appName=x&directConnection=true");
+        save(d, keys, &ConnectionForm { host: "c.example.net".into(), srv: true, options: "retryWrites=true".into(), ..r.clone() }, Some("o")).unwrap();
+        assert_eq!(json(d, "o")["url"], "mongodb+srv://c.example.net/?retryWrites=true");
+        // Options cleared: back to plain host / port keys.
+        save(d, keys, &ConnectionForm { options: String::new(), ..r }, Some("o")).unwrap();
+        let j = json(d, "o");
+        assert_eq!((j.get("url"), j["host"].as_str(), j["port"].as_u64()), (None, Some("h"), Some(27018)));
     }
 
     #[test]

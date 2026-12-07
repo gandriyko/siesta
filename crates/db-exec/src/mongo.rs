@@ -75,7 +75,7 @@ async fn options(c: &Connection, tunnel: Option<u16>) -> Result<ClientOptions, D
             }
         });
     }
-    o.app_name = Some("siesta".into());
+    o.app_name.get_or_insert_with(|| "siesta".into());
     if let Some(local) = tunnel {
         route(&mut o, local)?;
     }

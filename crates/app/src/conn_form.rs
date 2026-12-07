@@ -43,9 +43,10 @@ fn driver_hints(d: Driver) -> [String; 4] {
         Driver::Postgres => ["postgres://user:password@host:5432/db (fills the fields below)".into(), "localhost".into(), format!("{} (your OS user)", db_conn::os_user()), "SET TIME ZONE 'UTC'".into()],
         Driver::MySql => ["mysql://user:password@host:3306/db (fills the fields below)".into(), "localhost".into(), "root".into(), "SET time_zone = '+00:00'".into()],
         Driver::Elastic => ["https://user:password@host:9200 (fills the fields below)".into(), "localhost".into(), "elastic (empty: the password is an API key)".into(), String::new()],
-        Driver::Mongo => ["mongodb://user:password@host:27017/db, or mongodb+srv://… (kept as the URL)".into(), "localhost (empty: from the URL)".into(), "admin".into(), String::new()],
+        Driver::Mongo => ["mongodb://user:password@host:27017/db?appName=x or mongodb+srv://… (fills the fields below)".into(), "localhost (empty: from the URL)".into(), "admin".into(), String::new()],
     }
 }
+const MONGO_PROTOCOLS: [(&str, bool); 2] = [("mongodb://", false), ("mongodb+srv://", true)];
 const SSL_MODES: [(&str, Option<SslMode>); 6] = [
     ("Default", None),
     ("disable", Some(SslMode::Disable)),
@@ -115,6 +116,10 @@ pub(crate) struct ConnForm {
     pub port: Entity<InputState>,
     /// The SSH server to tunnel through; disabled with a Unix socket.
     ssh: Entity<InputState>,
+    /// MongoDB over `mongodb+srv://`: the host is a DNS name, the Port field is greyed.
+    pub srv: bool,
+    /// MongoDB URL options: `appName=x&directConnection=true`.
+    options: Entity<InputState>,
     database: Entity<InputState>,
     user: Entity<InputState>,
     pub password: Entity<InputState>,
@@ -184,6 +189,7 @@ fn has_advanced(f: &ConnectionForm) -> bool {
         || (pg && !f.schema.trim().is_empty())
         || (sql && !f.init_sql.trim().is_empty())
         || !f.statement_timeout_ms.trim().is_empty()
+        || (f.driver == Some(Driver::Mongo) && !f.options.trim().is_empty())
 }
 
 /// The `ssh` the file holds, shown in the SSH field.
@@ -272,6 +278,8 @@ impl ConnForm {
             socket_path: input("", &f.socket_path, window, cx),
             port,
             ssh,
+            srv: f.srv,
+            options: input("appName=siesta&directConnection=true&authSource=admin", &f.options, window, cx),
             database: input("", &f.database, window, cx),
             user: input("", &f.user, window, cx),
             password,
@@ -314,11 +322,20 @@ impl ConnForm {
     /// The hints of the driver-specific fields (Port, URL, Host, User, Init SQL) for the current driver.
     fn driver_hints(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let d = self.driver.unwrap_or(Driver::Postgres);
-        let [url, host, user, init] = driver_hints(d);
+        let [url, mut host, user, init] = driver_hints(d);
+        if d == Driver::Mongo && self.srv {
+            host = "cluster0.example.mongodb.net".into();
+        }
         for (input, hint) in [(&self.port, default_port(d).to_string()), (&self.url, url), (&self.host, host), (&self.user, user), (&self.init_sql, init)] {
             input.update(cx, |s, cx| s.set_placeholder(hint.clone(), window, cx));
         }
         self.socket_hint(window, cx);
+    }
+
+    fn set_srv(&mut self, srv: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.srv = srv;
+        self.driver_hints(window, cx);
+        cx.notify();
     }
 
     /// The socket field's hint: the detected socket, or why there is none.
@@ -340,7 +357,7 @@ impl ConnForm {
         self.url_note = None;
         if !text.trim().is_empty() {
             match db_conn::parse_url(text) {
-                // SRV, several hosts or options: the URL itself is saved (without its password).
+                // Several hosts or options: the URL itself is saved (without its password).
                 Err(e) if e == db_conn::MONGO_URL_KEPT => {
                     if let Some(pw) = db_conn::url_password(text) {
                         self.password.update(cx, |s, cx| s.set_value(pw, window, cx));
@@ -364,6 +381,10 @@ impl ConnForm {
                         set(&self.password, p.password, window, cx);
                     }
                     self.driver = p.driver;
+                    self.srv = p.srv;
+                    if p.driver == Some(Driver::Mongo) {
+                        set(&self.options, p.options, window, cx);
+                    }
                     self.driver_hints(window, cx);
                     self.ssl = p.ssl_mode;
                     if !p.ignored.is_empty() {
@@ -386,6 +407,8 @@ impl ConnForm {
             socket: self.socket,
             socket_path: v(&self.socket_path),
             port: v(&self.port),
+            srv: self.srv && self.driver == Some(Driver::Mongo),
+            options: if self.driver == Some(Driver::Mongo) { v(&self.options) } else { String::new() },
             database: v(&self.database),
             user: v(&self.user),
             password: v(&self.password),
@@ -617,6 +640,19 @@ impl Render for ConnForm {
                 }))
             })
         });
+        let srv = self.srv && self.driver == Some(Driver::Mongo);
+        let protocol = (self.driver == Some(Driver::Mongo)).then(|| {
+            let view = cx.entity().downgrade();
+            let label = MONGO_PROTOCOLS.iter().find(|(_, s)| *s == srv).map_or("", |(l, _)| *l);
+            Button::new("conn-protocol").label(label).dropdown_caret(true).outline().w_full().dropdown_menu(move |menu, _, _| {
+                MONGO_PROTOCOLS.iter().fold(menu, |menu, (label, value)| {
+                    let (view, value) = (view.clone(), *value);
+                    menu.item(PopupMenuItem::new(*label).checked(srv == value).on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.set_srv(value, window, cx)).ok();
+                    }))
+                })
+            })
+        });
         let flag = |id: &'static str, label: &'static str, tip: &'static str, on: bool, set: fn(&mut ConnForm, bool), cx: &mut Context<Self>| {
             Checkbox::new(id).label(label).tooltip(tip).checked(on).on_click(cx.listener(move |this, v: &bool, _, cx| {
                 set(this, *v);
@@ -715,8 +751,10 @@ impl Render for ConnForm {
             .child(
                 h_flex()
                     .gap_2()
+                    .children(protocol.map(|p| div().w(px(160.)).child(Self::field("Protocol", muted, p))))
                     .child(div().flex_1().min_w_0().child(if self.socket { field("Socket", &self.socket_path) } else { field("Host", &self.host) }))
-                    .child(div().w(px(100.)).child(Self::field("Port", muted, Input::new(&self.port).disabled(port_locked(self.socket, self.driver))))),
+                    // An SRV host gets its port from DNS.
+                    .child(div().w(px(100.)).child(Self::field("Port", muted, Input::new(&self.port).disabled(port_locked(self.socket, self.driver) || srv)))),
             )
             .when(!es, |f| f.child(Self::field("Database", muted, database)).children(db_note))
             .child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))))
@@ -745,6 +783,7 @@ impl Render for ConnForm {
                         })),
                 )
             })
+            .when(self.driver == Some(Driver::Mongo), |f| f.child(field("Options", &self.options)))
             .child(
                 h_flex()
                     .gap_2()
@@ -898,6 +937,7 @@ mod tests {
         // Elasticsearch shows no schema or init SQL: a stale value in the file adds no dot.
         let es = db_conn::ConnectionForm { driver: Some(Driver::Elastic), schema: "app".into(), init_sql: "x".into(), ..Default::default() };
         assert!(!has_advanced(&es));
+        assert!(has_advanced(&db_conn::ConnectionForm { driver: Some(Driver::Mongo), options: "appName=x".into(), ..Default::default() }));
     }
 
     #[test]

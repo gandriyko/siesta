@@ -43,8 +43,10 @@ db.orders.updateOne({ _id: 7 }, { $set: { status: 'paid' } })
 { "driver": "mongodb", "url": "mongodb+srv://app@cluster0.example.net/shop" }
 ```
 
-- A plain `mongodb://user:password@host:27017/db` URL fills the form's fields.
-- `mongodb+srv://`, several hosts or options (`authSource`, `replicaSet`) stay as the URL. Its password moves to the encrypted password.
+- A `mongodb://user:password@host:27017/db?appName=x` or `mongodb+srv://user:password@host/db` URL fills the form's fields.
+- The form's **Protocol** picks `mongodb://` or `mongodb+srv://`. SRV has no port: the servers and their ports come from DNS.
+- **Options** takes the driver's URL options: `appName=x&directConnection=true&authSource=admin`. With SRV or options the file holds `"url": "mongodb+srv://<host>/?<options>"` instead of `host` / `port`.
+- A URL with several hosts stays as the URL. Its password moves to the encrypted password.
 - `ssl.mode` sets TLS. `ssl.cert` is one PEM file with the certificate and key.
 
 ## Results
