@@ -44,6 +44,11 @@ const FIELD_VALUES: &[&str] = &["field", "fields", "_source", "includes", "exclu
 /// Under these the query goes.
 const QUERY_PARENTS: &[&str] = &["query", "must", "filter", "should", "must_not", "post_filter", "positive", "negative", "queries"];
 
+/// A method with the space before its path, so the path's completion follows.
+fn methods() -> Vec<Item> {
+    METHODS.iter().map(|m| Item { label: m.to_string(), insert: format!("{m} "), detail: String::new(), kind: Kind::Keyword }).collect()
+}
+
 fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |p| p + 1)
 }
@@ -70,7 +75,7 @@ pub fn complete(text: &str, cursor: usize, schema: Option<&Schema>) -> Completio
     if on_request_line {
         let rest = trimmed;
         return match rest.split_once(char::is_whitespace) {
-            None => finish(cursor - rest.len(), rest, words(METHODS, Kind::Keyword, "")),
+            None => finish(cursor - rest.len(), rest, methods()),
             Some((_, p)) => path_items(p.trim_start(), cursor, schema),
         };
     }
@@ -86,7 +91,7 @@ pub fn complete(text: &str, cursor: usize, schema: Option<&Schema>) -> Completio
     let w = scan::walk(body, &toks);
     if w.stack.is_empty() && word.quote.is_none() {
         let alone = trimmed.len() == word.text.len() && trimmed.chars().all(|c| c.is_ascii_alphabetic());
-        return if alone { finish(cursor - word.text.len(), word.text, words(METHODS, Kind::Keyword, "")) } else { none };
+        return if alone { finish(cursor - word.text.len(), word.text, methods()) } else { none };
     }
     let Some(f) = w.stack.last() else { return none };
     let closed = word.quote.is_some_and(|q| text[cursor..].starts_with(q));
@@ -221,6 +226,7 @@ mod tests {
     #[test]
     fn methods_at_a_line_start() {
         assert_eq!(labels(&at("G|")), ["GET"]);
+        assert_eq!(at("G|").items[0].insert, "GET ");
         assert_eq!(at("G|").start, 0);
         assert!(labels(&at("|")).contains(&"DELETE"));
         // After a request with its body: a new request.
