@@ -111,9 +111,20 @@ impl Cli {
 const COMMANDS: &[&str] = &["list", "run", "exec", "export", "connections", "schema", "mcp", "help", "--help", "-h", "--version", "-V"];
 
 /// Whether these arguments (without the program name) are a CLI call; otherwise they mean
-/// "open the GUI": nothing, `open`, a path.
+/// "open the GUI": nothing, `open`, a path. A first word that is neither a command nor a path
+/// (`connection`, `--halp`) is a CLI call too, so clap names the mistake and the near command
+/// instead of the GUI trying to import it as a file.
 pub fn is_cli(args: &[String]) -> bool {
-    args.first().is_some_and(|a| COMMANDS.contains(&a.as_str()))
+    let Some(a) = args.first() else { return false };
+    if COMMANDS.contains(&a.as_str()) {
+        return true;
+    }
+    // `-psn_…`: a process serial number some macOS launches still pass to app bundles.
+    if a.starts_with('-') {
+        return !a.starts_with("-psn_");
+    }
+    let path_like = a.contains(['.', '/', '\\', ':', '~']) || std::path::Path::new(a).exists();
+    a != "open" && !path_like
 }
 
 /// The GUI binary calls this first; `None` means "not a CLI command, open the GUI".
@@ -565,8 +576,12 @@ mod tests {
             assert!(is_cli(&args(cli)), "{cli:?}");
         }
         // GUI: no arguments, `open`, a path (with or without :line).
-        for gui in [&[][..], &["open"], &["open", "a.sql:3"], &["/tmp/project"], &["a.sql"], &["a.sql:12"], &["."]] {
+        for gui in [&[][..], &["open"], &["open", "a.sql:3"], &["/tmp/project"], &["a.sql"], &["a.sql:12"], &["."], &["-psn_0_123"], &["~/q.es"]] {
             assert!(!is_cli(&args(gui)), "{gui:?}");
+        }
+        // A mistyped command or option is the CLI's to explain, not a file to import.
+        for typo in [&["connection", "--help"][..], &["conections"], &["--halp"], &["-x"]] {
+            assert!(is_cli(&args(typo)), "{typo:?}");
         }
     }
 

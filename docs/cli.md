@@ -2,7 +2,7 @@
 
 # CLI
 
-The desktop app and the CLI are one binary: `siesta` with no arguments opens the app, with a command it runs in the terminal.
+The desktop app and the CLI are one binary: `siesta` with no arguments opens the app, with a command it runs in the terminal. A file path (`siesta q.sql`) opens the app with that file. Any other word is a CLI call: a mistyped command gets an error with the nearest command (`siesta connection` suggests `connections`). Every command has `--help`.
 
 ## Commands
 
