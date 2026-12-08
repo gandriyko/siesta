@@ -9,6 +9,10 @@
 use db_exec::{ColumnInfo, Schema, Table, TableKind, quote_ident};
 use sql_split::{DIRECTIVES, Dialect};
 
+mod es;
+mod mongo;
+mod scan;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Keyword,
@@ -83,7 +87,7 @@ const RESERVED: &[&str] = &[
 fn plain(d: Dialect, name: &str) -> bool {
     let ok = |i: usize, c: char| match d {
         Dialect::Postgres => c.is_ascii_lowercase() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$')),
-        // Elastic / Mongo: SQL completion is not offered in `.es` / `.mongodb.js` files.
+        // Elastic / Mongo have their own completion (`es`, `mongo`) and never quote SQL names.
         Dialect::MySql | Dialect::Elastic | Dialect::Mongo => c.is_ascii_alphabetic() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$')),
     };
     !name.is_empty() && name.chars().enumerate().all(|(i, c)| ok(i, c)) && !RESERVED.contains(&name.to_ascii_lowercase().as_str())
@@ -381,8 +385,8 @@ fn finish(start: usize, word: &str, mut items: Vec<Item>) -> Completion {
 }
 
 fn directives(comment: &str, at: usize) -> Completion {
-    // `-- @word` (or `#`): once there is a space, the directive's value is typed.
-    let rest = comment.trim_start_matches(['-', '#']).trim_start();
+    // `-- @word` (or `#`, `//`): once there is a space, the directive's value is typed.
+    let rest = comment.trim_start_matches(['-', '#', '/']).trim_start();
     let Some(word) = rest.strip_prefix('@').filter(|w| w.chars().all(|c| c.is_ascii_alphabetic() || c == '-')) else { return Completion::default() };
     let info = |n: &str| match n {
         "connection" => "default connection of the file (at its start)",
@@ -402,8 +406,14 @@ fn directives(comment: &str, at: usize) -> Completion {
 /// Candidates at byte offset `cursor` of `text`.
 ///
 /// `default_schema` is the one whose tables are written without a prefix (Postgres: the
-/// connection's `schema` or `public`; MySQL: the database).
+/// connection's `schema` or `public`; MySQL: the database). `.es` and `.mongodb.js` files go to
+/// their own completion.
 pub fn complete(text: &str, cursor: usize, d: Dialect, schema: Option<&Schema>, default_schema: Option<&str>) -> Completion {
+    match d {
+        Dialect::Elastic => return es::complete(text, cursor, schema),
+        Dialect::Mongo => return mongo::complete(text, cursor, schema),
+        Dialect::Postgres | Dialect::MySql => {}
+    }
     let none = Completion::default();
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return none;

@@ -55,15 +55,15 @@ impl Call {
     }
 }
 
-const COLLECTION_METHODS: &[&str] = &[
+pub const COLLECTION_METHODS: &[&str] = &[
     "find", "findOne", "aggregate", "countDocuments", "estimatedDocumentCount", "count", "distinct", "getIndexes", "stats",
     "insertOne", "insertMany", "updateOne", "updateMany", "replaceOne", "deleteOne", "deleteMany",
     "findOneAndUpdate", "findOneAndReplace", "findOneAndDelete", "createIndex", "dropIndex", "dropIndexes", "drop", "renameCollection",
 ];
-const DB_METHODS: &[&str] = &["runCommand", "adminCommand", "getCollectionNames", "getCollectionInfos", "createCollection", "dropDatabase", "stats", "version", "serverStatus"];
-const SHOW: &[&str] = &["dbs", "databases", "collections", "tables", "users"];
+pub const DB_METHODS: &[&str] = &["runCommand", "adminCommand", "getCollectionNames", "getCollectionInfos", "createCollection", "dropDatabase", "stats", "version", "serverStatus"];
+pub const SHOW: &[&str] = &["dbs", "databases", "collections", "tables", "users"];
 /// Cursor methods `find` takes; `aggregate` takes the last three (and `pretty`).
-const FIND_CHAIN: &[&str] = &["sort", "limit", "skip", "projection", "hint", "collation", "maxTimeMS", "comment", "batchSize", "allowDiskUse", "count", "toArray", "explain"];
+pub const FIND_CHAIN: &[&str] = &["sort", "limit", "skip", "projection", "hint", "collation", "maxTimeMS", "comment", "batchSize", "allowDiskUse", "count", "toArray", "explain"];
 /// `db.runCommand` commands that only read (with no `$out` / `$merge` stage anywhere).
 const READ_COMMANDS: &[&str] = &[
     "ping", "buildInfo", "buildinfo", "serverStatus", "dbStats", "collStats", "listCollections", "listIndexes", "listDatabases",

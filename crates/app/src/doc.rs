@@ -67,8 +67,7 @@ impl Doc {
         let sql = siesta_workspace::is_sql(&path);
         let dialect = siesta_workspace::file_dialect(&path);
         let lang = std::rc::Rc::new(std::cell::RefCell::new(crate::lang::Ctx { dialect, connection: None, default_schema: None, cache }));
-        // ponytail: no completion in `.es` / `.mongodb.js` files yet; names from the schema would be next.
-        if sql && dialect.is_sql() {
+        if sql {
             let provider = std::rc::Rc::new(crate::lang::Lang(lang.clone()));
             editor.update(cx, |s, _| s.lsp_mut().completion_provider = Some(provider));
         }

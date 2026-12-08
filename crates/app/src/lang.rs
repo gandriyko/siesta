@@ -1,5 +1,6 @@
-//! SQL completion on the editor's public LSP-style seam (as Respite's `lang.rs` does for `.http`):
-//! computed locally and synchronously by [`crate::complete`] from the file's connection schema.
+//! Completion on the editor's public LSP-style seam (as Respite's `lang.rs` does for `.http`):
+//! computed locally and synchronously by [`crate::complete`] from the file's connection schema,
+//! for SQL, `.es` and `.mongodb.js` files alike.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -47,8 +48,9 @@ impl CompletionProvider for Lang {
     fn completions(&self, text: &Rope, offset: usize, trigger: CompletionContext, _: &mut Window, _: &mut App) -> Task<Result<CompletionResponse>> {
         let src = text.to_string();
         let mut found = self.items(&src, offset);
-        // `-` only opens the menu for `-- @name`; elsewhere it is a minus sign.
-        if src[..offset.min(src.len())].ends_with('-') && trigger.trigger_kind == lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER {
+        // `-` only opens the menu for `-- @name`; elsewhere in SQL it is a minus sign.
+        let sql = self.0.borrow().dialect.is_sql();
+        if sql && src[..offset.min(src.len())].ends_with('-') && trigger.trigger_kind == lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER {
             found.items.retain(|i| i.kind == Kind::Directive);
         }
         let range = lsp_types::Range::new(text.offset_to_position(found.start), text.offset_to_position(offset));
@@ -67,7 +69,13 @@ impl CompletionProvider for Lang {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        // Letters refine the word; `.` opens `alias.`; `@` and `-` are `-- @page-size`; quotes open `"Table`.
-        !new_text.is_empty() && new_text.chars().all(|c| c.is_alphanumeric() || "_.@-\"`".contains(c))
+        // Letters refine the word; `.` opens `alias.` / `db.`; `@` and `-` are `-- @page-size`;
+        // quotes open `"Table` / `"field`; `$` is a Mongo operator; `/` and `,` an Elasticsearch path.
+        let extra = match self.0.borrow().dialect {
+            Dialect::Postgres | Dialect::MySql => "_.@-\"`",
+            Dialect::Mongo => "_.@$\"'`",
+            Dialect::Elastic => "_.@-\"/,",
+        };
+        !new_text.is_empty() && new_text.chars().all(|c| c.is_alphanumeric() || extra.contains(c))
     }
 }

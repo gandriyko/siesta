@@ -66,3 +66,5 @@ db.orders.updateOne({ _id: 7 }, { $set: { status: 'paid' } })
 ## Schema
 
 The DB tab lists the database's collections, with fields seen in sample documents and their indexes. A double click inserts `db.<collection>.find({})`; **DDL** shows `db.createCollection(…)` and `createIndex(…)` calls.
+
+Completion uses the same schema. After `db.` it offers collections (a name like `audit-log` as `getCollection("audit-log")`). After `db.<collection>.` it offers methods, and after the call its cursor methods. Where a key goes it offers the collection's fields (`"user.name"` in quotes). A key that starts with `$` gets operators; the update argument of `updateOne` / `updateMany` gets update operators, and a pipeline element gets stages. In `aggregate`, a string that starts with `$` gets field paths. A field only rare documents have is missing: the fields come from a sample.

@@ -11,7 +11,7 @@ mod es;
 mod mongo;
 mod params;
 pub use es::{Request as EsRequest, kind as es_kind, normalize_path as es_normalize_path, request as es_request};
-pub use mongo::{Call as MongoCall, kind as mongo_kind, parse as mongo_parse};
+pub use mongo::{COLLECTION_METHODS as MONGO_COLLECTION_METHODS, Call as MongoCall, DB_METHODS as MONGO_DB_METHODS, FIND_CHAIN as MONGO_FIND_CHAIN, SHOW as MONGO_SHOW, kind as mongo_kind, parse as mongo_parse};
 pub use params::{BindError, Bound, Param, bind, bind_text, is_secret_param, param_names, shown_params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

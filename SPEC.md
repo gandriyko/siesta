@@ -157,7 +157,7 @@ Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) →
 
 **Phase 3:** cell editing with `UPDATE` by primary key (done). Open: SQLite, ClickHouse, MSSQL.
 
-**Phase 4 (done):** MongoDB and Elasticsearch engines: connections, files, execution with paging, safety classification, DB tab, CLI / MCP. Open: completion of collection / index and field names.
+**Phase 4 (done):** MongoDB and Elasticsearch engines: connections, files, execution with paging, safety classification, DB tab, CLI / MCP, completion of collection / index and field names from the cached schema.
 
 ## Decisions and open questions
 

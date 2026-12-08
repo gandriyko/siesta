@@ -55,3 +55,5 @@ POST /_sql?format=json
 ## Schema
 
 The DB tab lists indices with their mapping fields. A double click inserts `GET /index/_search`; **DDL** shows `PUT /index` with the mapping.
+
+Completion uses the same schema. At a line start it offers methods. In the path it offers index names and endpoints (`_search`, `_cat/indices`…). In the body it offers Query DSL keys by place (`query`, `bool`, `must`, aggregation types). Where a field name goes (`match`, `range`, `sort`, `"field": "…"`, `_source`), it offers the mapping fields of the path's indices; wildcards like `logs-*` count, and `/_search` offers the fields of every index.
