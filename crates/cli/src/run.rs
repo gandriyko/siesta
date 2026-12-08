@@ -339,7 +339,7 @@ fn agent_on_mcp() -> bool {
 }
 
 /// An agent runs this process: `siesta mcp`, or a Claude Code shell (`CLAUDECODE`). It gets the MCP
-/// rules there too: on protected only reads and `UPDATE … WHERE`, and nobody answers a confirmation for
+/// rules there too: on protected only reads, and nobody answers a confirmation for
 /// it — not `--yes`, not a terminal faked with `script`, which made `--yes` pass on protected.
 // ponytail: one agent's variable; `env -u CLAUDECODE` is a deliberate way around it, which only a
 // read-only database user stops.
