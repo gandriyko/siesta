@@ -2286,7 +2286,7 @@ mod tests {
         cx.update(|window, cx| {
             app.update(cx, |this, cx| {
                 this.store.entries.get_mut(&key).unwrap().tab = Tab::Record;
-                this.ui.record_col = 1;
+                this.ui.table.update(cx, |t, cx| t.set_selected_cell(0, 1, cx));
                 window.focus(&this.ui.record_focus, cx);
                 cx.notify();
             })
@@ -2342,7 +2342,7 @@ mod tests {
                 window.close_all_dialogs(cx);
                 app.update(cx, |this, cx| {
                     this.ui.popup = None;
-                    this.ui.record_col = col;
+                    this.ui.table.update(cx, |t, cx| t.set_selected_cell(0, col, cx));
                     window.focus(&this.ui.record_focus, cx);
                 })
             });

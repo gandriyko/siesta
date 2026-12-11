@@ -583,9 +583,9 @@ pub struct Ui {
     pub popup: Option<Entity<crate::value_popup::Popup>>,
     /// Edit mode of one result (the header's Edit button).
     pub edit: Option<crate::edit::Edit>,
-    /// The Record tab: its keys (↑ / ↓, Enter, Cmd+C) and the highlighted field.
+    /// The Record tab's keys (↑ / ↓, Enter, Cmd+C). Its row and highlighted field are the table's
+    /// selected cell, so both tabs show the same place.
     pub record_focus: FocusHandle,
-    pub record_col: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -622,7 +622,7 @@ impl Ui {
                 this.apply_json_filter(window, cx);
             }
         }));
-        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_col: 0, _subs: subs }
+        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, record_focus: cx.focus_handle(), _subs: subs }
     }
 }
 
@@ -750,7 +750,6 @@ impl Siesta {
             let mono = cx.theme().mono_font_size;
             let cols: Vec<String> = done.as_ref().and_then(|d| d.outcome()).map(|o| o.columns.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
             if cols != self.ui.filter_cols {
-                self.ui.record_col = 0;
                 self.rebuild_filter_inputs(&cols, window, cx);
             }
             // The fields show this statement's filters (the page that was asked for).
@@ -1318,6 +1317,19 @@ impl Siesta {
         t.selected_cell().map_or(0, |(r, _)| r).min(n.saturating_sub(1))
     }
 
+    /// The field the Record tab highlights: the column selected in the table, else the first.
+    pub(crate) fn record_col(&self, cx: &App) -> usize {
+        let t = self.ui.table.read(cx);
+        let n = t.delegate().outcome().map_or(0, |o| o.columns.len());
+        t.selected_cell().map_or(0, |(_, c)| c).min(n.saturating_sub(1))
+    }
+
+    /// Highlight a field of the Record tab: the table selects that cell.
+    pub(crate) fn select_record_field(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
+        self.ui.table.update(cx, |t, cx| t.set_selected_cell(row, col, cx));
+        cx.notify();
+    }
+
     /// ↑ / ↓ in the Record tab: the previous / next row of the page. It moves the table's selection,
     /// so the Table tab opens on the same row.
     pub(crate) fn step_record(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1327,14 +1339,13 @@ impl Siesta {
         if next >= n {
             return;
         }
-        let col = self.ui.record_col;
-        self.ui.table.update(cx, |t, cx| t.set_selected_cell(next, col, cx));
-        cx.notify();
+        let col = self.record_col(cx);
+        self.select_record_field(next, col, cx);
     }
 
     /// Cmd+C in the Record tab: the highlighted field's value.
     fn copy_record_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (row, col) = (self.record_row(cx), self.ui.record_col);
+        let (row, col) = (self.record_row(cx), self.record_col(cx));
         let text = self.ui.table.read(cx).delegate().value(row, col).map(tsv_cell);
         self.copy_text(text, "the value", window, cx);
     }
@@ -1344,7 +1355,7 @@ impl Siesta {
     /// viewer, or in edit mode a large value in its editing window. Pending edits show as in the table;
     /// short values are edited in the Table tab.
     fn record_view(&self, loading: bool, cx: &mut Context<Self>) -> AnyElement {
-        let row = self.record_row(cx);
+        let (row, sel) = (self.record_row(cx), self.record_col(cx));
         let g = self.ui.table.read(cx).delegate();
         let Some(o) = g.outcome() else { return div().flex_1().into_any_element() };
         let n = g.order.len();
@@ -1367,8 +1378,7 @@ impl Siesta {
             })
             .collect();
         let t = cx.theme();
-        let (fs, even, active, warning) = (t.font_size, t.table_even, t.table_active, t.warning);
-        let sel = self.ui.record_col.min(fields.len().saturating_sub(1));
+        let (fs, even, active, active_border, warning) = (t.font_size, t.table_even, t.table_active, t.table_active_border, t.warning);
         let longest = fields.iter().map(|f| f.0.chars().count().max(f.1.chars().count())).max().unwrap_or(4);
         let name_w = (fs * 0.62 * longest as f32 + px(12.)).clamp(px(80.), px(260.));
         let nav = h_flex()
@@ -1390,6 +1400,9 @@ impl Siesta {
                 .gap_3()
                 .items_start()
                 .when(ci % 2 == 1, |d| d.bg(even))
+                // As the table's selected cell: its fill and frame.
+                .border_1()
+                .border_color(if ci == sel { active_border } else { transparent_black() })
                 .when(ci == sel, |d| d.bg(active))
                 .child(v_flex().flex_none().w(name_w).child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(name)).child(div().truncate().text_xs().text_color(muted).child(ty)))
                 .child(
@@ -1402,7 +1415,7 @@ impl Siesta {
                         .child(text),
                 )
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                    this.ui.record_col = ci;
+                    this.select_record_field(row, ci, cx);
                     window.focus(&this.ui.record_focus, cx);
                     if matches!(ev, ClickEvent::Mouse(m) if m.up.click_count >= 2) {
                         this.edit_record_field(row, ci, window, cx);
@@ -1422,7 +1435,7 @@ impl Siesta {
             .on_action(cx.listener(|this, _: &crate::RecordNext, _, cx| this.step_record(true, cx)))
             .on_action(cx.listener(|this, _: &crate::CopyCells, window, cx| this.copy_record_field(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenCell, window, cx| {
-                let (row, col) = (this.record_row(cx), this.ui.record_col);
+                let (row, col) = (this.record_row(cx), this.record_col(cx));
                 this.edit_record_field(row, col, window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
