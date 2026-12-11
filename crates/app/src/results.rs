@@ -586,6 +586,10 @@ pub struct Ui {
     /// The Record tab's keys (↑ / ↓, Enter, Cmd+C). Its row and highlighted field are the table's
     /// selected cell, so both tabs show the same place.
     pub record_focus: FocusHandle,
+    /// The Record tab's list, and the (result, row, field) it last scrolled to: the highlighted
+    /// field is brought into view when it changes or the tab opens, never against the user's own scrolling.
+    pub record_scroll: ScrollHandle,
+    record_scrolled: std::cell::Cell<Option<(usize, usize, usize)>>,
     _subs: Vec<Subscription>,
 }
 
@@ -622,7 +626,7 @@ impl Ui {
                 this.apply_json_filter(window, cx);
             }
         }));
-        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, record_focus: cx.focus_handle(), _subs: subs }
+        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_scroll: ScrollHandle::new(), record_scrolled: Default::default(), _subs: subs }
     }
 }
 
@@ -1173,6 +1177,9 @@ impl Siesta {
         let plan = done.as_ref().and_then(|d| d.plan.clone());
         let tab = if tab == Tab::Raw && !has_raw { Tab::Json } else { tab };
         let tab = if tab == Tab::Plan && plan.is_none() { Tab::Result } else { tab };
+        if tab != Tab::Record {
+            self.ui.record_scrolled.set(None);
+        }
         let shown_tabs: Vec<Tab> = [Tab::Plan, Tab::Result, Tab::Record, Tab::Json, Tab::Raw, Tab::Messages, Tab::Query].into_iter().filter(|t| (*t != Tab::Raw || has_raw) && (*t != Tab::Plan || plan.is_some())).collect();
         let tabs = done.as_ref().map(|d| {
             let msgs = match &d.result {
@@ -1223,7 +1230,7 @@ impl Siesta {
             }
             (Some(_), Tab::Messages | Tab::Query) => div().flex_1().min_h_0().child(gpui_component::input::Editor::new(&self.ui.meta).readonly(true).size_full().bordered(false)).into_any_element(),
             (Some(d), Tab::Json | Tab::Raw) if d.outcome().is_some_and(|o| !o.columns.is_empty() || o.raw.is_some()) => self.json_view(),
-            (Some(d), Tab::Record) if d.outcome().is_some_and(|o| !o.columns.is_empty()) => self.record_view(running.is_some(), cx),
+            (Some(d), Tab::Record) if d.outcome().is_some_and(|o| !o.columns.is_empty()) => self.record_view(running.is_some(), window, cx),
             (Some(d), Tab::Plan | Tab::Result | Tab::Record | Tab::Json | Tab::Raw) => match &d.result {
                 Err(err) => v_flex()
                     .flex_1()
@@ -1354,7 +1361,7 @@ impl Siesta {
     /// wide to read across. A click highlights a field; a double click or Enter opens it in the value
     /// viewer, or in edit mode a large value in its editing window. Pending edits show as in the table;
     /// short values are edited in the Table tab.
-    fn record_view(&self, loading: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn record_view(&self, loading: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (row, sel) = (self.record_row(cx), self.record_col(cx));
         let g = self.ui.table.read(cx).delegate();
         let Some(o) = g.outcome() else { return div().flex_1().into_any_element() };
@@ -1363,6 +1370,7 @@ impl Siesta {
         let Some(&ri) = g.order.get(row) else {
             return v_flex().flex_1().items_center().justify_center().text_color(muted).child("No rows").into_any_element();
         };
+        let sig = Some((g.done.as_ref().map_or(0, |d| Arc::as_ptr(d) as usize), row, sel));
         // Owned, so the borrow of the table ends before the listeners need the context.
         let fields: Vec<(String, String, String, bool, bool)> = o
             .columns
@@ -1377,6 +1385,16 @@ impl Siesta {
                 (c.name.clone(), c.type_name.clone(), text, null, pending)
             })
             .collect();
+        if self.ui.record_scrolled.get() != sig {
+            self.ui.record_scroll.scroll_to_item(sel);
+            // gpui scrolls only once the list's overflow is known: on its first layout it drops the
+            // request, so it is made again on the next frame.
+            if self.ui.record_scroll.bounds().size.height > px(0.) {
+                self.ui.record_scrolled.set(sig);
+            } else {
+                window.request_animation_frame();
+            }
+        }
         let t = cx.theme();
         let (fs, even, active, active_border, warning) = (t.font_size, t.table_even, t.table_active, t.table_active_border, t.warning);
         let longest = fields.iter().map(|f| f.0.chars().count().max(f.1.chars().count())).max().unwrap_or(4);
@@ -1441,7 +1459,7 @@ impl Siesta {
             .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
             .on_action(cx.listener(|this, _: &crate::PrevPage, window, cx| this.step_page(false, window, cx)))
             .child(div().flex_none().py_1().child(nav))
-            .child(div().id("record-fields").flex_1().min_h_0().overflow_y_scroll().children(list))
+            .child(div().id("record-fields").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.ui.record_scroll).children(list))
             .into_any_element()
     }
 

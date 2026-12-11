@@ -2310,6 +2310,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn record_tab_scrolls_to_the_selected_field(cx: &mut TestAppContext) {
+        use crate::results::Tab;
+        use db_exec::Value::Int;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        let key = (a.clone(), "SELECT 1".to_string());
+        let names: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
+        let cols: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "int4")).collect();
+        let rows = vec![(0..80).map(Int).collect()];
+        cx.update(|_, cx| app.update(cx, |this, _| this.store.put(key.clone(), done("SELECT 1", &cols, rows, false))));
+        assert_eq!(shown_at(&app, &mut cx, 0).as_deref(), Some("SELECT 1"));
+        // The last field is selected in the table, then the Record tab opens: it is brought into view.
+        cx.update(|_, cx| {
+            app.update(cx, |this, cx| {
+                this.ui.table.update(cx, |t, cx| t.set_selected_cell(0, 79, cx));
+                this.store.entries.get_mut(&key).unwrap().tab = Tab::Record;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        // The list's first layout drops the request (see `record_view`); the next frame scrolls.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let offset = cx.update(|_, cx| app.read(cx).ui.record_scroll.offset().y);
+        assert!(offset < gpui::px(0.), "not scrolled: {offset:?}");
+    }
+
+    #[gpui::test]
     fn record_tab_in_edit_mode_opens_large_values_for_editing(cx: &mut TestAppContext) {
         use crate::edit::{Edit, State, Target};
         use crate::results::Tab;
