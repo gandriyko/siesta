@@ -3,7 +3,7 @@
 //!
 //! The server says it, not a parser: the statement is prepared (not run) and the row description
 //! names each column's table — Postgres by table OID and attribute number, MySQL / MariaDB by
-//! `org_table` / `org_name`. Expressions, aggregates and derived tables have no table.
+//! `org_table` / `org_name`, SQLite by its column metadata. Expressions, aggregates and derived tables have no table.
 
 use std::collections::HashMap;
 
@@ -62,6 +62,21 @@ impl Session {
                     .collect();
                 self.my_source(cols).await
             }
+            Conn::Lite(c) => {
+                let st = c.prepare(sql_str(inner)).await.map_err(e)?;
+                // `main` tables come bare, attached ones as `db.table`.
+                let cols: Vec<Option<(String, String, String)>> = st
+                    .columns()
+                    .iter()
+                    .map(|c| {
+                        let o = c.origin();
+                        let t = o.table_column()?;
+                        let (schema, table) = t.table.split_once('.').unwrap_or(("main", &t.table));
+                        Some((schema.to_string(), table.to_string(), t.name.to_string()))
+                    })
+                    .collect();
+                self.lite_source(cols).await
+            }
             Conn::Es(_) => Err(DbError::msg("Elasticsearch results are not editable here; change documents with a request (POST <index>/_update/<id>)")),
             Conn::Mongo(_) => Err(DbError::msg("MongoDB results are not editable here; change documents with a statement (db.<collection>.updateOne(…))")),
         }
@@ -117,23 +132,18 @@ impl Session {
         Ok(Source { columns, tables })
     }
 
-    async fn my_source(&mut self, cols: Vec<Option<(String, String, String)>>) -> Result<Source, DbError> {
-        let mut tables: Vec<SourceTable> = vec![];
-        let mut columns = vec![];
-        for c in cols {
-            let Some((schema, table, column)) = c else {
-                columns.push(None);
-                continue;
-            };
-            let i = match tables.iter().position(|t| t.schema == schema && t.name == table) {
-                Some(i) => i,
-                None => {
-                    tables.push(SourceTable { schema, name: table, primary_key: vec![] });
-                    tables.len() - 1
-                }
-            };
-            columns.push(Some((i, column)));
+    async fn lite_source(&mut self, cols: Vec<Option<(String, String, String)>>) -> Result<Source, DbError> {
+        let mut source = group(cols);
+        let d = self.dialect();
+        for t in &mut source.tables {
+            let rows = self.catalog(&format!("SELECT name FROM pragma_table_info({}, {}) WHERE pk > 0 ORDER BY pk", lit(d, &t.name), lit(d, &t.schema))).await?;
+            t.primary_key = rows.iter().map(|r| text(&r[0])).collect();
         }
+        Ok(source)
+    }
+
+    async fn my_source(&mut self, cols: Vec<Option<(String, String, String)>>) -> Result<Source, DbError> {
+        let Source { columns, mut tables } = group(cols);
         let d = self.dialect();
         for t in &mut tables {
             // An empty schema (no database in the column definition) is the current database.
@@ -153,4 +163,25 @@ impl Session {
         }
         Ok(Source { columns, tables })
     }
+}
+
+/// `(schema, table, column)` per result column as a [`Source`] with no keys yet.
+fn group(cols: Vec<Option<(String, String, String)>>) -> Source {
+    let mut tables: Vec<SourceTable> = vec![];
+    let mut columns = vec![];
+    for c in cols {
+        let Some((schema, table, column)) = c else {
+            columns.push(None);
+            continue;
+        };
+        let i = match tables.iter().position(|t| t.schema == schema && t.name == table) {
+            Some(i) => i,
+            None => {
+                tables.push(SourceTable { schema, name: table, primary_key: vec![] });
+                tables.len() - 1
+            }
+        };
+        columns.push(Some((i, column)));
+    }
+    Source { columns, tables }
 }

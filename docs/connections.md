@@ -10,18 +10,21 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 
 // ~/.config/siesta/connections/prod-mysql.json
 { "driver": "mysql", "url": "mysql://ro@db.internal:3306/shop", "read_only": true, "protected": true }
+
+// ~/.config/siesta/connections/notes.json
+{ "driver": "sqlite", "database": "~/data/notes.db" }
 ```
 
 ## Keys
 
 | Key | Meaning |
 |---|---|
-| `driver` | `postgres`, `mysql` (also MariaDB), `elasticsearch` or `mongodb` |
+| `driver` | `postgres`, `mysql` (also MariaDB), `sqlite`, `elasticsearch` or `mongodb` |
 | `url` | A connection URL; it fills the other keys (no password in it) |
 | `host`, `port` | The server |
 | `socket` | `true` (find the local Unix socket) or its path; Postgres and MySQL only; `ssl.mode` is ignored over a socket (no TLS, like libpq) |
 | `ssh` | Reach the server through an SSH tunnel: `bastion`, `user@host`, `user@host:2222` (see [SSH tunnel](#ssh-tunnel)) |
-| `database` | The default database; a file or the CLI can pick another |
+| `database` | The default database; a file or the CLI can pick another. SQLite: the database file |
 | `user` | The user name |
 | `ssl` | `mode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), `ca`, `cert`, `key` |
 | `read_only` | Refuse writes (see below) |
@@ -34,6 +37,22 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 `${env:SHOP_DB_HOST}` in any value reads the environment, which is handy in CI. `PG*` names don't resolve (see [Passwords](#passwords)): use another variable name. There is no `password` key: see [Passwords](#passwords).
 
 Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elasticsearch.md) and [MongoDB](mongodb.md).
+
+## SQLite
+
+A SQLite connection is a database file on this computer. `.sql` files run on it like on any SQL connection: paging, filters, transactions, cell editing by primary key, export.
+
+```jsonc
+{ "driver": "sqlite", "database": "~/data/notes.db", "init_sql": "PRAGMA foreign_keys = ON" }
+```
+
+- **`database` is the file.** `~` is your home folder. A relative path starts at `~/.config/siesta/connections/`. `":memory:"` is an empty in-memory database for one session. A `"url": "sqlite:///path/to/file.db"` works too.
+- **The file must exist.** Siesta never creates one, so a typo in the path is an error, not a new empty database. Create a file with `sqlite3 app.db 'VACUUM'`.
+- **No server keys.** `host`, `port`, `socket`, `user`, `ssh`, `ssl` and `schema` don't apply: Siesta ignores them with a warning. There is no password.
+- **No database picker.** The connection has one file; `-- @database` and `-d` don't change it. The schema is `main`, plus any `ATTACH`ed file.
+- **Foreign keys are off,** as in the `sqlite3` shell. Turn them on with `init_sql`.
+- **`read_only` opens the file read-only.** SQLite itself refuses every write.
+- **Stop and the statement timeout** interrupt the statement inside SQLite.
 
 ## SSH tunnel
 
@@ -61,7 +80,7 @@ Elasticsearch and MongoDB have a few keys of their own: see [Elasticsearch](elas
 | Flag | What it does |
 |---|---|
 | `"protected": true` | A red banner. Every statement that is not a plain read (DML, DDL, `SET`, …) asks for confirmation. `SELECT`, `SHOW` and `EXPLAIN` run freely. A statement stops after 60 s (`run.protected_statement_timeout_ms` in `settings.json`; `null` = only `run.statement_timeout_ms`). An agent cannot lift this bound. A connection's own `statement_timeout_ms` replaces this default, so you can allow long statements on one protected connection; an agent still cannot change it with SQL. |
-| `"read_only": true` | Writes are refused before they reach the server. Postgres and MySQL sessions are also read-only on the server. |
+| `"read_only": true` | Writes are refused before they reach the server. Postgres and MySQL sessions are also read-only on the server; a SQLite file opens read-only. |
 
 The old name `prod` of the `protected` key, and the old `run.prod_statement_timeout_ms` setting (now `run.protected_statement_timeout_ms`), are still read. Siesta writes only the new names; `protected` wins if both are present.
 

@@ -72,7 +72,7 @@ impl CompletionProvider for Lang {
         // Letters refine the word; `.` opens `alias.` / `db.`; `@` and `-` are `-- @page-size`;
         // quotes open `"Table` / `"field`; `$` is a Mongo operator; `/` and `,` an Elasticsearch path.
         let extra = match self.0.borrow().dialect {
-            Dialect::Postgres | Dialect::MySql => "_.@-\"`",
+            Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => "_.@-\"`",
             Dialect::Mongo => "_.@$\"'`",
             Dialect::Elastic => "_.@-\"/,",
         };

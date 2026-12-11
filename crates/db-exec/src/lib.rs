@@ -4,12 +4,15 @@
 //! between runs. Async, but needs a tokio runtime (sqlx); cancel a run with [`CancelHandle`], not
 //! by dropping the future.
 //!
+//! SQLite files open in-process (see `lite`): the same paging, filters and safety checks.
+//!
 //! Notices: MySQL warnings are read with `SHOW WARNINGS` after non-query statements. Postgres
 //! `NOTICE`s are not reachable (sqlx only logs them), so `notices` stays empty for Postgres.
 
 mod es;
 mod export;
 pub mod history;
+mod lite;
 pub mod plan;
 mod mongo;
 mod schema;
@@ -32,6 +35,7 @@ use sql_split::{Dialect, Kind};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow, MySqlSslMode};
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgDatabaseError, PgErrorPosition, PgRow, PgSslMode};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
 use sqlx::types::chrono;
 use sqlx::{AssertSqlSafe, SqlSafeStr as _, Column as _, ConnectOptions as _, Connection as _, Either, Executor, Row, Statement, TypeInfo, ValueRef};
 
@@ -80,7 +84,7 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DbError {
-    /// SQLSTATE (Postgres and MySQL).
+    /// SQLSTATE (Postgres and MySQL); SQLite's extended result code.
     pub code: Option<String>,
     pub message: String,
     pub detail: Option<String>,
@@ -141,6 +145,7 @@ enum Conn {
     My(MySqlConnection),
     Es(es::Es),
     Mongo(mongo::Mongo),
+    Lite(SqliteConnection),
 }
 
 enum Opts {
@@ -150,6 +155,8 @@ enum Opts {
     Es(String, Arc<tokio::sync::Notify>),
     /// `host:port` (or the url without its password) for messages, and the cancel's wake-up.
     Mongo(String, Arc<tokio::sync::Notify>),
+    /// The file, and what its progress handler checks (cancel, timeout).
+    Lite(SqliteConnectOptions, Arc<lite::Stop>),
 }
 
 /// What a session (and its cancel handles) connect with: the options, the SSH tunnel they go
@@ -218,6 +225,7 @@ impl Opts {
             Opts::My(o) => mysql_remote(o),
             Opts::Es(base, _) => es::remote(base),
             Opts::Mongo(..) => mongo::remote(c).await,
+            Opts::Lite(..) => Err(DbError::msg("`ssh` does not apply to a SQLite file: it opens on this computer")),
         }
     }
 
@@ -243,6 +251,7 @@ impl Opts {
             Opts::Pg(o) => (o.get_host(), o.get_port(), o.get_socket().is_some()),
             Opts::My(o) => (o.get_host(), o.get_port(), o.get_socket().is_some()),
             Opts::Es(base, _) | Opts::Mongo(base, _) => return Some(base.clone()),
+            Opts::Lite(o, _) => return Some(o.get_filename().display().to_string()),
         };
         (!socket && !host.starts_with('/')).then(|| format!("{host}:{port}"))
     }
@@ -301,6 +310,10 @@ impl CancelHandle {
             abort.notify_waiters();
             return Ok(());
         }
+        if let Opts::Lite(_, stop) = &live.opts {
+            stop.cancel();
+            return Ok(());
+        }
         let Target { id, tag } = self.target.lock().unwrap().clone();
         if id == 0 {
             return Ok(());
@@ -332,7 +345,7 @@ impl CancelHandle {
                     sqlx::raw_sql(AssertSqlSafe(format!("KILL QUERY {id}"))).execute(&mut c).await.map_err(e)?;
                     let _ = c.close().await;
                 }
-                Opts::Es(..) | Opts::Mongo(..) => {}
+                Opts::Es(..) | Opts::Mongo(..) | Opts::Lite(..) => {}
             }
             Ok(())
         })
@@ -508,6 +521,7 @@ pub fn dialect(d: Driver) -> Dialect {
         Driver::MySql => Dialect::MySql,
         Driver::Elastic => Dialect::Elastic,
         Driver::Mongo => Dialect::Mongo,
+        Driver::Sqlite => Dialect::Sqlite,
     }
 }
 
@@ -521,8 +535,8 @@ fn sql_str(s: &str) -> sqlx::SqlStr {
 /// the default one (the user's name) often doesn't exist: on SQLSTATE `3D000` it retries on
 /// `postgres`, then `template1`.
 pub async fn list_databases(c: &Connection, connect_timeout: Duration) -> Result<Vec<String>, DbError> {
-    if c.driver == Driver::Elastic {
-        // A cluster has no databases; `@database` does not apply.
+    if matches!(c.driver, Driver::Elastic | Driver::Sqlite) {
+        // A cluster or a file has no databases to pick; `@database` does not apply.
         return Ok(Vec::new());
     }
     let mut tried: Vec<Option<String>> = vec![c.database.clone().filter(|d| !d.is_empty())];
@@ -560,7 +574,7 @@ impl Session {
         let e = |e| {
             let mut e = DbError::from_sqlx(e, 0, 0);
             // SQLSTATE class 28: invalid authorization (Postgres 28P01 / 28000, MySQL 28000).
-            if !c.has_password() && e.code.as_deref().is_some_and(|code| code.starts_with("28")) {
+            if c.driver.has_server() && !c.has_password() && e.code.as_deref().is_some_and(|code| code.starts_with("28")) {
                 // In the message, not the hint: connect errors are shown as plain text everywhere.
                 e.message = format!("{}. No password is stored for `{1}`: set it in the connection form or with `siesta connections set-password {1}`", e.message, c.name);
             }
@@ -575,6 +589,7 @@ impl Session {
             Driver::MySql => Opts::My(mysql_options(c)?),
             Driver::Elastic => Opts::Es(es::base_url(c)?, Arc::default()),
             Driver::Mongo => Opts::Mongo(mongo::target(c), Arc::default()),
+            Driver::Sqlite => Opts::Lite(lite::options(c)?, Arc::default()),
         };
         // The server as the SSH server sees it; refusals come before any `ssh` starts.
         let route = match dest {
@@ -610,6 +625,11 @@ impl Session {
                     let mut m = mongo::Mongo::open(c, local).await?;
                     m.abort = abort.clone();
                     Conn::Mongo(m)
+                }
+                Opts::Lite(o, stop) => {
+                    let mut conn = SqliteConnection::connect_with(o).await.map_err(e)?;
+                    lite::watch(&mut conn, stop.clone()).await.map_err(e)?;
+                    Conn::Lite(conn)
                 }
             };
             let mut s = Session {
@@ -679,7 +699,8 @@ impl Session {
                     return Err(DbError { message: format!("Refused: sql_mode {flag} reads this statement's quotes differently from siesta's checks; run it without `\\` / `\"` in literals or without {flag}"), refused: true, ..Default::default() });
                 }
             }
-            Conn::Es(_) | Conn::Mongo(_) => {}
+            // The file is open read-only: SQLite refuses every write itself.
+            Conn::Es(_) | Conn::Mongo(_) | Conn::Lite(_) => {}
         }
         Ok(())
     }
@@ -692,7 +713,7 @@ impl Session {
             (Conn::My(_), false) => Some(format!("SET SESSION max_execution_time = {ms}")),
             // Seconds, fractions allowed.
             (Conn::My(_), true) => Some(format!("SET SESSION max_statement_time = {}", ms as f64 / 1000.0)),
-            (Conn::Es(_) | Conn::Mongo(_), _) => None,
+            (Conn::Es(_) | Conn::Mongo(_) | Conn::Lite(_), _) => None,
         }
     }
 
@@ -706,6 +727,8 @@ impl Session {
             Conn::Es(es) => es.timeout = (ms > 0).then(|| Duration::from_millis(ms)),
             // The command on the client, and `maxTimeMS` for reads.
             Conn::Mongo(m) => m.timeout = (ms > 0).then(|| Duration::from_millis(ms)),
+            // The progress handler's deadline, set per statement (`lite_stop`).
+            Conn::Lite(_) => {}
             Conn::Pg(_) | Conn::My(_) => {
                 let sql = self.timeout_sql().unwrap_or_default();
                 self.simple(&sql).await?;
@@ -732,6 +755,12 @@ impl Session {
                     sqlx::raw_sql("SET SESSION TRANSACTION READ ONLY").execute(&mut *c).await?;
                 }
             }
+            Conn::Lite(c) => {
+                if self.spec.read_only {
+                    // Besides the read-only file: temp tables and `ATTACH`ed files can't be written either.
+                    sqlx::raw_sql("PRAGMA query_only = ON").execute(&mut *c).await?;
+                }
+            }
             // No session state on the server: `read_only` is the client check, `init_sql` is SQL.
             Conn::Es(_) | Conn::Mongo(_) => return Ok(()),
         }
@@ -756,7 +785,7 @@ impl Session {
                 let id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *c).await?;
                 Target { id, tag: sqlx::query_scalar(MY_TAG).bind(id).fetch_one(&mut *c).await? }
             }
-            Conn::Es(_) | Conn::Mongo(_) => Target::default(),
+            Conn::Es(_) | Conn::Mongo(_) | Conn::Lite(_) => Target::default(),
         };
         *self.target.lock().unwrap() = t;
         Ok(())
@@ -767,6 +796,7 @@ impl Session {
         match &mut self.conn {
             Conn::Pg(c) => q.execute(c).await.map(drop)?,
             Conn::My(c) => q.execute(c).await.map(drop)?,
+            Conn::Lite(c) => q.execute(c).await.map(drop)?,
             Conn::Es(_) | Conn::Mongo(_) => return Ok(()),
         }
         if let Some(on) = autocommit_setting(sql, self.dialect()) {
@@ -817,6 +847,7 @@ impl Session {
         match self.conn {
             Conn::Pg(c) => drop(c.close().await),
             Conn::My(c) => drop(c.close().await),
+            Conn::Lite(c) => drop(c.close().await),
             Conn::Es(_) | Conn::Mongo(_) => {}
         }
     }
@@ -874,7 +905,7 @@ impl Session {
         let r = match &self.conn {
             Conn::Es(_) => Err(DbError::msg("Export of Elasticsearch results is not supported yet").into()),
             Conn::Mongo(m) => m.export(sql, kind, page, w, progress, &self.spec).await,
-            Conn::Pg(_) | Conn::My(_) => self.export_sql(sql, page, w, progress).await,
+            Conn::Pg(_) | Conn::My(_) | Conn::Lite(_) => self.export_sql(sql, page, w, progress).await,
         };
         r.map_err(|e| match e {
             ExportError::Db(mut e) if timed_out(&e) => {
@@ -934,6 +965,35 @@ impl Session {
                 })
                 .await
             }
+            Conn::Lite(c) => {
+                let stop = lite_stop(&self.opts);
+                stop.arm(self.timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis));
+                let mut s = if q.params.is_empty() {
+                    sqlx::raw_sql(AssertSqlSafe(q.sql.clone())).fetch_many(&mut *c)
+                } else {
+                    q.params.iter().fold(sqlx::query(AssertSqlSafe(q.sql.clone())), |s, p| s.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
+                };
+                let mut header: Option<Vec<Column>> = None;
+                let r = each_row(&mut s, db, |r: &SqliteRow| {
+                    if header.is_none() {
+                        let cols: Vec<Column> = r.columns().iter().map(|c| Column { name: c.name().to_string(), type_name: lite::type_name(c.type_info()) }).collect();
+                        w.columns(&cols)?;
+                        header = Some(cols);
+                    }
+                    let cols = header.as_deref().unwrap_or_default();
+                    let row: Vec<Value> = cols.iter().enumerate().map(|(i, c)| lite::cell(r, i, &c.type_name)).collect();
+                    w.row(&row)?;
+                    progress.store(w.rows(), Ordering::Relaxed);
+                    Ok(())
+                })
+                .await;
+                drop(s);
+                stop.disarm();
+                r.map_err(|e| match e {
+                    ExportError::Db(e) => ExportError::Db(stop.explain(e)),
+                    e => e,
+                })
+            }
             Conn::Es(_) | Conn::Mongo(_) => Ok(()),
         };
         if let Err(ExportError::Write(_)) = &result {
@@ -941,8 +1001,8 @@ impl Session {
             let _ = self.cancel_handle().cancel().await;
         }
         result?;
-        // MySQL, no rows: the header still names the columns, when the statement can be prepared.
-        if d == Dialect::MySql && w.rows() == 0 {
+        // MySQL / SQLite, no rows: the header still names the columns, when the statement can be prepared.
+        if matches!(d, Dialect::MySql | Dialect::Sqlite) && w.rows() == 0 {
             let cols = self.columns_of(strip(sql)).await.unwrap_or_default();
             w.columns(&cols)?;
         }
@@ -965,7 +1025,8 @@ impl Session {
         }
         let w = wrap::build_count(sql, d, filters, &cols);
         let types = (d == Dialect::Postgres).then(|| vec!["int8".to_string()]);
-        let raw = self.fetch(&w.sql, &w.params, types.as_deref(), None, 1, false).await.map_err(|e| DbError::from_sqlx(e, w.prefix_chars, w.inner_chars))?;
+        let raw = self.fetch(&w.sql, &w.params, types.as_deref(), None, 1, false).await;
+        let raw = raw.map_err(|e| self.explain(DbError::from_sqlx(e, w.prefix_chars, w.inner_chars)))?;
         match raw.rows.first().and_then(|r| r.first()) {
             Some(Value::Int(n)) => Ok(*n as u64),
             other => Err(DbError::msg(format!("unexpected count result: {other:?}"))),
@@ -1007,10 +1068,8 @@ impl Session {
         };
         let types: Option<Vec<String>> = (d == Dialect::Postgres && !params.is_empty()).then(|| known.iter().flatten().map(|c| c.type_name.clone()).collect());
         let describe_empty = kind != Kind::Other || sql.to_lowercase().contains("returning");
-        let mut raw = self
-            .fetch(&exec_sql, &params, types.as_deref(), known.as_deref(), limit, describe_empty)
-            .await
-            .map_err(|e| DbError::from_sqlx(e, prefix, len))?;
+        let raw = self.fetch(&exec_sql, &params, types.as_deref(), known.as_deref(), limit, describe_empty).await;
+        let mut raw = raw.map_err(|e| self.explain(DbError::from_sqlx(e, prefix, len)))?;
         let mut has_more = false;
         if wrapped {
             has_more = raw.rows.len() > page.size as usize;
@@ -1055,6 +1114,7 @@ impl Session {
         let cols = match &mut self.conn {
             Conn::Pg(c) => c.prepare(sql).await.map_err(e)?.columns().iter().map(|c| (c.name().to_string(), pg_name(c.type_info()), c.type_info().oid().map(|o| o.0))).collect(),
             Conn::My(c) => c.prepare(sql).await.map_err(e)?.columns().iter().map(|c| (c.name().to_string(), c.type_info().name().to_string(), None)).collect(),
+            Conn::Lite(c) => c.prepare(sql).await.map_err(e)?.columns().iter().map(|c| (c.name().to_string(), lite::type_name(c.type_info()), None)).collect(),
             Conn::Es(_) | Conn::Mongo(_) => Vec::new(),
         };
         Ok(self.name_columns(cols).await)
@@ -1150,8 +1210,52 @@ impl Session {
                 let rows = rows.iter().map(|r| columns.iter().enumerate().map(|(i, c)| my_value(r, i, &c.type_name)).collect()).collect();
                 Ok(Raw { columns, rows, affected, truncated, extra_sets })
             }
+            Conn::Lite(c) => {
+                let stop = lite_stop(&self.opts);
+                stop.arm(self.timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis));
+                let stream = if params.is_empty() {
+                    sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_many(&mut *c)
+                } else {
+                    params.iter().fold(sqlx::query(AssertSqlSafe(sql.to_string())), |q, p| q.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
+                };
+                let drained = drain(stream, limit, |q| q.rows_affected()).await;
+                stop.disarm();
+                let (rows, affected, truncated, extra_sets) = drained?;
+                let mut columns: Vec<Column> = match rows.first() {
+                    Some(r) => r.columns().iter().map(|c| Column { name: c.name().to_string(), type_name: lite::type_name(c.type_info()) }).collect(),
+                    None if describe_empty => match c.prepare(sql_str(sql)).await {
+                        Ok(s) => s.columns().iter().map(|c| Column { name: c.name().to_string(), type_name: lite::type_name(c.type_info()) }).collect(),
+                        Err(_) => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                // The wrapper's columns lose the declared type that the statement's own have.
+                for (c, k) in columns.iter_mut().zip(known.unwrap_or_default()) {
+                    if c.type_name == "NULL" {
+                        c.type_name = k.type_name.clone();
+                    }
+                }
+                let rows: Vec<Vec<Value>> = rows.iter().map(|r| columns.iter().enumerate().map(|(i, c)| lite::cell(r, i, &c.type_name)).collect()).collect();
+                // An expression has no declared type: name it by what it holds.
+                for (i, c) in columns.iter_mut().enumerate() {
+                    if c.type_name == "NULL"
+                        && let Some(t) = rows.iter().find_map(|r| r.get(i).and_then(lite::held_type))
+                    {
+                        c.type_name = t.into();
+                    }
+                }
+                Ok(Raw { columns, rows, affected, truncated, extra_sets })
+            }
             // `run_once` / `count` answer Elasticsearch and MongoDB before any SQL is built.
             Conn::Es(_) | Conn::Mongo(_) => Ok(Raw { columns: Vec::new(), rows: Vec::new(), affected: 0, truncated: false, extra_sets: 0 }),
+        }
+    }
+
+    /// A SQLite statement stopped by its progress handler says why (cancel or timeout).
+    fn explain(&self, e: DbError) -> DbError {
+        match &self.conn {
+            Conn::Lite(_) => lite_stop(&self.opts).explain(e),
+            _ => e,
         }
     }
 
@@ -1221,6 +1325,14 @@ async fn each_row<Q, R>(s: &mut (impl Stream<Item = SqlxResult<Either<Q, R>>> + 
         }
     }
     Ok(())
+}
+
+/// What the SQLite progress handler of this session checks (a fresh one for other drivers).
+fn lite_stop(cell: &LiveCell) -> Arc<lite::Stop> {
+    match &cell.lock().unwrap().opts {
+        Opts::Lite(_, s) => s.clone(),
+        _ => Arc::default(),
+    }
 }
 
 /// The server (or, for MongoDB, the client) stopped the statement at its timeout.

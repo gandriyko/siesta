@@ -1,4 +1,4 @@
-//! Splits a query file into statements with positions: `.sql` (Postgres / MySQL dialects),
+//! Splits a query file into statements with positions: `.sql` (Postgres / MySQL / SQLite dialects),
 //! Elasticsearch `.es` files (requests, see [`es`]) and MongoDB `.mongodb.js` files (mongosh
 //! calls, see [`mongo`]).
 //!
@@ -24,6 +24,8 @@ pub enum Dialect {
     Elastic,
     /// MongoDB calls in mongosh syntax (`.mongodb.js` files).
     Mongo,
+    /// SQLite database files.
+    Sqlite,
 }
 
 impl Dialect {
@@ -32,13 +34,13 @@ impl Dialect {
         match self {
             Dialect::Elastic => "#",
             Dialect::Mongo => "//",
-            Dialect::Postgres | Dialect::MySql => "--",
+            Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => "--",
         }
     }
 
-    /// Postgres or MySQL: statements are SQL.
+    /// Postgres, MySQL or SQLite: statements are SQL.
     pub fn is_sql(self) -> bool {
-        matches!(self, Dialect::Postgres | Dialect::MySql)
+        matches!(self, Dialect::Postgres | Dialect::MySql | Dialect::Sqlite)
     }
 }
 
@@ -198,7 +200,7 @@ pub fn split(src: &str, dialect: Dialect) -> SqlFile {
     match dialect {
         Dialect::Elastic => return es::split(src),
         Dialect::Mongo => return mongo::split(src),
-        Dialect::Postgres | Dialect::MySql => {}
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
     }
     split_words(src, dialect, false).0
 }
@@ -211,6 +213,8 @@ fn split_words(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'
         src,
         b: src.as_bytes(),
         pg: dialect == Dialect::Postgres,
+        lite: dialect == Dialect::Sqlite,
+        block: 0,
         out: SqlFile::default(),
         delim: ";".into(),
         start: None,
@@ -237,6 +241,11 @@ struct Splitter<'a> {
     src: &'a str,
     b: &'a [u8],
     pg: bool,
+    /// SQLite: `[name]` identifiers, no backslash escapes, no `#` comments, trigger bodies.
+    lite: bool,
+    /// SQLite `CREATE TRIGGER … BEGIN … END`: open `BEGIN` / `CASE` blocks; a `;` inside one is
+    /// part of the trigger.
+    block: u32,
     out: SqlFile,
     delim: String,
     /// First token of the current statement.
@@ -269,6 +278,12 @@ impl<'a> Splitter<'a> {
             }
             let at_line_start = std::mem::replace(&mut line_start, false);
             if b[i..].starts_with(self.delim.as_bytes()) {
+                if self.block > 0 {
+                    self.touch(i);
+                    i += 1;
+                    self.last = i;
+                    continue;
+                }
                 self.finish();
                 i += self.delim.len();
                 continue;
@@ -276,7 +291,7 @@ impl<'a> Splitter<'a> {
             if c == b'-'
                 && b.get(i + 1) == Some(&b'-')
                 // MySQL: `--` starts a comment only before whitespace or a control char.
-                && (self.pg || b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
+                && (self.pg || self.lite || b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
             {
                 // Postgres ends it at `\r` too: past it the server runs code this lexer would skip.
                 let end = if self.pg { b[i..].iter().position(|&c| c == b'\n' || c == b'\r').map_or(b.len(), |p| i + p) } else { line_end(b, i) };
@@ -284,7 +299,7 @@ impl<'a> Splitter<'a> {
                 i = end;
                 continue;
             }
-            if c == b'#' && !self.pg {
+            if c == b'#' && !self.pg && !self.lite {
                 i = line_end(b, i);
                 continue;
             }
@@ -292,7 +307,7 @@ impl<'a> Splitter<'a> {
                 i = self.block_comment(i);
                 continue;
             }
-            if at_line_start && !self.pg && is_word_start(c) {
+            if at_line_start && !self.pg && !self.lite && is_word_start(c) {
                 let end = word_end(b, i);
                 if self.src[i..end].eq_ignore_ascii_case("delimiter") {
                     i = self.delimiter_command(i, end);
@@ -301,9 +316,10 @@ impl<'a> Splitter<'a> {
             }
             self.touch(i);
             i = match c {
-                b'\'' => self.quoted(i, b'\'', !self.pg),
-                b'"' => self.quoted(i, b'"', !self.pg),
+                b'\'' => self.quoted(i, b'\'', !self.pg && !self.lite),
+                b'"' => self.quoted(i, b'"', !self.pg && !self.lite),
                 b'`' if !self.pg => self.quoted(i, b'`', false),
+                b'[' if self.lite => self.bracketed(i),
                 b'$' if self.pg => self.dollar(i),
                 b':' if b.get(i + 1) == Some(&b':') => i + 2,
                 // Not under a `DELIMITER`: a routine body keeps its colons.
@@ -320,6 +336,11 @@ impl<'a> Splitter<'a> {
                     }
                     None => i + 1,
                 },
+                // SQLite `PRAGMA name = value` sets: the classifier must see the `=`.
+                b'=' if self.words.first().is_some_and(|(_, w)| w.eq_ignore_ascii_case("pragma")) => {
+                    self.words.push((self.depth, &self.src[i..i + 1]));
+                    i + 1
+                }
                 b'(' => {
                     self.depth += 1;
                     i + 1
@@ -332,6 +353,9 @@ impl<'a> Splitter<'a> {
                     let end = word_end(b, i);
                     let word = &self.src[i..end];
                     self.words.push((self.depth, word));
+                    if self.lite {
+                        self.trigger_block(word);
+                    }
                     if self.pg && word.eq_ignore_ascii_case("e") && b.get(end) == Some(&b'\'') {
                         self.quoted(end, b'\'', true) // E'…' with backslash escapes
                     } else {
@@ -377,6 +401,33 @@ impl<'a> Splitter<'a> {
         }
         self.words.clear();
         self.depth = 0;
+        self.block = 0;
+    }
+
+    /// SQLite: follows the `BEGIN … END` body of a `CREATE [TEMP] TRIGGER` (and the `CASE … END`
+    /// inside it) after `word` was read, so its `;` don't end the statement.
+    fn trigger_block(&mut self, word: &str) {
+        let w: Vec<&str> = self.words.iter().take(3).map(|(_, w)| *w).collect();
+        let trigger = w.len() >= 2 && is(w[0], &["create"]) && (is(w[1], &["trigger"]) || (is(w[1], &["temp", "temporary"]) && w.get(2).is_some_and(|t| is(t, &["trigger"]))));
+        if !trigger {
+            return;
+        }
+        if is(word, &["begin"]) || (self.block > 0 && is(word, &["case"])) {
+            self.block += 1;
+        } else if self.block > 0 && is(word, &["end"]) {
+            self.block -= 1;
+        }
+    }
+
+    /// SQLite `[name]`: no escapes, ends at the first `]`.
+    fn bracketed(&mut self, i: usize) -> usize {
+        match self.b[i + 1..].iter().position(|&c| c == b']') {
+            Some(p) => i + 2 + p,
+            None => {
+                self.diag(i..self.b.len(), Severity::Error, "Unclosed [");
+                self.b.len()
+            }
+        }
     }
 
     fn diag(&mut self, range: Range<usize>, severity: Severity, message: impl Into<String>) {
@@ -505,7 +556,7 @@ fn explain_inner<'w, 'a>(words: &'w [(u32, &'a str)]) -> Option<(&'w [(u32, &'a 
     if !analyze_first && !is(first, &["explain"]) {
         return None;
     }
-    let options = ["analyze", "analyse", "verbose", "extended", "partitions", "format", "json", "tree", "traditional"];
+    let options = ["analyze", "analyse", "verbose", "extended", "partitions", "format", "json", "tree", "traditional", "query", "plan"];
     let at = 1 + words[1..].iter().position(|(d, w)| *d == 0 && !is(w, &options))?;
     let runs = analyze_first || words[1..at].iter().any(|(_, w)| is(w, &["analyze", "analyse"]));
     Some((&words[at..], runs))
@@ -523,6 +574,9 @@ fn classify(words: &[(u32, &str)]) -> Kind {
     if is(first, &["show", "describe", "desc"]) {
         return Kind::Read;
     }
+    if is(first, &["pragma"]) {
+        return pragma_kind(words);
+    }
     if is(first, &["with"]) {
         // ponytail: a column named `delete` / `update` in a CTE makes it Other (just not wrapped).
         // Postgres can't nest a data-modifying WITH in a subquery, so any DML word disqualifies.
@@ -535,6 +589,34 @@ fn classify(words: &[(u32, &str)]) -> Kind {
     let top: Vec<&str> = words.iter().filter(|(d, _)| *d == 0).map(|(_, w)| *w).collect();
     let locks = top.windows(2).any(|p| is(p[0], &["for"]) && is(p[1], &["update", "share", "no", "key"]));
     if locks || top.iter().any(|w| is(w, &["into"])) { Kind::Other } else { Kind::Query }
+}
+
+/// SQLite pragmas that only report something, also with an argument (`table_info(t)`).
+const PRAGMA_READS: &[&str] = &[
+    "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check",
+    "quick_check", "database_list", "collation_list", "function_list", "module_list", "pragma_list", "compile_options", "data_version", "freelist_count",
+    "page_count", "schema_version", "user_version", "application_id", "encoding", "journal_mode", "foreign_keys", "page_size", "cache_size", "busy_timeout",
+    "synchronous", "auto_vacuum", "query_only", "recursive_triggers", "temp_store", "locking_mode", "max_page_count", "secure_delete", "legacy_alter_table",
+];
+
+/// SQLite `PRAGMA`: a read when it only reports (`PRAGMA user_version`, `PRAGMA table_info(t)`);
+/// setting a value (`= …`) or a pragma that acts (`optimize`, `wal_checkpoint`…) is `Other`.
+fn pragma_kind(words: &[(u32, &str)]) -> Kind {
+    // `PRAGMA [schema.]name`: the word lexer drops the dot.
+    let name = match words {
+        [_, (_, s), (_, n), ..] if PRAGMA_READS.iter().any(|p| n.eq_ignore_ascii_case(p)) && !PRAGMA_READS.iter().any(|p| s.eq_ignore_ascii_case(p)) => *n,
+        [_, (_, n), ..] => *n,
+        _ => return Kind::Other,
+    };
+    let reads = PRAGMA_READS.iter().any(|p| name.eq_ignore_ascii_case(p));
+    if words.iter().any(|(_, w)| *w == "=") {
+        return Kind::Other;
+    }
+    // A value in parentheses is an argument for the reads that take one, and a setting for the
+    // others (`journal_mode(WAL)` sets).
+    let has_arg = words.iter().any(|(d, _)| *d > 0);
+    let with_arg = ["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check"];
+    if reads && (!has_arg || with_arg.iter().any(|p| name.eq_ignore_ascii_case(p))) { Kind::Read } else { Kind::Other }
 }
 
 /// The statement (text as returned by `Statement::text`) needs a confirmation on a protected connection:
@@ -788,6 +870,37 @@ mod tests {
         }
         assert!(read_only_violation("SELECT 1 /* plain */", MY).is_none());
         assert!(read_only_violation("SELECT 1 /*! not mysql */", PG).is_none());
+    }
+
+    #[test]
+    fn sqlite() {
+        let lt = Dialect::Sqlite;
+        assert_eq!(texts(r"SELECT 'a\'; SELECT [x;y] FROM t # z; SELECT 2", lt), [r"SELECT 'a\'", "SELECT [x;y] FROM t # z", "SELECT 2"]);
+        assert_eq!(texts("SELECT 1 --x\n; SELECT 2", lt), ["SELECT 1", "SELECT 2"]);
+        let trig = "CREATE TEMP TRIGGER t AFTER INSERT ON a WHEN new.x > 0 BEGIN\n  UPDATE b SET n = CASE WHEN n > 0 THEN n END;\n  DELETE FROM c;\nEND";
+        assert_eq!(texts(&format!("{trig};\nSELECT 1;"), lt), [trig, "SELECT 1"]);
+        assert_eq!(texts("BEGIN; SELECT 1; END;", lt), ["BEGIN", "SELECT 1", "END"]);
+        let kind = |sql: &str| split(sql, lt).statements[0].kind;
+        for (sql, k) in [
+            ("PRAGMA table_info(t)", Kind::Read),
+            ("PRAGMA main.table_info('t')", Kind::Read),
+            ("PRAGMA user_version", Kind::Read),
+            ("PRAGMA foreign_keys", Kind::Read),
+            ("PRAGMA foreign_keys = ON", Kind::Other),
+            ("PRAGMA main.user_version = 3", Kind::Other),
+            ("PRAGMA journal_mode(WAL)", Kind::Other),
+            ("PRAGMA optimize", Kind::Other),
+            ("PRAGMA wal_checkpoint(TRUNCATE)", Kind::Other),
+            ("EXPLAIN QUERY PLAN SELECT * FROM t", Kind::Read),
+            ("ATTACH 'x.db' AS x", Kind::Other),
+        ] {
+            assert_eq!(kind(sql), k, "{sql}");
+        }
+        assert!(read_only_violation("PRAGMA table_info(t)", lt).is_none());
+        assert!(read_only_violation("PRAGMA query_only = 0", lt).is_some());
+        assert!(read_only_violation("VACUUM", lt).is_some());
+        assert_eq!(destructive_reason("DELETE FROM [t]", lt), Some("DELETE without WHERE"));
+        assert!(is_explain("EXPLAIN QUERY PLAN SELECT 1", lt));
     }
 
     fn texts(src: &str, d: Dialect) -> Vec<&str> {

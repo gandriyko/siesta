@@ -58,6 +58,7 @@ const START: &[&str] = &[
 ];
 const START_PG: &[&str] = &["TABLE", "VACUUM", "ANALYZE", "SHOW", "COPY"];
 const START_MY: &[&str] = &["SHOW", "DESCRIBE", "USE", "START TRANSACTION"];
+const START_LITE: &[&str] = &["PRAGMA", "EXPLAIN QUERY PLAN", "VACUUM", "ATTACH DATABASE", "BEGIN"];
 const SNIPPETS: &[(&str, &str)] = &[
     ("SELECT * FROM", "SELECT * FROM "),
     ("SELECT count(*) FROM", "SELECT count(*) FROM "),
@@ -74,6 +75,7 @@ const FUNCS: &[&str] = &["count", "sum", "avg", "min", "max", "coalesce", "nulli
 const FUNCS_PG: &[&str] = &[
     "now", "date_trunc", "extract", "to_char", "string_agg", "array_agg", "jsonb_build_object", "jsonb_agg", "generate_series", "row_number", "age", "left",
 ];
+const FUNCS_LITE: &[&str] = &["ifnull", "iif", "instr", "printf", "substr", "replace", "trim", "strftime", "date", "datetime", "julianday", "unixepoch", "json_extract", "group_concat", "typeof", "total", "random", "last_insert_rowid", "changes"];
 const FUNCS_MY: &[&str] = &["now", "curdate", "ifnull", "if", "concat_ws", "date_format", "date_add", "group_concat", "json_extract", "row_number", "left"];
 
 /// Names that must be quoted even though they look plain.
@@ -83,12 +85,12 @@ const RESERVED: &[&str] = &[
     "right", "select", "table", "then", "to", "union", "unique", "user", "using", "when", "where", "with",
 ];
 
-/// Postgres folds unquoted names to lower case, MySQL keeps them as written.
+/// Postgres folds unquoted names to lower case, MySQL and SQLite keep them as written.
 fn plain(d: Dialect, name: &str) -> bool {
     let ok = |i: usize, c: char| match d {
         Dialect::Postgres => c.is_ascii_lowercase() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$')),
         // Elastic / Mongo have their own completion (`es`, `mongo`) and never quote SQL names.
-        Dialect::MySql | Dialect::Elastic | Dialect::Mongo => c.is_ascii_alphabetic() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$')),
+        Dialect::MySql | Dialect::Sqlite | Dialect::Elastic | Dialect::Mongo => c.is_ascii_alphabetic() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$')),
     };
     !name.is_empty() && name.chars().enumerate().all(|(i, c)| ok(i, c)) && !RESERVED.contains(&name.to_ascii_lowercase().as_str())
 }
@@ -142,6 +144,7 @@ enum End {
 fn lex(src: &str, d: Dialect) -> (Vec<Tok>, End) {
     let b = src.as_bytes();
     let my = d == Dialect::MySql;
+    let lite = d == Dialect::Sqlite;
     let (mut i, mut toks) = (0, vec![]);
     let push = |toks: &mut Vec<Tok>, t, s, e| toks.push(Tok { t, s, e });
     while i < b.len() {
@@ -161,7 +164,7 @@ fn lex(src: &str, d: Dialect) -> (Vec<Tok>, End) {
                 None => return (toks, End::Text),
             },
             b'\'' | b'"' | b'`' => {
-                let ident = c == b'`' && my || c == b'"' && !my;
+                let ident = c == b'`' && (my || lite) || c == b'"' && !my;
                 let mut j = i + 1;
                 loop {
                     if j >= b.len() {
@@ -182,7 +185,7 @@ fn lex(src: &str, d: Dialect) -> (Vec<Tok>, End) {
                 if ident { push(&mut toks, T::Quoted, i + 1, j) } else { push(&mut toks, T::Other, i, j + 1) }
                 i = j + 1;
             }
-            b'$' if !my => {
+            b'$' if !my && !lite => {
                 let n = b[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
                 if b.get(i + 1 + n) == Some(&b'$') && !b.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     let tag = &src[i..i + n + 2];
@@ -345,7 +348,11 @@ fn words(list: &[&str], kind: Kind, detail: &str) -> Vec<Item> {
 }
 
 fn functions(d: Dialect) -> Vec<Item> {
-    let own = if d == Dialect::MySql { FUNCS_MY } else { FUNCS_PG };
+    let own = match d {
+        Dialect::MySql => FUNCS_MY,
+        Dialect::Sqlite => FUNCS_LITE,
+        _ => FUNCS_PG,
+    };
     FUNCS.iter().chain(own).map(|f| Item { label: format!("{f}()"), insert: format!("{f}("), detail: "function".into(), kind: Kind::Function }).collect()
 }
 
@@ -412,7 +419,7 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, schema: Option<&Schema>, 
     match d {
         Dialect::Elastic => return es::complete(text, cursor, schema),
         Dialect::Mongo => return mongo::complete(text, cursor, schema),
-        Dialect::Postgres | Dialect::MySql => {}
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
     }
     let none = Completion::default();
     if cursor > text.len() || !text.is_char_boundary(cursor) {
@@ -506,7 +513,15 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, schema: Option<&Schema>, 
 
     let Some(before) = before else {
         let mut items = words(START, Kind::Keyword, "");
-        items.extend(words(if d == Dialect::MySql { START_MY } else { START_PG }, Kind::Keyword, ""));
+        items.extend(words(
+            match d {
+                Dialect::MySql => START_MY,
+                Dialect::Sqlite => START_LITE,
+                _ => START_PG,
+            },
+            Kind::Keyword,
+            "",
+        ));
         items.extend(SNIPPETS.iter().map(|(l, i)| Item { label: l.to_string(), insert: i.to_string(), detail: "snippet".into(), kind: Kind::Snippet }));
         return finish(at, word, items);
     };

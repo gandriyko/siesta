@@ -150,7 +150,8 @@ fn literal(value: &str, quoted: bool, dialect: Dialect) -> (String, &'static [&'
     if !quoted && number(value) {
         return (value.into(), &[]);
     }
-    if !value.contains('\\') {
+    // SQLite strings have no backslash escapes.
+    if !value.contains('\\') || dialect == Dialect::Sqlite {
         return (format!("'{}'", value.replace('\'', "''")), &[]);
     }
     // With a backslash a quoted string reads differently by `standard_conforming_strings` /

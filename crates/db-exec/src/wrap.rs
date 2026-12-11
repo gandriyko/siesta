@@ -82,7 +82,7 @@ fn like_contains(v: &str) -> String {
 pub fn quote_ident(d: Dialect, name: &str) -> String {
     match d {
         // Elastic and Mongo never build SQL; their field names are plain JSON keys.
-        Dialect::Postgres | Dialect::Elastic | Dialect::Mongo =>format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Elastic | Dialect::Mongo => format!("\"{}\"", name.replace('"', "\"\"")),
         Dialect::MySql => format!("`{}`", name.replace('`', "``")),
     }
 }
@@ -119,10 +119,22 @@ fn where_clause(d: Dialect, filters: &[(String, String)], cols: &[Column], param
         let typed = if pg { PG_TYPED.contains(&ty) } else { ty != "JSON" };
         let lhs = if typed { q.clone() } else { textual.clone() };
         // `cast`: compare as the column type (not for LIKE patterns, which are always text).
+        // SQLite: a value bound as text never equals a number in a column without affinity (an
+        // expression), so numbers are compared as numbers: in numeric columns, and in untyped ones
+        // (`NULL`: an expression) when the value is a number.
+        let lite_numeric = d == Dialect::Sqlite && matches!(ty, "INTEGER" | "REAL" | "NUMERIC" | "BOOLEAN");
+        let lite_untyped = d == Dialect::Sqlite && matches!(ty, "NULL" | "");
         let mut push = |v: String, cast: bool| -> String {
+            let lite_number = lite_numeric || (lite_untyped && v.trim().parse::<f64>().is_ok());
             params.push(v);
             let ph = if pg { format!("${}", params.len()) } else { "?".to_string() };
-            if pg && typed && cast { format!("CAST({ph} AS {ty})") } else { ph }
+            if pg && typed && cast {
+                format!("CAST({ph} AS {ty})")
+            } else if lite_number && cast {
+                format!("CAST({ph} AS NUMERIC)")
+            } else {
+                ph
+            }
         };
         parts.push(match cond {
             Cond::IsNull => format!("{q} IS NULL"),
@@ -163,11 +175,12 @@ pub(crate) fn has_filters(page: &Page) -> bool {
     page.filters.iter().any(|(_, t)| parse_filter(t).is_some())
 }
 
-/// MySQL / MariaDB, plain page (no filters, no sort), no top-level `LIMIT`: the page's
+/// MySQL / MariaDB and SQLite, plain page (no filters, no sort), no top-level `LIMIT`: the page's
 /// `LIMIT … OFFSET …` is appended to the statement itself. Wrapping would drop its `ORDER BY`
-/// (MariaDB ignores it in a derived table without `LIMIT`) and fail on repeated column names.
+/// (MariaDB ignores it in a derived table without `LIMIT`; SQLite doesn't promise to keep it)
+/// and fail on repeated column names.
 pub(crate) fn appends(sql: &str, d: Dialect, page: &Page) -> bool {
-    if d != Dialect::MySql || has_filters(page) || !page.sort.is_empty() {
+    if !matches!(d, Dialect::MySql | Dialect::Sqlite) || has_filters(page) || !page.sort.is_empty() {
         return false;
     }
     let tl = sql_split::top_level(strip(sql), d);
@@ -177,8 +190,8 @@ pub(crate) fn appends(sql: &str, d: Dialect, page: &Page) -> bool {
 /// The first column name that appears twice (`SELECT * FROM a JOIN b` with `id` in both):
 /// such a statement cannot be a derived table in MySQL, and its columns are ambiguous in filters.
 pub(crate) fn duplicate_column(cols: &[Column], d: Dialect) -> Option<&str> {
-    // MySQL column names are case-insensitive.
-    let same = |a: &str, b: &str| if d == Dialect::MySql { a.eq_ignore_ascii_case(b) } else { a == b };
+    // MySQL and SQLite column names are case-insensitive.
+    let same = |a: &str, b: &str| if matches!(d, Dialect::MySql | Dialect::Sqlite) { a.eq_ignore_ascii_case(b) } else { a == b };
     cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|p| same(&p.name, &c.name))).map(|(_, c)| c.name.as_str())
 }
 
@@ -216,11 +229,16 @@ fn derived(inner: &str, d: Dialect, page: &Page, cols: &[Column], limit: Option<
     };
     // MariaDB drops the inner `ORDER BY` of a derived table without `LIMIT`; with no user sort
     // (which would decide the order itself) the idiom below keeps it.
-    let keep_order = d == Dialect::MySql && page.sort.is_empty() && {
+    // SQLite keeps it in practice; `LIMIT -1` (no limit) makes it certain.
+    let keep_order = matches!(d, Dialect::MySql | Dialect::Sqlite) && page.sort.is_empty() && {
         let tl = sql_split::top_level(inner, d);
         tl.order_by && !tl.limit
     };
-    let keep = if keep_order { "\nLIMIT 18446744073709551615" } else { "" };
+    let keep = match (keep_order, d) {
+        (false, _) => "",
+        (true, Dialect::Sqlite) => "\nLIMIT -1",
+        (true, _) => "\nLIMIT 18446744073709551615",
+    };
     // The newline keeps a trailing `-- comment` in the statement from swallowing `)`.
     let sql = format!("{prefix}{inner}{keep}\n) AS q{wh}{order}{}", limit.unwrap_or_default());
     Wrapped { sql, params, prefix_chars: prefix.chars().count(), inner_chars: inner.chars().count() }
@@ -291,6 +309,21 @@ mod tests {
     #[test]
     fn like_escaping() {
         assert_eq!(like_contains("50%_|x"), "%50|%|_||x%");
+    }
+
+    #[test]
+    fn sqlite_pages() {
+        let lt = Dialect::Sqlite;
+        let page = Page { offset: 20, size: 10, ..Page::default() };
+        assert_eq!(build("SELECT * FROM t ORDER BY a;", lt, &page, &[]).sql, "SELECT * FROM t ORDER BY a\nLIMIT 11 OFFSET 20");
+        let filtered = Page { filters: vec![f("n", ">2"), f("s", "a_b")], ..page };
+        let w = build("SELECT count(*) AS n, s FROM t GROUP BY s ORDER BY s", lt, &filtered, &[col("n", "INTEGER"), col("s", "TEXT")]);
+        assert_eq!(
+            w.sql,
+            "SELECT * FROM (SELECT count(*) AS n, s FROM t GROUP BY s ORDER BY s\nLIMIT -1\n) AS q\nWHERE q.\"n\" > CAST(? AS NUMERIC) AND CAST(q.\"s\" AS CHAR) LIKE ? ESCAPE '|'\nLIMIT 11 OFFSET 20"
+        );
+        assert_eq!(w.params, vec!["2".to_string(), "%a|_b%".to_string()]);
+        assert_eq!(duplicate_column(&[col("Id", "INTEGER"), col("id", "INTEGER")], lt), Some("id"));
     }
 
     #[test]

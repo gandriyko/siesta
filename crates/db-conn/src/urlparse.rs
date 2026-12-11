@@ -60,12 +60,18 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
             "mysql" | "mariadb" | "pymysql" | "mysqldb" | "mysqlconnector" | "aiomysql" | "asyncmy" => Some(Driver::MySql),
             "http" | "https" => Some(Driver::Elastic),
             "mongodb" => Some(Driver::Mongo),
+            "sqlite" | "sqlite3" => Some(Driver::Sqlite),
             _ => None,
         })
         .ok_or("Unsupported scheme")?;
     // The fields hold one host; several stay in the url.
     if driver == Driver::Mongo && (!matches!(scheme, "mongodb" | "mongodb+srv") || rest.split(['/', '?']).next().unwrap_or("").contains(',')) {
         return Err(MONGO_URL_KEPT.into());
+    }
+    if driver == Driver::Sqlite {
+        // `sqlite:///abs/file.db` or `sqlite://file.db`: the rest is the file (no host, no user).
+        let path = decode(rest.split(['?', '#']).next().unwrap_or_default());
+        return if path.is_empty() { Err("Missing file path".into()) } else { Ok(ParsedUrl { driver: Some(driver), database: path, ..Default::default() }) };
     }
     let srv = scheme == "mongodb+srv";
     if driver == Driver::Elastic {

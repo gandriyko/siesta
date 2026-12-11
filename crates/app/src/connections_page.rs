@@ -41,6 +41,9 @@ fn target_of(c: &Connection) -> String {
 }
 
 fn direct_target(c: &Connection) -> String {
+    if c.driver == Driver::Sqlite {
+        return c.database.clone().unwrap_or_default();
+    }
     if c.url.is_some() {
         return db_conn::masked(c)["url"].as_str().unwrap_or_default().to_string();
     }
@@ -85,6 +88,7 @@ pub(crate) fn build_rows(c: &Connections, current: Option<&str>, filter: &str) -
             let driver = match r.driver {
                 Some(Driver::Postgres) => "postgres",
                 Some(Driver::MySql) => "mysql mariadb",
+                Some(Driver::Sqlite) => "sqlite",
                 Some(Driver::Elastic) => "elasticsearch",
                 Some(Driver::Mongo) => "mongodb",
                 None => "",
@@ -192,6 +196,7 @@ impl ConnectionsPage {
         let driver = match r.driver {
             Some(Driver::Postgres) => "Postgres",
             Some(Driver::MySql) => "MySQL",
+            Some(Driver::Sqlite) => "SQLite",
             Some(Driver::Elastic) => "Elasticsearch",
             Some(Driver::Mongo) => "MongoDB",
             None => "?",

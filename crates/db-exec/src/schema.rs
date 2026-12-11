@@ -1,4 +1,5 @@
-//! Database structure from `information_schema` (plus `pg_index` for Postgres indexes), and table DDL.
+//! Database structure from `information_schema` (plus `pg_index` for Postgres indexes; SQLite's
+//! `pragma_*` table functions), and table DDL.
 //!
 //! [`Schema`] is plain serde data: the GUI's DB tab, autocomplete, the on-disk cache and
 //! `siesta schema` all read it.
@@ -11,7 +12,7 @@ use crate::{DbError, Page, Session, Value, quote_ident};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     /// Sorted by name. Postgres: every non-system schema; MySQL: the current database, or all
-    /// non-system databases when the connection has none.
+    /// non-system databases when the connection has none; SQLite: `main` and attached files.
     pub schemas: Vec<SchemaNode>,
 }
 
@@ -106,7 +107,7 @@ impl Session {
     /// Databases the credentials can connect to. Postgres: not templates, `allowconn`, `CONNECT`
     /// privilege; MySQL / MariaDB: `SHOW DATABASES` with the system ones last.
     pub async fn databases(&mut self) -> Result<Vec<String>, DbError> {
-        if self.dialect() == Dialect::Elastic {
+        if matches!(self.dialect(), Dialect::Elastic | Dialect::Sqlite) {
             return Ok(Vec::new());
         }
         if let crate::Conn::Mongo(m) = &self.conn {
@@ -143,7 +144,22 @@ impl Session {
             return Ok(Schema { schemas: vec![SchemaNode { name: m.db.clone(), tables: m.collections(&self.spec).await? }] });
         }
         let pg = self.dialect() == Dialect::Postgres;
-        let (tables, columns, indexes) = if pg {
+        let (tables, columns, indexes) = if self.dialect() == Dialect::Sqlite {
+            // `temp` holds this session's own temporary tables; `sqlite_*` are internal.
+            let t = "SELECT schema, name, type FROM pragma_table_list WHERE schema <> 'temp' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND type IN ('table', 'view', 'virtual')";
+            (
+                format!("{t} ORDER BY 1, 2"),
+                format!(
+                    "SELECT t.schema, t.name, c.name, c.type, NOT c.\"notnull\" AND c.pk = 0, c.cid + 1, c.pk FROM ({t}) t \
+                     JOIN pragma_table_info(t.name, t.schema) c ORDER BY 1, 2, c.cid"
+                ),
+                format!(
+                    "SELECT t.schema, t.name, l.name, l.\"unique\", l.origin = 'pk', i.name FROM ({t}) t \
+                     JOIN pragma_index_list(t.name, t.schema) l JOIN pragma_index_info(l.name, t.schema) i \
+                     WHERE i.name IS NOT NULL ORDER BY 1, 2, 3, i.seqno"
+                ),
+            )
+        } else if pg {
             let w = "table_schema NOT IN ('pg_catalog','information_schema') AND table_schema NOT LIKE 'pg\\_%'";
             (
                 format!("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE {w} ORDER BY 1, 2"),
@@ -180,13 +196,15 @@ impl Session {
         };
         let mut out = Schema::default();
         for r in self.catalog(&tables).await? {
-            let kind = if text(&r[2]).contains("VIEW") { TableKind::View } else { TableKind::Table };
+            let kind = if text(&r[2]).to_ascii_uppercase().contains("VIEW") { TableKind::View } else { TableKind::Table };
             node(&mut out, &text(&r[0])).tables.push(Table { name: text(&r[1]), kind, columns: vec![], indexes: vec![] });
         }
         for r in self.catalog(&columns).await? {
             if let Some(t) = table(&mut out, &text(&r[0]), &text(&r[1])) {
                 let ordinal = int(&r[5]);
-                t.columns.push(ColumnInfo { name: text(&r[2]), data_type: text(&r[3]), nullable: flag(&r[4]), primary_key: false, ordinal });
+                // SQLite: `pk` names an `INTEGER PRIMARY KEY` too, which has no index.
+                let primary_key = r.get(6).is_some_and(|v| int(v) > 0);
+                t.columns.push(ColumnInfo { name: text(&r[2]), data_type: text(&r[3]), nullable: flag(&r[4]), primary_key, ordinal });
             }
         }
         for r in self.catalog(&indexes).await? {
@@ -199,7 +217,7 @@ impl Session {
         }
         for t in out.schemas.iter_mut().flat_map(|s| &mut s.tables) {
             for c in &mut t.columns {
-                c.primary_key = t.indexes.iter().any(|i| i.primary && i.columns.contains(&c.name));
+                c.primary_key |= t.indexes.iter().any(|i| i.primary && i.columns.contains(&c.name));
             }
         }
         Ok(out)
@@ -224,6 +242,21 @@ impl Session {
         }
         let d = self.dialect();
         let qualified = format!("{}.{}", quote_ident(d, schema), quote_ident(d, table));
+        if d == Dialect::Sqlite {
+            // As written: the table or view, then its indexes and triggers.
+            let rows = self
+                .catalog(&format!(
+                    "SELECT sql FROM {}.sqlite_schema WHERE tbl_name = {} AND sql IS NOT NULL \
+                     ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name",
+                    quote_ident(d, schema),
+                    lit(d, table)
+                ))
+                .await?;
+            if rows.is_empty() {
+                return Err(DbError { message: format!("no such table: {schema}.{table}"), ..Default::default() });
+            }
+            return Ok(rows.iter().map(|r| format!("{};", text(&r[0]).trim_end().trim_end_matches(';'))).collect::<Vec<_>>().join("\n"));
+        }
         if d == Dialect::MySql {
             let rows = self.catalog(&format!("SHOW CREATE TABLE {qualified}")).await?;
             return rows.first().and_then(|r| r.get(1)).map(text).ok_or_else(|| DbError { message: format!("no such table: {schema}.{table}"), ..Default::default() });

@@ -25,7 +25,7 @@ use gpui_component::{
 
 use crate::{Siesta, format, runner::RT};
 
-const DRIVERS: [(&str, Driver); 4] = [("Postgres", Driver::Postgres), ("MySQL / MariaDB", Driver::MySql), ("Elasticsearch", Driver::Elastic), ("MongoDB", Driver::Mongo)];
+const DRIVERS: [(&str, Driver); 5] = [("Postgres", Driver::Postgres), ("MySQL / MariaDB", Driver::MySql), ("SQLite", Driver::Sqlite), ("Elasticsearch", Driver::Elastic), ("MongoDB", Driver::Mongo)];
 
 /// The driver's default port (also the Port field's hint).
 fn default_port(d: Driver) -> &'static str {
@@ -34,6 +34,7 @@ fn default_port(d: Driver) -> &'static str {
         Driver::MySql => "3306",
         Driver::Elastic => "9200",
         Driver::Mongo => "27017",
+        Driver::Sqlite => "",
     }
 }
 
@@ -44,6 +45,7 @@ fn driver_hints(d: Driver) -> [String; 4] {
         Driver::MySql => ["mysql://user:password@host:3306/db (fills the fields below)".into(), "localhost".into(), "root".into(), "SET time_zone = '+00:00'".into()],
         Driver::Elastic => ["https://user:password@host:9200 (fills the fields below)".into(), "localhost".into(), "elastic (empty: the password is an API key)".into(), String::new()],
         Driver::Mongo => ["mongodb://user:password@host:27017/db?appName=x or mongodb+srv://… (fills the fields below)".into(), "localhost (empty: from the URL)".into(), "admin".into(), String::new()],
+        Driver::Sqlite => [String::new(), String::new(), String::new(), "PRAGMA foreign_keys = ON".into()],
     }
 }
 const MONGO_PROTOCOLS: [(&str, bool); 2] = [("mongodb://", false), ("mongodb+srv://", true)];
@@ -181,11 +183,12 @@ fn ssl_refused_note(driver: Option<Driver>, mode: Option<SslMode>) -> String {
 
 /// An Advanced field the current driver shows holds a value: the Advanced tab carries a dot.
 fn has_advanced(f: &ConnectionForm) -> bool {
-    let sql = f.driver.is_none_or(|d| matches!(d, Driver::Postgres | Driver::MySql));
+    let sql = f.driver.is_none_or(|d| matches!(d, Driver::Postgres | Driver::MySql | Driver::Sqlite));
     let pg = f.driver.is_none_or(|d| d == Driver::Postgres);
-    f.base.contains_key("ssh")
+    let lite = f.driver == Some(Driver::Sqlite);
+    (!lite && f.base.contains_key("ssh"))
         || f.socket
-        || f.ssl_mode.is_some()
+        || (!lite && f.ssl_mode.is_some())
         || (pg && !f.schema.trim().is_empty())
         || (sql && !f.init_sql.trim().is_empty())
         || !f.statement_timeout_ms.trim().is_empty()
@@ -326,7 +329,8 @@ impl ConnForm {
         if d == Driver::Mongo && self.srv {
             host = "cluster0.example.mongodb.net".into();
         }
-        for (input, hint) in [(&self.port, default_port(d).to_string()), (&self.url, url), (&self.host, host), (&self.user, user), (&self.init_sql, init)] {
+        let file = if d == Driver::Sqlite { "/path/to/app.db (~ for home)" } else { "" };
+        for (input, hint) in [(&self.port, default_port(d).to_string()), (&self.url, url), (&self.host, host), (&self.user, user), (&self.init_sql, init), (&self.database, file.to_string())] {
             input.update(cx, |s, cx| s.set_placeholder(hint.clone(), window, cx));
         }
         self.socket_hint(window, cx);
@@ -513,6 +517,21 @@ impl ConnForm {
 
     /// The ↻ in the Database field: connects with the form's values (a wrong database name doesn't
     /// block the list: it falls back to the server's default databases) and offers the databases the credentials can open.
+    /// SQLite: a picked file goes into the Database file field.
+    fn browse_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| {
+                this.database.update(cx, |s, cx| s.set_value(path.display().to_string(), window, cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn load_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let form = self.collect(cx);
         let conn = match form.to_connection(&self.dir, &self.keys, self.original.as_deref()) {
@@ -724,8 +743,14 @@ impl Render for ConnForm {
         let editing = self.original.is_some();
         // Elasticsearch is HTTP: no socket, database, schema or init SQL; the password may be an API key.
         // MongoDB: no socket, schema or init SQL either, but databases.
+        // SQLite is a file: no URL, server, user, password, SSH, socket or SSL.
         let es = self.driver == Some(Driver::Elastic);
-        let sql = self.driver.is_none_or(|d| matches!(d, Driver::Postgres | Driver::MySql));
+        let lite = self.driver == Some(Driver::Sqlite);
+        let sql = self.driver.is_none_or(|d| matches!(d, Driver::Postgres | Driver::MySql | Driver::Sqlite));
+        let file = lite.then(|| {
+            let browse = Button::new("conn-file-browse").icon(IconName::FolderOpen).ghost().xsmall().tooltip("Choose the database file").on_click(cx.listener(|this, _, window, cx| this.browse_file(window, cx)));
+            Self::field("Database file", muted, Input::new(&self.database).suffix(browse))
+        });
         let user = div().flex_1().min_w_0().child(field("User", &self.user));
         let dot = has_advanced(&self.collect(cx)).then(|| div().size(px(6.)).rounded_full().bg(cx.theme().primary));
         let tabs = TabBar::new("conn-tabs")
@@ -746,25 +771,27 @@ impl Render for ConnForm {
             .gap_2()
             .child(field("Name", &self.name))
             .child(Self::field("Driver", muted, driver))
-            .child(field("URL", &self.url))
-            .children(self.url_note.clone().map(|n| div().text_xs().text_color(muted).child(n)))
-            .child(
+            .when(!lite, |f| f.child(field("URL", &self.url)).children(self.url_note.clone().map(|n| div().text_xs().text_color(muted).child(n))))
+            .children(file)
+            .when(!lite, |f| f.child(
                 h_flex()
                     .gap_2()
                     .children(protocol.map(|p| div().w(px(160.)).child(Self::field("Protocol", muted, p))))
                     .child(div().flex_1().min_w_0().child(if self.socket { field("Socket", &self.socket_path) } else { field("Host", &self.host) }))
                     // An SRV host gets its port from DNS.
                     .child(div().w(px(100.)).child(Self::field("Port", muted, Input::new(&self.port).disabled(port_locked(self.socket, self.driver) || srv)))),
-            )
-            .when(!es, |f| f.child(Self::field("Database", muted, database)).children(db_note))
-            .child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle()))))
+            ))
+            .when(!es && !lite, |f| f.child(Self::field("Database", muted, database)).children(db_note))
+            .when(!lite, |f| f.child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle())))))
             .child(h_flex().gap_2().items_end().child(div().flex_1().child(Self::field("Color", muted, color))).child(div().flex_1().pb(px(7.)).child(flags)));
         let advanced = v_flex()
             .gap_2()
             // A socket is local: nothing to tunnel.
-            .child(Self::field("SSH", muted, Input::new(&self.ssh).disabled(self.socket)))
-            .child(div().text_xs().text_color(muted).child("Through `ssh` with your keys and ssh-agent. Host and port are as the SSH server sees them."))
-            .when(sql, |f| {
+            .when(!lite, |f| {
+                f.child(Self::field("SSH", muted, Input::new(&self.ssh).disabled(self.socket)))
+                    .child(div().text_xs().text_color(muted).child("Through `ssh` with your keys and ssh-agent. Host and port are as the SSH server sees them."))
+            })
+            .when(sql && !lite, |f| {
                 let locked = socket_locked(self.socket, self.ssh.read(cx).value().as_ref());
                 f.child(
                     Checkbox::new("conn-socket")
@@ -788,7 +815,7 @@ impl Render for ConnForm {
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(div().flex_1().child(Self::field(if es { "SSL mode (https)" } else if sql { "SSL mode" } else { "SSL mode (TLS)" }, muted, ssl)))
+                    .when(!lite, |r| r.child(div().flex_1().child(Self::field(if es { "SSL mode (https)" } else if sql { "SSL mode" } else { "SSL mode (TLS)" }, muted, ssl))))
                     .child(div().flex_1().child(field("Statement timeout (s)", &self.timeout).child(div().text_xs().text_color(muted).child("Empty: from settings. 0: no limit.")))),
             )
             .children(ssl_note.map(|n| div().text_xs().text_color(danger).child(n)))

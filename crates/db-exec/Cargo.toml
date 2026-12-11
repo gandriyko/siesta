@@ -7,8 +7,8 @@ license.workspace = true
 [dependencies]
 db-conn = { path = "../db-conn" }
 sql-split = { path = "../sql-split" }
-# Postgres values are decoded from server text, MySQL ones through chrono / json; no uuid or decimal crates needed.
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "mysql", "runtime-tokio", "tls-rustls", "json", "chrono"] }
+# Postgres values are decoded from server text, MySQL ones through chrono / json, SQLite ones by storage class; no uuid or decimal crates needed. SQLite is bundled (no system library).
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "mysql", "sqlite-bundled", "runtime-tokio", "tls-rustls", "json", "chrono"] }
 futures-util = { version = "0.3", default-features = false }
 # History timestamps; the version sqlx already brings in.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

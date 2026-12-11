@@ -89,6 +89,9 @@ pub enum Driver {
     /// MongoDB through the official driver. A `mongodb+srv://` URL, several hosts or URL options
     /// (`authSource`, `replicaSet`…) stay in `url`; the fields override its parts.
     Mongo,
+    /// A SQLite database file: `database` is its path (`~` expanded, relative to the connections
+    /// folder); no server, user, password, SSH or SSL.
+    Sqlite,
 }
 
 impl Driver {
@@ -99,7 +102,13 @@ impl Driver {
             Driver::MySql => "mysql",
             Driver::Elastic => "elasticsearch",
             Driver::Mongo => "mongodb",
+            Driver::Sqlite => "sqlite",
         }
+    }
+
+    /// A server reached over the network (not a local database file).
+    pub fn has_server(self) -> bool {
+        self != Driver::Sqlite
     }
 }
 
@@ -139,7 +148,7 @@ pub fn socket_candidates(driver: Driver) -> &'static [&'static str] {
     match driver {
         Driver::Postgres => &PG_SOCKET_DIRS,
         Driver::MySql => &MYSQL_SOCKETS,
-        Driver::Elastic | Driver::Mongo => &[],
+        Driver::Elastic | Driver::Mongo | Driver::Sqlite => &[],
     }
 }
 
@@ -153,7 +162,7 @@ pub fn detect_socket_in(driver: Driver, port: Option<u16>, candidates: &[&str], 
     candidates.iter().map(PathBuf::from).find(|c| match driver {
         Driver::Postgres => exists(&c.join(format!(".s.PGSQL.{}", port.unwrap_or(5432)))),
         Driver::MySql => exists(c),
-        Driver::Elastic | Driver::Mongo => false,
+        Driver::Elastic | Driver::Mongo | Driver::Sqlite => false,
     })
 }
 
@@ -335,9 +344,10 @@ impl Connection {
 
     /// This connection pointed at `database` (`None`: keep its own default). The fingerprint of
     /// the copy differs per database, so schema caches stay apart.
+    /// A SQLite connection has one file and keeps it.
     pub fn with_database(&self, database: Option<&str>) -> Connection {
         let mut c = self.clone();
-        if let Some(d) = database {
+        if let Some(d) = database.filter(|_| self.driver != Driver::Sqlite) {
             c.database = Some(d.to_string());
         }
         c
@@ -538,13 +548,15 @@ fn parse_driver(driver: Option<&str>, url: Option<&str>) -> Result<Driver, Strin
         Some("mysql") => Driver::MySql,
         Some("elasticsearch") => Driver::Elastic,
         Some("mongodb") => Driver::Mongo,
-        Some(d) => return Err(format!("unknown driver '{d}' (postgres, mysql, elasticsearch or mongodb)")),
+        Some("sqlite") => Driver::Sqlite,
+        Some(d) => return Err(format!("unknown driver '{d}' (postgres, mysql, sqlite, elasticsearch or mongodb)")),
         None => match url.and_then(|u| u.split_once("://")).map(|(s, _)| s) {
             Some("postgres" | "postgresql") => Driver::Postgres,
             Some("mysql" | "mariadb") => Driver::MySql,
             Some("http" | "https") => Driver::Elastic,
             Some("mongodb" | "mongodb+srv") => Driver::Mongo,
-            _ => return Err("no driver: set \"driver\" or a postgres:// / mysql:// / http(s):// / mongodb:// url".into()),
+            Some("sqlite" | "sqlite3") => Driver::Sqlite,
+            _ => return Err("no driver: set \"driver\" or a postgres:// / mysql:// / sqlite:// / http(s):// / mongodb:// url".into()),
         },
     })
 }
@@ -577,7 +589,21 @@ fn parse(name: &str, obj: &Map<String, Value>, dir: &Path, warnings: &mut Vec<St
             f.insert(k.clone(), subst_value(v)?);
         }
     }
-    build(name, &f)
+    let mut c = build(name, &f)?;
+    if c.driver == Driver::Sqlite {
+        // The file: `database`, else the url's path; `~` and relative paths as for ssl files.
+        let file = c.database.clone().filter(|d| !d.trim().is_empty()).or_else(|| c.url.as_deref().and_then(|u| parse_url(u).ok()).map(|p| p.database));
+        let file = file.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).ok_or("a SQLite connection needs `database`: the path of the database file")?;
+        c.database = Some(if file == ":memory:" { file } else { dir.join(expand_home(Path::new(&file))).to_string_lossy().into_owned() });
+        c.url = None;
+        for (k, set) in [("host", c.host.is_some()), ("port", c.port.is_some()), ("socket", c.socket.is_some()), ("user", c.user.is_some()), ("ssh", c.ssh.is_some()), ("schema", c.schema.is_some())] {
+            if set {
+                warnings.push(format!("{}: '{k}' does not apply to a SQLite file, ignored", at()));
+            }
+        }
+        (c.host, c.port, c.socket, c.user, c.ssh, c.schema, c.ssl) = (None, None, None, None, None, None, Ssl::default());
+    }
+    Ok(c)
 }
 
 fn subst_value(v: &Value) -> Result<Value, String> {
@@ -701,6 +727,28 @@ mod tests {
             fs::write(connections_dir(tmp.path()).join(format!("{n}.json")), j).unwrap();
         }
         tmp
+    }
+
+    #[test]
+    fn sqlite_file_paths() {
+        let t = config(&[
+            ("abs", r#"{"driver": "sqlite", "database": "/data/app.db", "host": "h"}"#),
+            ("rel", r#"{"driver": "sqlite", "database": "dbs/app.db"}"#),
+            ("url", r#"{"url": "sqlite:///tmp/x.db"}"#),
+            ("mem", r#"{"driver": "sqlite", "database": ":memory:"}"#),
+            ("none", r#"{"driver": "sqlite"}"#),
+        ]);
+        let c = Connections::load(t.path());
+        let db = |n: &str| c.connections[n].database.clone().unwrap();
+        assert_eq!(db("abs"), "/data/app.db");
+        assert_eq!(c.connections["abs"].host, None);
+        assert!(c.warnings.iter().any(|w| w.contains("'host' does not apply to a SQLite file")), "{:?}", c.warnings);
+        assert_eq!(PathBuf::from(db("rel")), connections_dir(t.path()).join("dbs/app.db"));
+        assert_eq!((c.connections["url"].driver, db("url").as_str(), c.connections["url"].url.clone()), (Driver::Sqlite, "/tmp/x.db", None));
+        assert_eq!(db("mem"), ":memory:");
+        assert!(c.errors["none"].contains("needs `database`"));
+        // `@database` never points a SQLite connection at another file.
+        assert_eq!(c.connections["abs"].with_database(Some("other")).database.as_deref(), Some("/data/app.db"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 ---
 name: siesta
-description: Run SQL against Postgres and MySQL / MariaDB, Elasticsearch requests and MongoDB (mongosh) calls with the Siesta CLI and plain `.sql` / `.es` / `.mongodb.js` files, inspect a database schema (tables, columns, indexes, DDL; Elasticsearch indices and mappings; MongoDB collections) before writing queries, and manage connections in `~/.config/siesta/connections/`. Use when the user asks to query a database, an Elasticsearch cluster or MongoDB, check data, explore tables, indices or collections, run or fix a `.sql` / `.es` / `.mongodb.js` file, or set up a connection, and `siesta` is installed or the project has such files.
+description: Run SQL against Postgres, MySQL / MariaDB and SQLite files, Elasticsearch requests and MongoDB (mongosh) calls with the Siesta CLI and plain `.sql` / `.es` / `.mongodb.js` files, inspect a database schema (tables, columns, indexes, DDL; Elasticsearch indices and mappings; MongoDB collections) before writing queries, and manage connections in `~/.config/siesta/connections/`. Use when the user asks to query a database, an Elasticsearch cluster or MongoDB, check data, explore tables, indices or collections, run or fix a `.sql` / `.es` / `.mongodb.js` file, or set up a connection, and `siesta` is installed or the project has such files.
 ---
 
 # Siesta: SQL files and a database CLI
@@ -89,7 +89,8 @@ The app asks for the values in a dialog.
 - `--filter TEXT` — only tables and views whose name contains the text, case ignored (with a `.`: `schema.table`);
   without `--names` their columns and indexes.
 - `--ddl` — print the `CREATE TABLE` / `CREATE VIEW` text of the table (MySQL: `SHOW CREATE TABLE`;
-  Postgres: assembled from the catalog, without storage options and ownership).
+  Postgres: assembled from the catalog, without storage options and ownership; SQLite: the stored
+  `CREATE` text of the table, its indexes and triggers).
 
 Exit codes:
 
@@ -107,7 +108,7 @@ that of the failure. With `run.stop_on_error` off the run goes on and the exit c
 failure's code.
 
 SIGINT (<kbd>Ctrl</kbd> <kbd>C</kbd>) or SIGTERM while a statement runs cancels it on the server
-(Postgres `57014`, MySQL / MariaDB `70100`, exit `5`) and stops the run: later statements do not run.
+(Postgres `57014`, MySQL / MariaDB `70100`, SQLite "canceling statement due to user request", exit `5`) and stops the run: later statements do not run.
 
 ### MCP server
 
@@ -176,8 +177,8 @@ With a table: `{"schema": "siesta.schema/v1", "connection", "table": {"schema", 
 
 ## File syntax
 
-Plain SQL that also runs in `psql` / `mysql`. `;` ends a statement (`$$ … $$` bodies and, for MySQL,
-`DELIMITER` blocks are handled). Directives are comments before a statement:
+Plain SQL that also runs in `psql` / `mysql` / `sqlite3`. `;` ends a statement (`$$ … $$` bodies, for MySQL
+`DELIMITER` blocks, for SQLite `CREATE TRIGGER … BEGIN … END` bodies are handled). Directives are comments before a statement:
 
 ```sql
 -- @connection dev-pg
@@ -288,6 +289,8 @@ on stderr, so JSON on stdout stays clean.
 { "driver": "postgres", "host": "localhost", "port": 5432, "database": "app", "user": "app" }
 // ~/.config/siesta/connections/prod-mysql.json
 { "driver": "mysql", "url": "mysql://ro@db.internal:3306/shop", "read_only": true, "protected": true }
+// ~/.config/siesta/connections/notes.json
+{ "driver": "sqlite", "database": "~/data/notes.db" }
 // ~/.config/siesta/connections/es-dev.json
 { "driver": "elasticsearch", "url": "https://es.internal:9200", "user": "elastic" }
 // ~/.config/siesta/connections/mongo-dev.json
@@ -299,11 +302,18 @@ on stderr, so JSON on stdout stays clean.
   (without a password); `host` / `port` / `user` override its parts. `ssl.mode` sets TLS (`require` skips the
   certificate check; `ssl.cert` is one PEM file with the certificate and key). No `socket`, `schema` or `init_sql`.
 
+- SQLite: `driver` `sqlite` (or a `sqlite:///path` url); `database` is the file (`~` expanded, relative paths
+  start at the connections folder, `:memory:` for an empty in-memory one). The file must exist: Siesta never
+  creates one. No `host`, `port`, `socket`, `user`, `ssh`, `ssl`, `schema` or password; `databases` is empty
+  and `-d` / `-- @database` don't apply. The schema is `main`. Foreign keys are off unless `init_sql` has
+  `PRAGMA foreign_keys = ON`. `read_only` opens the file read-only. Reads: `PRAGMA table_info(t)` and other
+  reporting pragmas; `PRAGMA x = …`, `VACUUM`, `ATTACH` are writes.
+
 - Elasticsearch: `driver` `elasticsearch` (or an `http://` / `https://` url), `host` / `port` (9200);
   `https` when `ssl.mode` is set and not `disable` (`require` skips the certificate check, `ssl.ca` adds a CA).
   `user` + password is basic auth; a password without `user` is an API key. No `database`, `socket`,
   `schema` or `init_sql`.
-- Keys: `driver` (`postgres` | `mysql` | `elasticsearch` | `mongodb`; MariaDB is `mysql`), or `url`, or `host` / `socket` / `port` / `database`
+- Keys: `driver` (`postgres` | `mysql` | `sqlite` | `elasticsearch` | `mongodb`; MariaDB is `mysql`), or `url`, or `host` / `socket` / `port` / `database`
   (the default database, optional: a file or `-d` can pick any other the credentials can access) / `user`; `ssl` (`mode`, `ca`, `cert`, `key`), `read_only`, `protected` (production: every
   non-read statement needs confirmation in a terminal), `schema` (Postgres `search_path`), `init_sql`, `statement_timeout_ms` (this connection's own timeout in ms, `0` = none; replaces the settings' value), `color`.
   `socket`: `true` connects through the local Unix socket found at connect time (Postgres: a folder with `.s.PGSQL.<port>` among `/tmp`,

@@ -10,14 +10,14 @@
 | `cli` | CLI commands and the MCP server |
 | `sql-split` | Statement splitting and safety checks: SQL, Elasticsearch requests, MongoDB calls |
 | `db-conn` | Connection files, encrypted passwords |
-| `db-exec` | Sessions (sqlx, Elasticsearch over HTTP, the MongoDB driver), paging, schema, history |
+| `db-exec` | Sessions (sqlx with bundled SQLite, Elasticsearch over HTTP, the MongoDB driver), paging, schema, history |
 | `settings` | `settings.json` |
 | `workspace` | Central folder scan, UI state |
 
 ## Tests
 
 ```sh
-cargo test --workspace          # unit and GUI tests
+cargo test --workspace          # unit and GUI tests, SQLite integration tests (a temp file, no Docker)
 scripts/test-db.sh              # integration tests on Postgres, MariaDB, Elasticsearch and MongoDB in Docker
 scripts/test-db.sh --down       # stop the containers
 ```

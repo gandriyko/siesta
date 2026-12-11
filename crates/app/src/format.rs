@@ -122,7 +122,7 @@ pub fn literal(v: &Value, d: Dialect) -> String {
         Value::Float(f) if f.is_finite() => f.to_string(),
         Value::Decimal(s) if s.parse::<f64>().is_ok_and(f64::is_finite) => s.clone(),
         Value::Json(j) => quote(&j.to_string()),
-        Value::Bytes(b) if d == Dialect::MySql => format!("X'{}'", db_exec_hex(b)),
+        Value::Bytes(b) if matches!(d, Dialect::MySql | Dialect::Sqlite) => format!("X'{}'", db_exec_hex(b)),
         Value::Bytes(b) => format!("'\\x{}'", db_exec_hex(b)),
         other => quote(&other.display()),
     }
@@ -276,13 +276,18 @@ pub fn parse_color(s: &str, dark: bool) -> Option<gpui::Hsla> {
 /// call gets its arguments indented, kept only when it parses to the same call.
 pub fn format_file(text: &str, dialect: Dialect) -> String {
     let options = sqlformat::FormatOptions {
-        dialect: if dialect == Dialect::Postgres { sqlformat::Dialect::PostgreSql } else { sqlformat::Dialect::Generic },
+        // SQL Server's dialect knows SQLite's `[bracketed names]`.
+        dialect: match dialect {
+            Dialect::Postgres => sqlformat::Dialect::PostgreSql,
+            Dialect::Sqlite => sqlformat::Dialect::SQLServer,
+            _ => sqlformat::Dialect::Generic,
+        },
         ..Default::default()
     };
     let dollar_quote = |s: &str| s.match_indices('$').any(|(i, _)| !s[i + 1..].starts_with(|c: char| c.is_ascii_digit()));
     let one = |st: &str| -> Option<String> {
         match dialect {
-            Dialect::Postgres | Dialect::MySql => (!dollar_quote(st)).then(|| sqlformat::format(st, &sqlformat::QueryParams::None, &options).trim().to_string()),
+            Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => (!dollar_quote(st)).then(|| sqlformat::format(st, &sqlformat::QueryParams::None, &options).trim().to_string()),
             Dialect::Elastic => {
                 let (line, body) = st.split_once('\n')?;
                 // One JSON value only: NDJSON (`_bulk`), comments and `"""` stay as written.

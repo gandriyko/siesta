@@ -10,6 +10,7 @@ pub fn connection(driver: Driver) -> Connection {
         Driver::MySql => "SIESTA_TEST_MYSQL_URL",
         Driver::Elastic => "SIESTA_TEST_ES_URL",
         Driver::Mongo => "SIESTA_TEST_MONGO_URL",
+        Driver::Sqlite => panic!("SQLite tests open a temp file: see tests/sqlite.rs"),
     };
     Connection {
         name: "test".into(),

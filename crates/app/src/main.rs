@@ -1079,8 +1079,8 @@ impl Siesta {
     /// Top-right database picker, next to the connection picker: the databases the credentials can
     /// access, read from the server in the background when the picker opens (and kept until Refresh).
     fn database_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // An Elasticsearch cluster has no databases.
-        let d = self.doc().filter(|d| d.sql && d.dialect != sql_split::Dialect::Elastic)?;
+        // An Elasticsearch cluster and a SQLite file have no databases.
+        let d = self.doc().filter(|d| d.sql && !matches!(d.dialect, sql_split::Dialect::Elastic | sql_split::Dialect::Sqlite))?;
         let label = d.shown_database().unwrap_or_else(|| "(default)".into());
         let build = self.db_menu_builder(cx.entity().downgrade())?;
         let view = cx.entity().downgrade();
@@ -1186,7 +1186,7 @@ impl Siesta {
         // Every connection, grouped by kind; those that can't run this file are greyed out (why in
         // `off`): not pickable, but their pencil still edits them.
         let kind = |c: &db_conn::Connection| match c.driver {
-            db_conn::Driver::Postgres | db_conn::Driver::MySql => 0,
+            db_conn::Driver::Postgres | db_conn::Driver::MySql | db_conn::Driver::Sqlite => 0,
             db_conn::Driver::Elastic => 1,
             db_conn::Driver::Mongo => 2,
         };

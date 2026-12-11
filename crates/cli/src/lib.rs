@@ -19,7 +19,7 @@ use output::{Format, RED, emit_objects, paint, put, render_csv, render_table};
 use run::{ConnArgs, Env, ExecArgs, ExportArgs, RunArgs, dialect_of, kind_name, line_of};
 
 #[derive(Parser)]
-#[command(name = "siesta", version, about = "Lightweight SQL client: Postgres, MySQL / MariaDB, Elasticsearch and MongoDB")]
+#[command(name = "siesta", version, about = "Lightweight SQL client: Postgres, MySQL / MariaDB, SQLite, Elasticsearch and MongoDB")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -366,6 +366,7 @@ fn test_connection(name: &str, format: Format, out: &mut dyn Write) -> Result<u8
         db_conn::Driver::Elastic => ("GET /", Kind::Read),
         db_conn::Driver::Mongo => ("db.version()", Kind::Read),
         db_conn::Driver::Postgres | db_conn::Driver::MySql => ("SELECT version()", Kind::Query),
+        db_conn::Driver::Sqlite => ("SELECT 'SQLite ' || sqlite_version()", Kind::Query),
     };
     let o = rt.block_on(s.run(query, kind, &Page::default())).map_err(|e| db_error(&e))?;
     let first = o.rows.first().and_then(|r| r.first());

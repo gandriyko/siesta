@@ -4,7 +4,7 @@
 
 **A fast, text-first database client. Queries are plain files.**
 
-Postgres · MySQL / MariaDB · Elasticsearch · MongoDB
+Postgres · MySQL / MariaDB · SQLite · Elasticsearch · MongoDB
 
 Write a statement, press <kbd>⌘</kbd> <kbd>Enter</kbd>, read the result. No project files, no cloud, no lock-in.
 
@@ -12,6 +12,7 @@ Write a statement, press <kbd>⌘</kbd> <kbd>Enter</kbd>, read the result. No pr
 [![GPUI](https://img.shields.io/badge/UI-GPUI-blue)](https://www.gpui.rs)
 [![Postgres](https://img.shields.io/badge/Postgres-supported-336791?logo=postgresql&logoColor=white)](docs/connections.md)
 [![MySQL / MariaDB](https://img.shields.io/badge/MySQL_%2F_MariaDB-supported-00758F?logo=mysql&logoColor=white)](docs/connections.md)
+[![SQLite](https://img.shields.io/badge/SQLite-supported-003B57?logo=sqlite&logoColor=white)](docs/connections.md#sqlite)
 [![Elasticsearch](https://img.shields.io/badge/Elasticsearch-supported-005571?logo=elasticsearch&logoColor=white)](docs/elasticsearch.md)
 [![MongoDB](https://img.shields.io/badge/MongoDB-supported-47A248?logo=mongodb&logoColor=white)](docs/mongodb.md)
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple)](#install)
@@ -26,7 +27,7 @@ Write a statement, press <kbd>⌘</kbd> <kbd>Enter</kbd>, read the result. No pr
 ## Why Siesta
 
 - 🤖 **Ready for AI agents.** [Connect Claude Code or Codex through MCP](#connect-ai-agents-mcp). The same files run in the app, a terminal and CI.
-- 📄 **Files are the source of truth.** A `.sql` file runs unchanged in `psql` and `mysql`. Commit, diff and review it like code.
+- 📄 **Files are the source of truth.** A `.sql` file runs unchanged in `psql`, `mysql` and `sqlite3`. Commit, diff and review it like code.
 - ⚡ **Native and fast.** Rust and [GPUI](https://www.gpui.rs), the UI framework behind Zed. One small binary, no Electron.
 - 🛡️ **Safe around production data.** A *protected* connection asks before every write. A *read-only* one refuses writes.
 - 🔐 **No plain-text passwords.** Encrypted with a local key, never sent anywhere.
@@ -91,7 +92,7 @@ siesta run reports.sql users_by_day
 | Page | What's inside |
 |---|---|
 | [Desktop app](docs/desktop-app.md) | Sidebar, running, results, history, shortcuts |
-| [Connections](docs/connections.md) | Connection files, keys, `protected` / `read_only`, passwords |
+| [Connections](docs/connections.md) | Connection files, keys, SQLite files, `protected` / `read_only`, passwords |
 | [Elasticsearch](docs/elasticsearch.md) | `.es` files in the Kibana console format |
 | [MongoDB](docs/mongodb.md) | `.mongodb.js` files with mongosh calls |
 | [CLI](docs/cli.md) | Commands, flags, output formats, exit codes |

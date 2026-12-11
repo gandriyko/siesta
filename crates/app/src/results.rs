@@ -851,7 +851,7 @@ impl Siesta {
         let query_lang = match done.driver {
             Driver::Elastic => "json",
             Driver::Mongo => "javascript",
-            Driver::Postgres | Driver::MySql => "sql",
+            Driver::Postgres | Driver::MySql | Driver::Sqlite => "sql",
         };
         self.ui.meta.update(cx, |s, cx| {
             s.set_highlighter(SharedString::from(if tab == Tab::Query { query_lang } else { "text" }), cx);
@@ -1141,7 +1141,7 @@ impl Siesta {
                 }));
             }
             // Elasticsearch / MongoDB documents change through requests, not cell edits.
-            if done.as_ref().is_some_and(|d| d.kind == Kind::Query && matches!(d.driver, db_conn::Driver::Postgres | db_conn::Driver::MySql)) {
+            if done.as_ref().is_some_and(|d| d.kind == Kind::Query && matches!(d.driver, db_conn::Driver::Postgres | db_conn::Driver::MySql | db_conn::Driver::Sqlite)) {
                 let editing = self.shown_edit(cx).is_some();
                 actions = actions.child(
                     Button::new("edit-result")
@@ -1159,7 +1159,7 @@ impl Siesta {
             let label = match d.driver {
                 db_conn::Driver::Elastic => "Show page request",
                 db_conn::Driver::Mongo => "Show page command",
-                db_conn::Driver::Postgres | db_conn::Driver::MySql => "Show page SQL",
+                db_conn::Driver::Postgres | db_conn::Driver::MySql | db_conn::Driver::Sqlite => "Show page SQL",
             };
             actions = actions.child(Button::new("page-sql").label(label).ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
                 if let Some(e) = this.shown_key(cx).and_then(|k| this.store.entries.get_mut(&k)) {

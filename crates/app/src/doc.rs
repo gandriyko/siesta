@@ -57,6 +57,8 @@ pub fn default_schema(c: &db_conn::Connection) -> Option<String> {
     match c.driver {
         Driver::Postgres => Some(c.schema.as_deref().and_then(|s| s.split(',').next()).map_or("public", str::trim).to_string()),
         Driver::MySql => c.database.clone(),
+        // Tables of the main file are written without `main.`.
+        Driver::Sqlite => Some("main".into()),
         Driver::Elastic | Driver::Mongo => None,
     }
 }

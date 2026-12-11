@@ -99,7 +99,7 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "siesta", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Query Postgres / MySQL databases, Elasticsearch clusters and MongoDB through Siesta connections. Start with \
+            "instructions": "Query Postgres / MySQL / SQLite databases, Elasticsearch clusters and MongoDB through Siesta connections. Start with \
                 `connections` (its `driver` tells SQL from `elasticsearch` and `mongodb`; `test_connection` and `databases` \
                 check one; the user creates and edits connections), then `schema` for the names of tables, and `schema` with `table` for its columns (Elasticsearch: \
                 indices and mapping fields; MongoDB: collections with fields sampled from documents) before writing a query. On an \

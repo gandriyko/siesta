@@ -256,7 +256,7 @@ impl Siesta {
         let ext = match c.driver {
             db_conn::Driver::Elastic => "es",
             db_conn::Driver::Mongo => "mongodb.js",
-            db_conn::Driver::Postgres | db_conn::Driver::MySql => "sql",
+            db_conn::Driver::Postgres | db_conn::Driver::MySql | db_conn::Driver::Sqlite => "sql",
         };
         let stem = match database {
             Some(d) => format!("{conn}-{}", d.replace(['/', '\\'], "_")),
@@ -607,7 +607,8 @@ impl Siesta {
         let mut rows = vec![Row::Section(Section::Connections)];
         let conns = self.conns.clone();
         for (name, c) in conns.connections.iter().filter(|(n, _)| n.contains(query)) {
-            let databases = c.driver != db_conn::Driver::Elastic;
+            // A cluster or a SQLite file has no databases to list.
+            let databases = !matches!(c.driver, db_conn::Driver::Elastic | db_conn::Driver::Sqlite);
             rows.push(Row::Connection { name: name.clone(), databases });
             if !databases || !self.conn_expanded.contains(name) {
                 continue;

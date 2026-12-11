@@ -5,7 +5,7 @@ behaviour details live in the code, tests, README.md with its pages in docs/, an
 
 ## Purpose and non-goals
 
-A desktop SQL client (Postgres, MySQL / MariaDB) in Rust + GPUI where queries are plain text in `.sql` files. Not DBeaver with a hundred dialogs, but an editor in the spirit of DBCode for VS Code: write SQL, press Cmd+Enter, see the result table on the right. It is the twin of Respite (same shell, databases instead of HTTP).
+A desktop SQL client (Postgres, MySQL / MariaDB, SQLite) in Rust + GPUI where queries are plain text in `.sql` files. Not DBeaver with a hundred dialogs, but an editor in the spirit of DBCode for VS Code: write SQL, press Cmd+Enter, see the result table on the right. It is the twin of Respite (same shell, databases instead of HTTP).
 
 - One file holds many statements separated by `;`; Cmd+Enter runs the one under the cursor.
 - Native speed: cold start under 300 ms, the first result page shows without noticeable delay beyond the query itself, scrolling does not depend on result size.
@@ -16,11 +16,18 @@ A desktop SQL client (Postgres, MySQL / MariaDB) in Rust + GPUI where queries ar
   - **Elasticsearch: `.es` in Kibana Dev Tools console format** (a `METHOD /path` line, then a JSON body), so a file pastes into Kibana unchanged and covers the whole API, not only what ES SQL can express.
   - A file whose connection is of another engine is a red picker, not a silent run.
 
+**SQLite is a third SQL dialect of `.sql` files, not an engine** (decided 2026-12-11). It is SQL, so it takes the whole SQL path: wrapper paging, filters, transactions, cell editing by primary key, the same safety checks; only the lexer rules (`[name]`, no backslash escapes, trigger bodies with `;`), the catalog (`pragma_*`) and execution differ.
+  - **A connection is a file** (`database`: its path, `~` and paths relative to the connections folder as for SSL files). No server, user, password, SSH, socket or SSL; `@database` doesn't apply, so a file never points one connection at another database file.
+  - **The file must exist; Siesta never creates one.** A typo in the path would otherwise leave an empty database and run the statements in it.
+  - **In-process through sqlx with SQLite bundled,** so no system library and one version everywhere. sqlx's own default of foreign keys on is turned off to match the `sqlite3` shell and the apps that wrote the file; `init_sql` turns them on.
+  - **`read_only` opens the file read-only** (plus `PRAGMA query_only`): SQLite itself refuses every write, which is stronger than the server sessions of Postgres / MySQL.
+  - **Cancel and the statement timeout go through SQLite's progress handler** (it stops the statement on the connection's worker thread), because there is no server to send a cancel to.
+
 **Siesta deliberately is not:**
 
 - a visual query builder, an ER-diagram tool, a schema-diff or migration tool;
 - a row insert / delete grid (cell editing exists, see below);
-- a client for SQLite, MSSQL, Oracle, ClickHouse or other NoSQL beyond MongoDB and Elasticsearch (considered later);
+- a client for MSSQL, Oracle, ClickHouse or other NoSQL beyond MongoDB and Elasticsearch (considered later);
 - a place where project files configure connections or settings.
 
 ## Shell shared with Respite
@@ -128,7 +135,7 @@ A Cargo workspace; the core does not depend on the GUI.
 
 - `sql-split` — lexer, statements with positions, dialects, directives, classification, safety token checks. No dependencies on the rest.
 - `db-conn` — connection files, `${env:}`, encrypted passwords, secret masking.
-- `db-exec` — sessions, execution, page / sort / filter wrapper, cancellation, type conversion, history, schema cache and source-column discovery. `sqlx` 0.9 (Postgres, MySQL, rustls; no `uuid` / `rust_decimal`: Postgres is read as text) and `tokio`.
+- `db-exec` — sessions, execution, page / sort / filter wrapper, cancellation, type conversion, history, schema cache and source-column discovery. `sqlx` 0.9 (Postgres, MySQL, bundled SQLite, rustls; no `uuid` / `rust_decimal`: Postgres is read as text) and `tokio`.
 - `workspace` — central folder scan (`.gitignore` aware), saved UI state. No GUI.
 - `settings` — global settings, config / data dir helpers; a separate crate because both `app` and `cli` need it.
 - `app` — GPUI window, sidebar, editor, result panel, popups (`gpui`, `gpui-component`).
@@ -155,7 +162,7 @@ Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) →
 
 **Phase 2:** MCP server (done); passwords encrypted with a local key (done). Query parameters and streamed export of large results (done). `EXPLAIN` as a tree (done). SSH tunnel (done).
 
-**Phase 3:** cell editing with `UPDATE` by primary key (done). Open: SQLite, ClickHouse, MSSQL.
+**Phase 3:** cell editing with `UPDATE` by primary key (done). SQLite (done 2026-12-11). Open: ClickHouse, MSSQL.
 
 **Phase 4 (done):** MongoDB and Elasticsearch engines: connections, files, execution with paging, safety classification, DB tab, CLI / MCP, completion of collection / index and field names from the cached schema.
 
