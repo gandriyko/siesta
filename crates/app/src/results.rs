@@ -1341,7 +1341,8 @@ impl Siesta {
 
     /// The Record tab: one row as a list of fields (name and type, then the value), for results too
     /// wide to read across. A click highlights a field; a double click or Enter opens it in the value
-    /// viewer. Pending edits show as in the table; editing itself stays in the Table tab.
+    /// viewer, or in edit mode a large value in its editing window. Pending edits show as in the table;
+    /// short values are edited in the Table tab.
     fn record_view(&self, loading: bool, cx: &mut Context<Self>) -> AnyElement {
         let row = self.record_row(cx);
         let g = self.ui.table.read(cx).delegate();
@@ -1404,7 +1405,7 @@ impl Siesta {
                     this.ui.record_col = ci;
                     window.focus(&this.ui.record_focus, cx);
                     if matches!(ev, ClickEvent::Mouse(m) if m.up.click_count >= 2) {
-                        this.open_popup(row, Some(ci), window, cx);
+                        this.edit_record_field(row, ci, window, cx);
                     }
                     cx.notify();
                 }))
@@ -1422,7 +1423,7 @@ impl Siesta {
             .on_action(cx.listener(|this, _: &crate::CopyCells, window, cx| this.copy_record_field(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenCell, window, cx| {
                 let (row, col) = (this.record_row(cx), this.ui.record_col);
-                this.open_popup(row, Some(col), window, cx);
+                this.edit_record_field(row, col, window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
             .on_action(cx.listener(|this, _: &crate::PrevPage, window, cx| this.step_page(false, window, cx)))

@@ -2309,6 +2309,60 @@ mod tests {
         assert_eq!(title, "name · text · row 2");
     }
 
+    #[gpui::test]
+    fn record_tab_in_edit_mode_opens_large_values_for_editing(cx: &mut TestAppContext) {
+        use crate::edit::{Edit, State, Target};
+        use crate::results::Tab;
+        use db_exec::Value::{Int, Json, Text};
+        use gpui_component::WindowExt as _;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let key = (a.clone(), "SELECT 1".to_string());
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        let rows = vec![vec![Int(1), Text("short".into()), Json(serde_json::json!({"k": 1})), Int(7)]];
+        let cols = [("id", "int4"), ("name", "text"), ("doc", "jsonb"), ("n", "int4")];
+        cx.update(|_, cx| app.update(cx, |this, _| this.store.put(key.clone(), done("SELECT 1", &cols, rows, false))));
+        assert_eq!(shown_at(&app, &mut cx, 0).as_deref(), Some("SELECT 1"));
+        // `n` is an expression: read-only.
+        let table = db_exec::SourceTable { schema: "public".into(), name: "t".into(), primary_key: vec!["id".into()] };
+        let target = Target { tables: vec![table], cols: vec![Some((0, "id".into())), Some((0, "name".into())), Some((0, "doc".into())), None], keys: vec![vec![0]], note: None };
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                let id = this.store.entries[&key].id;
+                this.ui.edit = Some(Edit { key: key.clone(), state: State::Ready(std::sync::Arc::new(target)), id, changes: Default::default(), error: None, saving: false, inline: None });
+                this.store.entries.get_mut(&key).unwrap().tab = Tab::Record;
+                window.focus(&this.ui.record_focus, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        // (field, a dialog opened, the value viewer opened, a field opened in the table)
+        let open = |cx: &mut VisualTestContext, col: usize| {
+            cx.update(|window, cx| {
+                window.close_all_dialogs(cx);
+                app.update(cx, |this, cx| {
+                    this.ui.popup = None;
+                    this.ui.record_col = col;
+                    window.focus(&this.ui.record_focus, cx);
+                })
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let this = app.read(cx);
+                let (popup, inline) = (this.ui.popup.is_some(), this.ui.edit.as_ref().unwrap().inline.is_some());
+                (window.has_active_dialog(cx), popup, inline)
+            })
+        };
+        // JSON: the editing window, not the viewer.
+        assert_eq!(open(&mut cx, 2), (true, false, false));
+        // A short value: nothing opens here (a notice points to the Table tab).
+        assert_eq!(open(&mut cx, 1), (false, false, false));
+        // A read-only column: the viewer.
+        assert_eq!(open(&mut cx, 3), (true, true, false));
+    }
+
     /// In-place editing with real keys: ↑ / Tab / Enter end editing (no caret left in the old
     /// cell) and move only the table's selection; Esc drops the edit.
     #[gpui::test]

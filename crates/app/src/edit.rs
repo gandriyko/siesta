@@ -478,6 +478,29 @@ impl Siesta {
     /// (Enter or leaving the field keeps the value, Esc cancels); a big value (JSON, memo, blob)
     /// opens in its own window. `false`: not in edit mode or the column is read-only (the viewer
     /// opens instead).
+    /// Double-click / Enter in the Record tab. In edit mode a large value (JSON, memo, blob) of an
+    /// editable column opens in its editing window, as from the table; a short one is edited in the
+    /// Table tab, where the field sits in the cell. Anything else opens in the value viewer.
+    pub(crate) fn edit_record_field(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let editable = self.shown_edit(cx).and_then(|e| e.target()).is_some_and(|t| t.cols.get(col).is_some_and(Option::is_some));
+        if !editable {
+            return self.open_popup(row, Some(col), window, cx);
+        }
+        if self.big_at(row, col, cx) {
+            self.edit_cell(row, col, window, cx);
+        } else {
+            window.push_notification("Edit short values in the Table tab", cx);
+        }
+    }
+
+    /// The value at display position (`row`, `col`), or its pending edit, needs the editing window.
+    fn big_at(&self, row: usize, col: usize, cx: &App) -> bool {
+        let g = self.ui.table.read(cx).delegate();
+        let (Some(&ri), Some(o)) = (g.order.get(row), g.outcome()) else { return false };
+        let pending = self.shown_edit(cx).and_then(|e| e.changes.get(&(ri, col)).cloned()).flatten();
+        big(&o.rows[ri][col], &o.columns[col].type_name, pending.as_ref()).is_some()
+    }
+
     pub(crate) fn edit_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(target) = self.shown_edit(cx).and_then(|e| e.target().cloned()) else { return false };
         if target.cols.get(col).is_none_or(Option::is_none) {

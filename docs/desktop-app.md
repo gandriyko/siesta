@@ -36,7 +36,7 @@ Open tabs and cursors come back on the next launch.
 - **Paging, sorting and filters** run on the server, for any query. Filter syntax: `text` (contains), `=42`, `!=0`, `>10`, `<=2026-01-01`, `null`, `!null`, `a,b,c` (one of).
 - **Count all** counts the rows of the whole query.
 - **Plan** shows `EXPLAIN` output as a collapsible tree (Postgres text and `FORMAT JSON`, MySQL `FORMAT=TREE` / `EXPLAIN ANALYZE`): estimated and actual rows, time and loops, and each node's share of the time (or of the estimated cost without `ANALYZE`). The slowest node is highlighted. Other `EXPLAIN` output (MariaDB, `FORMAT=JSON` on MySQL / MariaDB) stays a table.
-- **Record** shows the row selected in the table as a list of fields: name, type and value, for results too wide to read across. <kbd>↑</kbd> / <kbd>↓</kbd> go to the previous / next row, <kbd>Enter</kbd> or a double click opens a field, <kbd>⌘</kbd> <kbd>C</kbd> copies it.
+- **Record** shows the row selected in the table as a list of fields: name, type and value, for results too wide to read across. <kbd>↑</kbd> / <kbd>↓</kbd> go to the previous / next row, <kbd>Enter</kbd> or a double click opens a field, <kbd>⌘</kbd> <kbd>C</kbd> copies it. In Edit mode a JSON, long text or binary value opens there in its editing window; short values are edited in the Table.
 - **JSON** shows the page as foldable JSON with a JSONPath filter (`$[*].user.address.city`).
 - **Raw** shows the server's own JSON (Elasticsearch and MongoDB only).
 - **Cell values:** JSON / JSONB is shown as JSON, with a preview on hover; a double click opens the value with search.
