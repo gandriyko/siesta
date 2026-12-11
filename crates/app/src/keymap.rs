@@ -82,6 +82,14 @@ fn defaults() -> Vec<Spec> {
         spec(key("shift-enter"), OpenRow, In("ResultTable")),
         spec(key("]"), NextPage, In("ResultTable")),
         spec(key("["), PrevPage, In("ResultTable")),
+        // The Record tab: ↑ / ↓ walk the rows.
+        spec("up", RecordPrev, In("ResultRecord")),
+        spec("down", RecordNext, In("ResultRecord")),
+        spec(key("c"), CopyCells, In("ResultRecord")),
+        spec("enter", OpenCell, In("ResultRecord")),
+        spec("space", OpenCell, In("ResultRecord")),
+        spec(key("]"), NextPage, In("ResultRecord")),
+        spec(key("["), PrevPage, In("ResultRecord")),
         // The value dialog: ↑ / ↓ walk the column.
         spec("up", PopupPrev, In("ValuePopup")),
         spec("down", PopupNext, In("ValuePopup")),

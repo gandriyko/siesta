@@ -1,5 +1,5 @@
 //! The result panel: per-statement results (`Store`), the table (gpui-component `DataTable`),
-//! header, tabs (Plan | Table | JSON | Raw | Messages | Query), pagination, sorting and the filter row.
+//! header, tabs (Plan | Table | Record | JSON | Raw | Messages | Query), pagination, sorting and the filter row.
 //!
 //! The panel shows the result of the statement under the cursor (or the pinned one). Page, sort
 //! and filter changes run the statement again in the same session while the previous page stays
@@ -154,6 +154,8 @@ pub enum Tab {
     /// The table.
     #[default]
     Result,
+    /// The row selected in the table as a list of fields (name, type, value): for wide results.
+    Record,
     /// The page's rows as a JSON array of objects (Elasticsearch: the documents).
     Json,
     /// The server's JSON (Elasticsearch: the whole response; MongoDB: the documents as extended JSON).
@@ -167,7 +169,7 @@ pub enum Tab {
 impl Tab {
     /// A way to see the rows (remembered per file), not the run's metadata.
     pub fn is_view(self) -> bool {
-        matches!(self, Tab::Result | Tab::Json | Tab::Raw)
+        matches!(self, Tab::Result | Tab::Record | Tab::Json | Tab::Raw)
     }
 }
 
@@ -581,6 +583,9 @@ pub struct Ui {
     pub popup: Option<Entity<crate::value_popup::Popup>>,
     /// Edit mode of one result (the header's Edit button).
     pub edit: Option<crate::edit::Edit>,
+    /// The Record tab: its keys (↑ / ↓, Enter, Cmd+C) and the highlighted field.
+    pub record_focus: FocusHandle,
+    pub record_col: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -617,7 +622,7 @@ impl Ui {
                 this.apply_json_filter(window, cx);
             }
         }));
-        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, _subs: subs }
+        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_col: 0, _subs: subs }
     }
 }
 
@@ -745,6 +750,7 @@ impl Siesta {
             let mono = cx.theme().mono_font_size;
             let cols: Vec<String> = done.as_ref().and_then(|d| d.outcome()).map(|o| o.columns.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
             if cols != self.ui.filter_cols {
+                self.ui.record_col = 0;
                 self.rebuild_filter_inputs(&cols, window, cx);
             }
             // The fields show this statement's filters (the page that was asked for).
@@ -1168,7 +1174,7 @@ impl Siesta {
         let plan = done.as_ref().and_then(|d| d.plan.clone());
         let tab = if tab == Tab::Raw && !has_raw { Tab::Json } else { tab };
         let tab = if tab == Tab::Plan && plan.is_none() { Tab::Result } else { tab };
-        let shown_tabs: Vec<Tab> = [Tab::Plan, Tab::Result, Tab::Json, Tab::Raw, Tab::Messages, Tab::Query].into_iter().filter(|t| (*t != Tab::Raw || has_raw) && (*t != Tab::Plan || plan.is_some())).collect();
+        let shown_tabs: Vec<Tab> = [Tab::Plan, Tab::Result, Tab::Record, Tab::Json, Tab::Raw, Tab::Messages, Tab::Query].into_iter().filter(|t| (*t != Tab::Raw || has_raw) && (*t != Tab::Plan || plan.is_some())).collect();
         let tabs = done.as_ref().map(|d| {
             let msgs = match &d.result {
                 Err(_) => Some(danger),
@@ -1192,6 +1198,7 @@ impl Siesta {
                 bar.child(match t {
                     Tab::Plan => TabItem::new().label("Plan"),
                     Tab::Result => TabItem::new().label("Table"),
+                    Tab::Record => TabItem::new().label("Record"),
                     Tab::Json => TabItem::new().label("JSON"),
                     Tab::Raw => TabItem::new().label("Raw"),
                     Tab::Messages => match msgs {
@@ -1217,7 +1224,8 @@ impl Siesta {
             }
             (Some(_), Tab::Messages | Tab::Query) => div().flex_1().min_h_0().child(gpui_component::input::Editor::new(&self.ui.meta).readonly(true).size_full().bordered(false)).into_any_element(),
             (Some(d), Tab::Json | Tab::Raw) if d.outcome().is_some_and(|o| !o.columns.is_empty() || o.raw.is_some()) => self.json_view(),
-            (Some(d), Tab::Plan | Tab::Result | Tab::Json | Tab::Raw) => match &d.result {
+            (Some(d), Tab::Record) if d.outcome().is_some_and(|o| !o.columns.is_empty()) => self.record_view(running.is_some(), cx),
+            (Some(d), Tab::Plan | Tab::Result | Tab::Record | Tab::Json | Tab::Raw) => match &d.result {
                 Err(err) => v_flex()
                     .flex_1()
                     .min_h_0()
@@ -1300,6 +1308,126 @@ impl Siesta {
             .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
             .on_action(cx.listener(|this, _: &crate::PrevPage, window, cx| this.step_page(false, window, cx)))
             .child(DataTable::new(&self.ui.table).small().bordered(false).stripe(true).when(open, |d| d.header_row_height(head)))
+            .into_any_element()
+    }
+
+    /// The row the Record tab shows: the one selected in the table, else the first.
+    pub(crate) fn record_row(&self, cx: &App) -> usize {
+        let t = self.ui.table.read(cx);
+        let n = t.delegate().order.len();
+        t.selected_cell().map_or(0, |(r, _)| r).min(n.saturating_sub(1))
+    }
+
+    /// ↑ / ↓ in the Record tab: the previous / next row of the page. It moves the table's selection,
+    /// so the Table tab opens on the same row.
+    pub(crate) fn step_record(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let n = self.ui.table.read(cx).delegate().order.len();
+        let row = self.record_row(cx);
+        let next = if forward { row + 1 } else { row.wrapping_sub(1) };
+        if next >= n {
+            return;
+        }
+        let col = self.ui.record_col;
+        self.ui.table.update(cx, |t, cx| t.set_selected_cell(next, col, cx));
+        cx.notify();
+    }
+
+    /// Cmd+C in the Record tab: the highlighted field's value.
+    fn copy_record_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (row, col) = (self.record_row(cx), self.ui.record_col);
+        let text = self.ui.table.read(cx).delegate().value(row, col).map(tsv_cell);
+        self.copy_text(text, "the value", window, cx);
+    }
+
+    /// The Record tab: one row as a list of fields (name and type, then the value), for results too
+    /// wide to read across. A click highlights a field; a double click or Enter opens it in the value
+    /// viewer. Pending edits show as in the table; editing itself stays in the Table tab.
+    fn record_view(&self, loading: bool, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.record_row(cx);
+        let g = self.ui.table.read(cx).delegate();
+        let Some(o) = g.outcome() else { return div().flex_1().into_any_element() };
+        let n = g.order.len();
+        let muted = cx.theme().muted_foreground;
+        let Some(&ri) = g.order.get(row) else {
+            return v_flex().flex_1().items_center().justify_center().text_color(muted).child("No rows").into_any_element();
+        };
+        // Owned, so the borrow of the table ends before the listeners need the context.
+        let fields: Vec<(String, String, String, bool, bool)> = o
+            .columns
+            .iter()
+            .zip(&o.rows[ri])
+            .enumerate()
+            .map(|(ci, (c, v))| {
+                let (text, null, pending) = match g.changes.get(&(ri, ci)) {
+                    Some(new) => (new.as_ref().map_or_else(|| g.null_text.clone(), |v| cell_display(&v.as_value(), &g.null_text, g.preview_bytes)), new.is_none(), true),
+                    None => (cell_display(v, &g.null_text, g.preview_bytes), matches!(v, Value::Null | Value::Bytes(_)), false),
+                };
+                (c.name.clone(), c.type_name.clone(), text, null, pending)
+            })
+            .collect();
+        let t = cx.theme();
+        let (fs, even, active, warning) = (t.font_size, t.table_even, t.table_active, t.warning);
+        let sel = self.ui.record_col.min(fields.len().saturating_sub(1));
+        let longest = fields.iter().map(|f| f.0.chars().count().max(f.1.chars().count())).max().unwrap_or(4);
+        let name_w = (fs * 0.62 * longest as f32 + px(12.)).clamp(px(80.), px(260.));
+        let nav = h_flex()
+            .flex_none()
+            .gap_1()
+            .items_center()
+            .px_2()
+            .text_xs()
+            .text_color(muted)
+            .child(Button::new("record-prev").icon(IconName::ChevronUp).ghost().xsmall().disabled(row == 0).tooltip("Previous row (↑)").on_click(cx.listener(|this, _, _, cx| this.step_record(false, cx))))
+            .child(Button::new("record-next").icon(IconName::ChevronDown).ghost().xsmall().disabled(row + 1 >= n).tooltip("Next row (↓)").on_click(cx.listener(|this, _, _, cx| this.step_record(true, cx))))
+            .child(format!("Row {} of {n} on this page", row + 1));
+        let list = fields.into_iter().enumerate().map(|(ci, (name, ty, text, null, pending))| {
+            h_flex()
+                .id(("record-field", ci))
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_3()
+                .items_start()
+                .when(ci % 2 == 1, |d| d.bg(even))
+                .when(ci == sel, |d| d.bg(active))
+                .child(v_flex().flex_none().w(name_w).child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(name)).child(div().truncate().text_xs().text_color(muted).child(ty)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .line_clamp(10)
+                        .when(null, |d| d.italic().text_color(muted))
+                        .when(pending, |d| d.px_1().rounded_sm().bg(warning.opacity(0.22)))
+                        .child(text),
+                )
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    this.ui.record_col = ci;
+                    window.focus(&this.ui.record_focus, cx);
+                    if matches!(ev, ClickEvent::Mouse(m) if m.up.click_count >= 2) {
+                        this.open_popup(row, Some(ci), window, cx);
+                    }
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .id("result-record")
+            .key_context("ResultRecord")
+            .track_focus(&self.ui.record_focus)
+            .flex_1()
+            .min_h_0()
+            .text_sm()
+            .when(loading, |d| d.opacity(0.55))
+            .on_action(cx.listener(|this, _: &crate::RecordPrev, _, cx| this.step_record(false, cx)))
+            .on_action(cx.listener(|this, _: &crate::RecordNext, _, cx| this.step_record(true, cx)))
+            .on_action(cx.listener(|this, _: &crate::CopyCells, window, cx| this.copy_record_field(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::OpenCell, window, cx| {
+                let (row, col) = (this.record_row(cx), this.ui.record_col);
+                this.open_popup(row, Some(col), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::PrevPage, window, cx| this.step_page(false, window, cx)))
+            .child(div().flex_none().py_1().child(nav))
+            .child(div().id("record-fields").flex_1().min_h_0().overflow_y_scroll().children(list))
             .into_any_element()
     }
 

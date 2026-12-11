@@ -52,8 +52,8 @@ actions!(
         RunStatement, RunAll, RepeatLast, CancelRun, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, Import, Quit,
         PickConnection, ToggleResult, ToggleSplit, GoToFile, GoToStatement, GoToWorkspaceStatement, CommandPalette, PrevStatement,
         NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
-        // In the result table ("ResultTable" context) and the value dialog ("ValuePopup").
-        CopyCells, OpenCell, OpenRow, NextPage, PrevPage, PopupPrev, PopupNext
+        // In the result table ("ResultTable" context), the Record tab ("ResultRecord") and the value dialog ("ValuePopup").
+        CopyCells, OpenCell, OpenRow, NextPage, PrevPage, RecordPrev, RecordNext, PopupPrev, PopupNext
     ]
 );
 
@@ -2270,6 +2270,43 @@ mod tests {
         cx.simulate_input("zz");
         cx.simulate_keystrokes("enter backspace");
         assert_eq!(cx.update(|_, cx| editor.read(cx).value().to_string()), "plain");
+    }
+
+    #[gpui::test]
+    fn record_tab_walks_the_rows_and_opens_a_field(cx: &mut TestAppContext) {
+        use crate::results::Tab;
+        use db_exec::Value::{Int, Text};
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        let key = (a.clone(), "SELECT 1".to_string());
+        let rows = vec![vec![Int(1), Text("one".into())], vec![Int(2), Text("two".into())], vec![Int(3), Text("three".into())]];
+        cx.update(|_, cx| app.update(cx, |this, _| this.store.put(key.clone(), done("SELECT 1", &[("id", "int4"), ("name", "text")], rows, false))));
+        assert_eq!(shown_at(&app, &mut cx, 0).as_deref(), Some("SELECT 1"));
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                this.store.entries.get_mut(&key).unwrap().tab = Tab::Record;
+                this.ui.record_col = 1;
+                window.focus(&this.ui.record_focus, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let row = |cx: &mut VisualTestContext| cx.update(|_, cx| app.read(cx).record_row(cx));
+        assert_eq!(row(&mut cx), 0);
+        // ↓ moves the table's selection too; it stops at the last row and ↑ at the first.
+        cx.simulate_keystrokes("down down down");
+        assert_eq!(row(&mut cx), 2);
+        assert_eq!(cx.update(|_, cx| app.read(cx).ui.table.read(cx).selected_cell()), Some((2, 1)));
+        cx.simulate_keystrokes("up up up up");
+        assert_eq!(row(&mut cx), 0);
+        cx.simulate_keystrokes("down cmd-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("two"));
+        // Enter opens the highlighted field in the value viewer.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let title = cx.update(|_, cx| app.read(cx).ui.popup.clone().unwrap().read(cx).title());
+        assert_eq!(title, "name · text · row 2");
     }
 
     /// In-place editing with real keys: ↑ / Tab / Enter end editing (no caret left in the old
