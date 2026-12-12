@@ -68,6 +68,11 @@ pub struct CsvForm {
     pub error: Option<String>,
 }
 
+/// Room for long names and values side by side, as the other data windows have.
+fn dialog_width(window: &Window) -> Pixels {
+    (window.viewport_size().width * 0.85).min(px(1000.))
+}
+
 /// What the dialog shows as the columns to import.
 pub fn spec(target: &Target, header: bool, delimiter: u8, map: &[Option<usize>]) -> CsvImport {
     let binary = |ty: &str| ["blob", "binary"].iter().any(|b| ty.to_ascii_lowercase().contains(b));
@@ -217,6 +222,7 @@ impl Render for CsvForm {
             })))
             .child(div().text_sm().text_color(muted).child("Delimiter"))
             .child(delimiter);
+        let pick_w = dialog_width(window) * 0.36;
         let names: Arc<Vec<(String, String)>> = Arc::new(self.target.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect());
         let sample = if self.header { self.preview.second.as_ref() } else { Some(&self.preview.first) };
         let rows = self.map.iter().enumerate().map(|(i, to)| {
@@ -224,25 +230,36 @@ impl Render for CsvForm {
             let name = if self.header { self.preview.first[i].clone() } else { format!("Column {}", i + 1) };
             let example = sample.and_then(|s| s.get(i)).map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>()).unwrap_or_default();
             let (view, names) = (view.clone(), names.clone());
-            let picked = to.map_or("Skip".to_string(), |c| names[c].0.clone());
-            let pick = Button::new(("csv-to", i)).label(picked).dropdown_caret(true).outline().small().w_full().disabled(busy).dropdown_menu(move |menu, _, _| {
+            let picked = to.map_or("Skip".to_string(), |c| format!("{} · {}", names[c].0, names[c].1));
+            let pick = Button::new(("csv-to", i)).label(picked).dropdown_caret(true).outline().w_full().disabled(busy).dropdown_menu(move |menu, _, _| {
                 let item = |label: String, value: Option<usize>| {
                     let view = view.clone();
                     PopupMenuItem::new(label).checked(to == value).on_click(move |_, _, cx| {
                         view.update(cx, |this, cx| this.choose(i, value, cx)).ok();
                     })
                 };
-                names.iter().enumerate().fold(menu.scrollable(true).max_h(px(320.)).item(item("Skip".into(), None)), |menu, (c, (name, ty))| menu.item(item(format!("{name} · {ty}"), Some(c))))
+                // As wide as its button. Only a long list scrolls: a scrolled one cuts its first item.
+                let menu = menu.min_w(pick_w).max_w(pick_w).when(names.len() > 12, |m| m.scrollable(true).max_h(px(420.)));
+                names.iter().enumerate().fold(menu.item(item("Skip".into(), None)), |menu, (c, (name, ty))| menu.item(item(format!("{name} · {ty}"), Some(c))))
             });
             h_flex()
                 .w_full()
                 .gap_3()
                 .items_center()
-                .child(v_flex().flex_1().min_w_0().child(div().truncate().text_sm().child(name)).child(div().truncate().text_xs().text_color(muted).child(example)))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted).child(example))
                 .child(div().flex_none().text_color(muted).child("→"))
-                .child(div().flex_none().w(px(220.)).child(pick))
+                .child(div().flex_none().w(pick_w).child(pick))
         });
-        let list = v_flex().id("csv-columns").max_h(window.viewport_size().height * 0.45).overflow_y_scroll().gap_2().py_2().border_t_1().border_b_1().border_color(border).children(rows);
+        let list = v_flex().id("csv-columns").max_h(window.viewport_size().height * 0.55).overflow_y_scroll().gap_3().py_3().border_t_1().border_b_1().border_color(border).children(rows);
+        let head = |text: &'static str| div().text_xs().text_color(muted).child(text);
+        let heads = h_flex()
+            .w_full()
+            .gap_3()
+            .child(head("CSV column").flex_1())
+            .child(head("First value").flex_1())
+            .child(div().flex_none().text_xs().opacity(0.).child("→"))
+            .child(head("Table column").flex_none().w(pick_w));
         let unfilled: Vec<&str> = self.target.columns.iter().enumerate().filter(|(i, _)| !self.map.contains(&Some(*i))).map(|(_, c)| c.name.as_str()).collect();
         let note = if unfilled.is_empty() { String::new() } else { format!("Left to their defaults: {}. ", unfilled.join(", ")) };
         let status = match &self.running {
@@ -253,8 +270,8 @@ impl Render for CsvForm {
             .gap_3()
             .child(div().text_sm().text_color(muted).truncate().child(self.file.display().to_string()))
             .child(options)
-            .child(list)
-            .child(div().text_xs().text_color(muted).child(format!("{note}Empty cells become NULL where the column allows it. If a row fails, nothing is imported.")))
+            .child(v_flex().gap_1().child(heads).child(list))
+            .child(div().text_sm().text_color(muted).child(format!("{note}Empty cells become NULL where the column allows it. If a row fails, nothing is imported.")))
             .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
             .child(
                 h_flex()
@@ -320,7 +337,7 @@ impl Siesta {
         let app = cx.entity().downgrade();
         let form = cx.new(|_| CsvForm::new(app, target, file.to_path_buf(), preview));
         let shown = form.clone();
-        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(620.)).title(title.clone()).child(shown.clone()));
+        window.open_dialog(cx, move |dialog, window, _| dialog.w(dialog_width(window)).title(title.clone()).child(shown.clone()));
         Some(form)
     }
 
