@@ -70,7 +70,7 @@ pub struct CsvForm {
 
 /// Room for long names and values side by side, as the other data windows have.
 fn dialog_width(window: &Window) -> Pixels {
-    (window.viewport_size().width * 0.85).min(px(1000.))
+    (window.viewport_size().width * 0.75).min(px(820.))
 }
 
 /// What the dialog shows as the columns to import.
