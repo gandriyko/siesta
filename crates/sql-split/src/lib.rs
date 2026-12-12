@@ -5,6 +5,7 @@
 //! Splitting never fails: problems go to `diagnostics`. Offsets are byte offsets into the
 //! source, lines are 1-based.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 mod es;
@@ -723,8 +724,14 @@ pub struct TopLevel {
     pub order_by: bool,
     /// `LOCK IN SHARE MODE` / `FOR UPDATE|SHARE`: a clause that must stay last.
     pub lock: bool,
+    /// Byte offset of MySQL's `LOCK IN SHARE MODE`: a `LIMIT` goes before it.
+    pub lock_at: Option<usize>,
     /// A `VALUES …` statement.
     pub values: bool,
+    /// MySQL `SQL_CALC_FOUND_ROWS`: the next `SELECT FOUND_ROWS()` counts this very statement.
+    pub found_rows: bool,
+    /// MySQL `PROCEDURE ANALYSE()`: takes no `LIMIT` after it and no place in a subquery.
+    pub procedure: bool,
 }
 
 pub fn top_level(text: &str, dialect: Dialect) -> TopLevel {
@@ -732,13 +739,57 @@ pub fn top_level(text: &str, dialect: Dialect) -> TopLevel {
         return TopLevel::default();
     }
     let (_, all) = split_words(text, dialect, true);
-    let top: Vec<&str> = all.first().map(|w| w.iter().filter(|(d, _)| *d == 0).map(|(_, w)| *w).collect()).unwrap_or_default();
+    let words = all.first().map(Vec::as_slice).unwrap_or_default();
+    let top: Vec<&str> = words.iter().filter(|(d, _)| *d == 0).map(|(_, w)| *w).collect();
+    let my = dialect == Dialect::MySql;
     TopLevel {
         limit: top.iter().any(|w| is(w, &["limit", "offset", "fetch"])),
         order_by: top.windows(2).any(|p| is(p[0], &["order"]) && is(p[1], &["by"])),
         lock: top.iter().any(|w| is(w, &["lock", "for"])),
+        lock_at: top.windows(2).rfind(|p| my && is(p[0], &["lock"]) && is(p[1], &["in"])).map(|p| offset_in(text, p[0])),
         values: top.first().is_some_and(|w| is(w, &["values"])),
+        found_rows: my && outer_modifiers(words).any(|w| is(w, &["sql_calc_found_rows"])),
+        procedure: my && top.windows(2).any(|p| is(p[0], &["procedure"]) && is(p[1], &["analyse"])),
     }
+}
+
+/// Words are slices of the text they were split from: their offsets come from the pointers.
+fn offset_in(text: &str, word: &str) -> usize {
+    word.as_ptr() as usize - text.as_ptr() as usize
+}
+
+/// MySQL `SELECT` modifiers that only the outermost `SELECT` may have ("Incorrect usage/placement").
+const OUTER_MODIFIERS: &[&str] = &["sql_no_cache", "sql_cache", "sql_calc_found_rows", "sql_buffer_result", "high_priority"];
+
+/// The [`OUTER_MODIFIERS`] of a statement: the words right after a `SELECT`, among its other modifiers.
+fn outer_modifiers<'w, 'a>(words: &'w [(u32, &'a str)]) -> impl Iterator<Item = &'a str> + 'w {
+    let mut in_modifiers = false;
+    words.iter().map(|(_, w)| *w).filter(move |w| {
+        let outer = is(w, OUTER_MODIFIERS);
+        let other = is(w, &["select", "all", "distinct", "distinctrow", "straight_join", "sql_small_result", "sql_big_result"]);
+        in_modifiers = is(w, &["select"]) || (in_modifiers && (outer || other));
+        in_modifiers && outer
+    })
+}
+
+/// `text` (one statement) as it can stand in a subquery: without MySQL's outermost-only `SELECT`
+/// modifiers (`SQL_NO_CACHE`, `SQL_CALC_FOUND_ROWS`, …). None of them changes the rows.
+pub fn as_subquery(text: &str, dialect: Dialect) -> Cow<'_, str> {
+    if dialect != Dialect::MySql {
+        return Cow::Borrowed(text);
+    }
+    let (_, all) = split_words(text, dialect, true);
+    let (mut out, mut from) = (String::new(), 0);
+    for w in outer_modifiers(all.first().map(Vec::as_slice).unwrap_or_default()) {
+        let at = offset_in(text, w);
+        out.push_str(&text[from..at]);
+        from = at + w.len();
+    }
+    if from == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
 }
 
 /// Byte range in `text` (one statement) of the select list of a plain `SELECT`: after `SELECT`
@@ -749,8 +800,7 @@ pub fn select_list(text: &str, dialect: Dialect) -> Option<Range<usize>> {
         return None;
     }
     let (_, all) = split_words(text, dialect, true);
-    // Words are slices of `text`: their offsets come from the pointers.
-    let off = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
+    let off = |w: &str| offset_in(text, w);
     let top: Vec<&str> = all.first()?.iter().filter(|(d, _)| *d == 0).map(|(_, w)| *w).collect();
     if !is(top.first()?, &["select"]) {
         return None;
@@ -1177,8 +1227,28 @@ mod tests {
         assert_eq!((nested.limit, nested.order_by), (false, false));
         assert!(tl("SELECT a FROM t ORDER BY a FETCH FIRST 3 ROWS ONLY", MY).limit);
         assert!(tl("SELECT a FROM t LOCK IN SHARE MODE", MY).lock);
+        assert_eq!(tl("SELECT a FROM t LOCK IN SHARE MODE", MY).lock_at, Some(16));
+        assert_eq!(tl("SELECT a FROM t FOR UPDATE", MY).lock_at, None);
+        assert!(tl("SELECT DISTINCT SQL_CALC_FOUND_ROWS a FROM t", MY).found_rows);
+        assert!(!tl("SELECT a, 'SQL_CALC_FOUND_ROWS' FROM t", MY).found_rows);
+        assert!(tl("SELECT a FROM t PROCEDURE ANALYSE()", MY).procedure);
         assert!(tl("VALUES ROW(1)", MY).values);
         assert!(tl("(SELECT 1) UNION (SELECT 2) ORDER BY 1", MY).order_by);
+    }
+
+    #[test]
+    fn outermost_select_modifiers_leave_a_subquery() {
+        for (sql, want) in [
+            ("SELECT SQL_NO_CACHE a FROM t", "SELECT  a FROM t"),
+            ("select distinct sql_calc_found_rows High_Priority a from t", "select distinct   a from t"),
+            ("(SELECT SQL_NO_CACHE a FROM t) UNION (SELECT 1)", "(SELECT  a FROM t) UNION (SELECT 1)"),
+            // Only as modifiers: not names, strings, comments.
+            ("SELECT a, sql_cache FROM t -- SQL_NO_CACHE", "SELECT a, sql_cache FROM t -- SQL_NO_CACHE"),
+            ("SELECT `sql_cache`, 'SQL_NO_CACHE' FROM t", "SELECT `sql_cache`, 'SQL_NO_CACHE' FROM t"),
+        ] {
+            assert_eq!(as_subquery(sql, MY), want);
+        }
+        assert_eq!(as_subquery("SELECT sql_cache FROM t", PG), "SELECT sql_cache FROM t");
     }
 
     #[test]

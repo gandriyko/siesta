@@ -45,11 +45,13 @@ async fn postgres_exports_every_row_of_the_session() {
 async fn mysql_exports_every_row() {
     let mut s = open(Driver::MySql).await;
     s.max_rows = 10;
-    let sql = "WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 1000) SELECT n FROM g ORDER BY n DESC";
-    let (out, n) = export(&mut s, sql, &Page::default(), ExportFormat::Csv).await.unwrap();
+    // No recursive CTE and no `WHERE` without `FROM`: MySQL 5.7 has neither.
+    let digits = "(SELECT 0 AS d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
+    let sql = format!("SELECT 100 * a.d + 10 * b.d + c.d + 1 AS n FROM {digits} a, {digits} b, {digits} c ORDER BY n DESC");
+    let (out, n) = export(&mut s, &sql, &Page::default(), ExportFormat::Csv).await.unwrap();
     assert_eq!(n, 1000);
     assert!(out.starts_with("n\r\n1000\r\n999\r\n"));
-    assert_eq!(export(&mut s, "SELECT 1 AS a WHERE false", &Page::default(), ExportFormat::Csv).await.unwrap().0, "a\r\n");
+    assert_eq!(export(&mut s, "SELECT 1 AS a FROM dual WHERE 1 = 0", &Page::default(), ExportFormat::Csv).await.unwrap().0, "a\r\n");
 }
 
 #[tokio::test]

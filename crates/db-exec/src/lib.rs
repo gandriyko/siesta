@@ -578,6 +578,11 @@ impl Session {
                 // In the message, not the hint: connect errors are shown as plain text everywhere.
                 e.message = format!("{}. No password is stored for `{1}`: set it in the connection form or with `siesta connections set-password {1}`", e.message, c.name);
             }
+            // rustls has no DHE / RSA key exchange, and MySQL 5.7 on OpenSSL 1.0 offers nothing else.
+            // Never a silent fallback to plain text: the user decides.
+            if c.driver == Driver::MySql && e.message.contains("HandshakeFailure") {
+                e.message = format!("{}. The server refused the TLS handshake: it has no cipher in common with Siesta (MySQL 5.7 and older lack ECDHE). Set the SSL mode to `disable` (`ssl.mode`) to connect without encryption, through an SSH tunnel if the network is not trusted", e.message);
+            }
             e
         };
         let dest = c.ssh.as_deref().map(|s| db_conn::ssh_destination(s).map_err(|e| DbError::msg(format!("invalid ssh `{s}`: {e}")))).transpose()?;
@@ -1018,6 +1023,9 @@ impl Session {
             return m.count(sql, filters, &self.spec).await;
         }
         let d = self.dialect();
+        if sql_split::top_level(strip(sql), d).procedure {
+            return Err(DbError::msg("Cannot count: `PROCEDURE ANALYSE` cannot stand in a subquery"));
+        }
         let filtered = filters.iter().any(|f| wrap::parse_filter(&f.1).is_some());
         let cols = if filtered || d == Dialect::MySql { self.columns_of(strip(sql)).await? } else { Vec::new() };
         if let Some(c) = wrap::duplicate_column(&cols, d).filter(|_| d == Dialect::MySql || filtered) {
@@ -1047,15 +1055,20 @@ impl Session {
         let mut notices = Vec::new();
         let mut wrapped = kind == Kind::Query;
         let (exec_sql, params, prefix, len, known, limit) = if wrapped {
+            let appends = wrap::appends(sql, d, page);
+            let refused = if appends { None } else { wrap::unwrappable(sql, d) };
             // Columns are needed for filters, and (MySQL) to see repeated names before wrapping.
-            let need_cols = wrap::has_filters(page) || !page.sort.is_empty() || (d == Dialect::MySql && !wrap::appends(sql, d, page));
+            let need_cols = refused.is_none() && (wrap::has_filters(page) || !page.sort.is_empty() || (d == Dialect::MySql && !appends));
             let cols = if need_cols { self.columns_of(strip(sql)).await? } else { Vec::new() };
-            match wrap::duplicate_column(&cols, d).map(str::to_string).filter(|_| need_cols && !wrap::appends(sql, d, page)) {
-                // `SELECT * FROM a JOIN b` with two `id`s cannot be a derived table (MySQL) and its
-                // filters / sort would be ambiguous: run it as it is, like an unwrappable statement.
-                Some(dup) => {
+            // `SELECT * FROM a JOIN b` with two `id`s cannot be a derived table (MySQL) and its
+            // filters / sort would be ambiguous: run it as it is, like an unwrappable statement.
+            let why = refused.map(|r| (r.to_string(), "")).or_else(|| {
+                wrap::duplicate_column(&cols, d).map(|dup| (format!("The column name `{dup}` repeats"), " Alias the columns for server-side paging."))
+            });
+            match why {
+                Some((why, fix)) => {
                     wrapped = false;
-                    notices.push(format!("The column name `{dup}` repeats, so the statement runs unwrapped: rows are cut at results.max_rows, sorting is local, filters are off. Alias the columns for server-side paging."));
+                    notices.push(format!("{why}, so the statement runs unwrapped: rows are cut at results.max_rows, sorting is local, filters are off.{fix}"));
                     (sql.to_string(), Vec::new(), 0, usize::MAX - 1, None, self.max_rows)
                 }
                 None => {

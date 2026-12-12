@@ -93,7 +93,7 @@ Respite (`/Users/andrew/Projects/respite`) is the reference implementation. Sies
 ## Result panel
 
 - **Pagination, sorting and filters wrap the statement on the server** (`SELECT * FROM (<query>) AS q … LIMIT n+1 OFFSET m`); the client never holds the whole result. The extra row only tells whether another page exists, avoiding a costly `count(*)` (available on demand). Filter values go only as bind parameters, never concatenated. Sorting covers the whole result, not just the visible page.
-- **Cases where wrapping is impossible or unsafe fall back,** visibly: statements that cannot be wrapped (`SHOW`, `EXPLAIN`, `CALL`, DML with `RETURNING`) are streamed and cut at `results.max_rows` with a warning, sorting becomes local (marked "local"), filters are off; duplicate column names (a join with `id` on both sides) do the same; MySQL / MariaDB with a plain page and no top-level `LIMIT` gets `LIMIT n OFFSET m` appended instead of a wrapper, because MariaDB drops a subquery's `ORDER BY` without `LIMIT`.
+- **Cases where wrapping is impossible or unsafe fall back,** visibly: statements that cannot be wrapped (`SHOW`, `EXPLAIN`, `CALL`, DML with `RETURNING`) are streamed and cut at `results.max_rows` with a warning, sorting becomes local (marked "local"), filters are off; duplicate column names (a join with `id` on both sides) do the same; so do MySQL's `SQL_CALC_FOUND_ROWS` (beyond a plain page: `FOUND_ROWS()` would count the wrapper) and `PROCEDURE ANALYSE`, while modifiers that don't change the rows (`SQL_NO_CACHE`, …) are dropped inside the wrapper; MySQL / MariaDB with a plain page and no top-level `LIMIT` gets `LIMIT n OFFSET m` appended instead of a wrapper, because MariaDB drops a subquery's `ORDER BY` without `LIMIT`.
 - **Types:** everything from the database becomes one value enum used by table, CLI and popup; unknown types (PostGIS, enum, `inet`…) come as server text so nothing crashes. Postgres is read over the simple protocol as text and parsed by type name; for filtered pages (bind parameters need the extended protocol) every column is cast to text. MariaDB's `JSON` arrives as `LONGTEXT` with a binary collation; text that parses as a JSON object / array is treated as JSON.
 - **Large values:** the row arrives whole, the table paints only a preview prefix (`results.cell_preview_kb`); the popup takes the full value from the already fetched row without another query. JSON cells can show a multi-line preview and a formatted, highlighted tooltip with the whole document.
 - **Views of the rows: Table, JSON, Raw** (tabs beside Messages / Query; paging works in all). JSON is the page as an array of objects in the popup's viewer (folding, JSONPath), because nested documents don't fit cells; Raw is the server's JSON, kept for Elasticsearch (the whole response) and MongoDB (documents as extended JSON, with the types JSON loses). Elasticsearch and MongoDB open in JSON, SQL in Table; the pick is remembered per file (in memory). An `EXPLAIN` whose output Siesta reads also gets **Plan** (a tree) and opens in it.
@@ -144,7 +144,7 @@ A Cargo workspace; the core does not depend on the GUI.
 
 Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) → `db-exec` (run, return values) → table / popup / JSON. State in the GUI is held in GPUI entities: workspace, buffer per file, session store, result store (result per file + statement text: changed text is a new statement; closing a file forgets its results and sessions), schema cache shared by all editors.
 
-**Driver: `sqlx`.** One API for Postgres and MySQL / MariaDB, pure Rust, rustls. Its missing cancellation is covered by `pg_cancel_backend` / `KILL QUERY` from a separate connection.
+**Driver: `sqlx`.** One API for Postgres and MySQL / MariaDB, pure Rust, rustls. Its missing cancellation is covered by `pg_cancel_backend` / `KILL QUERY` from a separate connection. rustls has no DHE / RSA key exchange, so MySQL 5.7 connects only with `ssl.mode: disable`: the error says so, and there is no silent fallback to plain text.
 
 **Elasticsearch: `reqwest` inside the same `Session`,** not a separate executor, so sessions, history, cancel, paging and the result panel need no second path; `.es` requests are a `sql-split` dialect for the same reason (one lexer for editor, CLI and safety). Responses become the same `Outcome` tables. Two deliberate gaps: `read_only` is only the client check (the server has no read-only session), and cancel drops the request on the client while the server may finish it (server-side `_tasks/_cancel` when long searches need it).
 
@@ -153,7 +153,7 @@ Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) →
 ### Testing
 
 - `sql-split`: table of cases with `assert_eq!` (strings, comments, `$$`, `DELIMITER`, CRLF), no snapshot libraries (as in Respite).
-- `db-exec` and `cli`: unit tests of pure parts (wrapper, filter syntax, type parsing, statement addressing, output formats, exit codes, safety checks) plus `#[ignore]` integration tests against Postgres 17 and MariaDB 11 in Docker (`scripts/test-db.sh`; URLs in `SIESTA_TEST_PG_URL` / `SIESTA_TEST_MYSQL_URL`). MySQL 8 is not tested in CI (the difference is only `JSON`).
+- `db-exec` and `cli`: unit tests of pure parts (wrapper, filter syntax, type parsing, statement addressing, output formats, exit codes, safety checks) plus `#[ignore]` integration tests against Postgres 17 and MariaDB 11 in Docker, the MySQL ones also against MySQL 5.7 and MariaDB 10.3 (`scripts/test-db.sh`; URLs in `SIESTA_TEST_PG_URL` / `SIESTA_TEST_MYSQL_URL`). MySQL 8 is not tested in CI (the difference is only `JSON`).
 - Tests use temporary `SIESTA_CONFIG_DIR` / `SIESTA_DATA_DIR` with their own key and never touch the real `~/.config/siesta` or `~/.siesta`.
 - GUI: `#[gpui::test]` for navigation, table and popup.
 
@@ -183,8 +183,7 @@ Data flow: `app` / `cli` → `sql-split` (what to run) → `db-conn` (where) →
 
 **Still open**
 
-1. **Wrapper for MySQL 5.7 / old MariaDB:** a subquery in `FROM` needs an alias and not every `SELECT … FOR UPDATE` wraps; such statements run unwrapped.
-2. **Default transactions:** autocommit (like `psql`) or an explicit mode with a Commit button (like DataGrip)?
-3. **Server messages:** Postgres `NOTICE` is unreachable through sqlx (it only logs), so `notices` is empty for Postgres; MySQL warnings are read with `SHOW WARNINGS` only after non-read statements. Wanting `RAISE NOTICE` is a separate decision (a `tracing` interceptor or another driver).
-4. **MariaDB `JSON`** is detected by heuristic (text that is a JSON object / array); knowing the type from `information_schema` (`longtext` + `json_valid` CHECK) would be more exact, but the heuristic is enough.
-5. **Shared shell with Respite:** if both products live long, when to extract shared crates (workspace, themes, sidebar)?
+1. **Default transactions:** autocommit (like `psql`) or an explicit mode with a Commit button (like DataGrip)?
+2. **Server messages:** Postgres `NOTICE` is unreachable through sqlx (it only logs), so `notices` is empty for Postgres; MySQL warnings are read with `SHOW WARNINGS` only after non-read statements. Wanting `RAISE NOTICE` is a separate decision (a `tracing` interceptor or another driver).
+3. **MariaDB `JSON`** is detected by heuristic (text that is a JSON object / array); knowing the type from `information_schema` (`longtext` + `json_valid` CHECK) would be more exact, but the heuristic is enough.
+4. **Shared shell with Respite:** if both products live long, when to extract shared crates (workspace, themes, sidebar)?

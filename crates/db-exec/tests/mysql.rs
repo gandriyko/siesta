@@ -14,6 +14,17 @@ async fn open_my() -> Session {
     open(MY).await
 }
 
+async fn is_mariadb(s: &mut Session) -> bool {
+    texts(&run(s, "SELECT VERSION()").await)[0].to_lowercase().contains("mariadb")
+}
+
+/// Temporary table `nums (n)` with 1..=25 (MySQL has no sequence engine).
+async fn nums(s: &mut Session) {
+    run(s, "CREATE TEMPORARY TABLE nums (n INT PRIMARY KEY)").await;
+    let rows: Vec<String> = (1..=25).map(|n| format!("({n})")).collect();
+    run(s, &format!("INSERT INTO nums VALUES {}", rows.join(", "))).await;
+}
+
 #[tokio::test]
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn databases_list_and_override_my() {
@@ -105,7 +116,8 @@ async fn every_value_type() {
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn paging_has_more_and_empty_columns() {
     let mut s = open_my().await;
-    let sql = "SELECT seq AS n FROM seq_1_to_25";
+    nums(&mut s).await;
+    let sql = "SELECT n FROM nums ORDER BY n";
     let p = |offset, size| Page { offset, size, ..Page::default() };
     let o = run_page(&mut s, sql, &p(0, 10)).await;
     assert_eq!(ints(&o), (1..=10).collect::<Vec<_>>());
@@ -116,7 +128,7 @@ async fn paging_has_more_and_empty_columns() {
     assert!(!o.has_more);
     let o = run_page(&mut s, sql, &p(0, 25)).await;
     assert_eq!((o.rows.len(), o.has_more), (25, false));
-    let o = run_page(&mut s, "SELECT seq FROM seq_1_to_25 LIMIT 12 -- c", &p(10, 10)).await;
+    let o = run_page(&mut s, "SELECT n FROM nums LIMIT 12 -- c", &p(10, 10)).await;
     assert_eq!((o.rows.len(), o.has_more), (2, false));
     let o = run(&mut s, "SELECT 1 AS x, 'a' AS y FROM dual WHERE 1 = 0").await;
     assert!(o.rows.is_empty());
@@ -178,9 +190,7 @@ async fn every_filter_form() {
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn sort_multi_column_and_count() {
     let mut s = open_my().await;
-    // (MariaDB's sequence engine returns nothing for ORDER BY + LIMIT in a derived table, so use a real table.)
-    run(&mut s, "CREATE TEMPORARY TABLE nums (n INT)").await;
-    run(&mut s, "INSERT INTO nums SELECT seq FROM seq_1_to_25").await;
+    nums(&mut s).await;
     let sql = "SELECT n % 3 AS m, n FROM nums WHERE n <= 9";
     let o = run_page(&mut s, sql, &sorted(&[("m", false), ("n", true)])).await;
     let rows: Vec<(i64, i64)> = o.rows.iter().map(|r| (r[0].display().parse().unwrap(), r[1].display().parse().unwrap())).collect();
@@ -203,16 +213,20 @@ async fn dml_rows_affected_and_returning() {
     let mut s = open_my().await;
     let o = run(&mut s, "CREATE TEMPORARY TABLE d (id INT AUTO_INCREMENT PRIMARY KEY, v INT)").await;
     assert_eq!((o.rows_affected, o.rows.len()), (Some(0), 0));
-    let o = run(&mut s, "INSERT INTO d (v) SELECT seq FROM seq_1_to_5").await;
+    let o = run(&mut s, "INSERT INTO d (v) VALUES (1), (2), (3), (4), (5)").await;
     assert_eq!(o.rows_affected, Some(5));
     let o = run(&mut s, "UPDATE d SET v = v * 10 WHERE id <= 3").await;
     assert_eq!(o.rows_affected, Some(3));
-    let o = run(&mut s, "DELETE FROM d WHERE id <= 2 RETURNING id, v").await; // MariaDB
-    assert_eq!(o.rows_affected, Some(2));
-    assert_eq!(o.rows, [[Value::Int(1), Value::Int(10)], [Value::Int(2), Value::Int(20)]]);
-    let o = run(&mut s, "DELETE FROM d WHERE id > 100 RETURNING id").await;
-    assert_eq!((o.rows_affected, o.rows.len()), (Some(0), 0));
-    // (MariaDB's prepare reports no columns for DELETE … RETURNING, so none without rows.)
+    if is_mariadb(&mut s).await {
+        let o = run(&mut s, "DELETE FROM d WHERE id <= 2 RETURNING id, v").await;
+        assert_eq!(o.rows_affected, Some(2));
+        assert_eq!(o.rows, [[Value::Int(1), Value::Int(10)], [Value::Int(2), Value::Int(20)]]);
+        let o = run(&mut s, "DELETE FROM d WHERE id > 100 RETURNING id").await;
+        assert_eq!((o.rows_affected, o.rows.len()), (Some(0), 0));
+        // (MariaDB's prepare reports no columns for DELETE … RETURNING, so none without rows.)
+    } else {
+        assert_eq!(run(&mut s, "DELETE FROM d WHERE id <= 2").await.rows_affected, Some(2));
+    }
     assert_eq!(run(&mut s, "DELETE FROM d").await.rows_affected, Some(3));
     let o = s.run("INSERT INTO d (v) VALUES (1); INSERT INTO d (v) VALUES (2), (3)", Kind::Other, &Page::default()).await.unwrap();
     assert_eq!(o.rows_affected, Some(3));
@@ -416,7 +430,7 @@ async fn order_by_survives_paging() {
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn statement_timeout_is_applied_on_both_servers_and_after_reconnect() {
     let mut s = open_my().await;
-    let mariadb = texts(&run(&mut s, "SELECT VERSION()").await)[0].to_lowercase().contains("mariadb");
+    let mariadb = is_mariadb(&mut s).await;
     let var = if mariadb { "@@max_statement_time" } else { "@@max_execution_time" };
     // MariaDB counts seconds (1.5), MySQL milliseconds (1500).
     let want = if mariadb { 1.5 } else { 1500.0 };
@@ -526,7 +540,8 @@ async fn json_text_and_bin_collation_are_text_binary_stays_bytes() {
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn explain_has_no_plan_my() {
     let mut s = open_my().await;
-    for sql in ["EXPLAIN SELECT 1", "EXPLAIN FORMAT=JSON SELECT 1", "ANALYZE SELECT 1"] {
+    let analyze = if is_mariadb(&mut s).await { "ANALYZE SELECT 1" } else { "EXPLAIN SELECT 2" };
+    for sql in ["EXPLAIN SELECT 1", "EXPLAIN FORMAT=JSON SELECT 1", analyze] {
         let o = run(&mut s, sql).await;
         assert!(!o.rows.is_empty(), "{sql}");
         assert!(db_exec::plan::parse(sql, sql_split::Dialect::MySql, &o).is_none(), "{sql}");
@@ -537,7 +552,7 @@ async fn explain_has_no_plan_my() {
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn agent_on_protected_cannot_lift_the_statement_timeout() {
     let mut s = open_agent(MY).await;
-    let mariadb = texts(&run(&mut s, "SELECT VERSION()").await)[0].to_lowercase().contains("mariadb");
+    let mariadb = is_mariadb(&mut s).await;
     let var = if mariadb { "max_statement_time" } else { "max_execution_time" };
     for sql in [format!("SET SESSION {var} = 0"), format!("SET @@{var} = 0"), format!("SET STATEMENT {var}=0 FOR SELECT 1")] {
         let e = try_run(&mut s, &sql).await.unwrap_err();
@@ -565,7 +580,7 @@ async fn agent_on_protected_cannot_lift_the_statement_timeout() {
 #[ignore = "needs docker: scripts/test-db.sh"]
 async fn person_can_lift_the_statement_timeout() {
     let mut s = open_my().await;
-    let mariadb = texts(&run(&mut s, "SELECT VERSION()").await)[0].to_lowercase().contains("mariadb");
+    let mariadb = is_mariadb(&mut s).await;
     if !mariadb {
         return;
     }
@@ -574,4 +589,64 @@ async fn person_can_lift_the_statement_timeout() {
     let started = Instant::now();
     run(&mut s, "SELECT SLEEP(3)").await;
     assert!(started.elapsed() >= Duration::from_secs(3), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn locks_and_outermost_modifiers_page_sort_filter_and_count() {
+    let mut s = open_my().await;
+    nums(&mut s).await;
+    for sql in [
+        "SELECT n FROM nums ORDER BY n LOCK IN SHARE MODE",
+        "SELECT SQL_NO_CACHE n FROM nums ORDER BY n",
+        "SELECT DISTINCT HIGH_PRIORITY SQL_NO_CACHE n FROM nums ORDER BY n",
+    ] {
+        let o = run(&mut s, sql).await;
+        assert!(o.wrapped && o.notices.is_empty(), "{sql}");
+        assert_eq!(ints(&o), (1..=25).collect::<Vec<_>>(), "{sql}");
+        assert_eq!(ints(&run_page(&mut s, sql, &page(&[("n", "<=3")])).await), [1, 2, 3], "{sql}");
+        assert_eq!(ints(&run_page(&mut s, sql, &sorted(&[("n", true)])).await)[..2], [25, 24], "{sql}");
+        assert_eq!(s.count(sql, &[("n".into(), ">20".into())]).await.unwrap(), 5, "{sql}");
+    }
+    assert_eq!(ints(&run(&mut s, "SELECT SQL_NO_CACHE n FROM nums ORDER BY n LIMIT 2").await), [1, 2]);
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn found_rows_counts_the_statement_as_written() {
+    let mut s = open_my().await;
+    nums(&mut s).await;
+    let sql = "SELECT SQL_CALC_FOUND_ROWS n FROM nums ORDER BY n LIMIT 3";
+    let o = run(&mut s, sql).await;
+    assert!(!o.wrapped && o.executed_sql == sql && o.notices.iter().any(|n| n.contains("SQL_CALC_FOUND_ROWS")), "{:?}", o.notices);
+    assert_eq!(ints(&o), [1, 2, 3]);
+    assert_eq!(texts(&run(&mut s, "SELECT FOUND_ROWS()").await), ["25"]);
+    assert_eq!(s.count(sql, &[]).await.unwrap(), 3);
+}
+
+/// MySQL 8 dropped `PROCEDURE ANALYSE`; 5.7 and MariaDB have it.
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn procedure_analyse_runs_unwrapped() {
+    let mut s = open_my().await;
+    run(&mut s, "CREATE TEMPORARY TABLE pa (n INT)").await;
+    run(&mut s, "INSERT INTO pa VALUES (1), (2)").await;
+    let sql = "SELECT n FROM pa PROCEDURE ANALYSE()";
+    let o = run(&mut s, sql).await;
+    assert!(!o.wrapped && o.rows.len() == 1 && o.notices.iter().any(|n| n.contains("PROCEDURE ANALYSE")), "{:?}", o.notices);
+    assert!(s.count(sql, &[]).await.unwrap_err().message.contains("PROCEDURE ANALYSE"));
+}
+
+/// MySQL 5.7 has no cipher in common with rustls: the error says what to set. Other servers: nothing to check.
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn refused_tls_handshake_names_the_fix() {
+    let mut s = open_my().await;
+    if !texts(&run(&mut s, "SELECT VERSION()").await)[0].starts_with("5.7") {
+        return;
+    }
+    let mut c = connection(MY);
+    c.ssl.mode = Some(db_conn::SslMode::Prefer);
+    let e = Session::open(&c).await.err().expect("no common cipher");
+    assert!(e.message.contains("ssl.mode") && e.message.contains("disable"), "{e}");
 }

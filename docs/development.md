@@ -18,7 +18,7 @@
 
 ```sh
 cargo test --workspace          # unit and GUI tests, SQLite integration tests (a temp file, no Docker)
-scripts/test-db.sh              # integration tests on Postgres, MariaDB, Elasticsearch and MongoDB in Docker
+scripts/test-db.sh              # integration tests on Postgres, MariaDB, MySQL 5.7, Elasticsearch and MongoDB in Docker
 scripts/test-db.sh --down       # stop the containers
 ```
 

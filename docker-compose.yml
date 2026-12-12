@@ -29,6 +29,41 @@ services:
       timeout: 3s
       retries: 30
 
+  # The oldest MySQL and MariaDB the page wrapper is tested on.
+  mysql57:
+    image: mysql:5.7
+    # No arm64 image: emulated on Apple Silicon.
+    platform: linux/amd64
+    environment:
+      MYSQL_ROOT_PASSWORD: siesta
+      MYSQL_DATABASE: siesta
+      MYSQL_USER: siesta
+      MYSQL_PASSWORD: siesta
+    ports:
+      - "127.0.0.1:23357:3306"
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on the socket only.
+      test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-usiesta", "-psiesta"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  mariadb103:
+    image: mariadb:10.3
+    environment:
+      MYSQL_ROOT_PASSWORD: siesta
+      MYSQL_DATABASE: siesta
+      MYSQL_USER: siesta
+      MYSQL_PASSWORD: siesta
+    ports:
+      - "127.0.0.1:23303:3306"
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on the socket only.
+      test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-usiesta", "-psiesta"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
     environment:

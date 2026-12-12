@@ -26,7 +26,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `ssh` | Reach the server through an SSH tunnel: `bastion`, `user@host`, `user@host:2222` (see [SSH tunnel](#ssh-tunnel)) |
 | `database` | The default database; a file or the CLI can pick another. SQLite: the database file |
 | `user` | The user name |
-| `ssl` | `mode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), `ca`, `cert`, `key` |
+| `ssl` | `mode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), `ca`, `cert`, `key`. MySQL 5.7 has no TLS cipher in common with Siesta: it needs `disable` |
 | `read_only` | Refuse writes (see below) |
 | `protected` | Protected: confirm every write (see below) |
 | `schema` | Postgres `search_path` |

@@ -184,7 +184,20 @@ pub(crate) fn appends(sql: &str, d: Dialect, page: &Page) -> bool {
         return false;
     }
     let tl = sql_split::top_level(strip(sql), d);
-    !(tl.limit || tl.lock || tl.values)
+    !(tl.limit || tl.lock || tl.values || tl.procedure)
+}
+
+/// Why a page of `sql` cannot come through the wrapper, beyond repeated column names.
+pub(crate) fn unwrappable(sql: &str, d: Dialect) -> Option<&'static str> {
+    let tl = sql_split::top_level(strip(sql), d);
+    if tl.procedure {
+        Some("`PROCEDURE ANALYSE` cannot stand in a subquery")
+    } else if tl.found_rows {
+        // In the wrapper the modifier has to go, and `FOUND_ROWS()` would silently count the page.
+        Some("`SQL_CALC_FOUND_ROWS` counts only the statement as written")
+    } else {
+        None
+    }
 }
 
 /// The first column name that appears twice (`SELECT * FROM a JOIN b` with `id` in both):
@@ -230,17 +243,21 @@ fn derived(inner: &str, d: Dialect, page: &Page, cols: &[Column], limit: Option<
     // MariaDB drops the inner `ORDER BY` of a derived table without `LIMIT`; with no user sort
     // (which would decide the order itself) the idiom below keeps it.
     // SQLite keeps it in practice; `LIMIT -1` (no limit) makes it certain.
-    let keep_order = matches!(d, Dialect::MySql | Dialect::Sqlite) && page.sort.is_empty() && {
-        let tl = sql_split::top_level(inner, d);
-        tl.order_by && !tl.limit
-    };
+    let inner = &*sql_split::as_subquery(inner, d);
+    let tl = sql_split::top_level(inner, d);
+    let keep_order = matches!(d, Dialect::MySql | Dialect::Sqlite) && page.sort.is_empty() && tl.order_by && !tl.limit;
     let keep = match (keep_order, d) {
         (false, _) => "",
         (true, Dialect::Sqlite) => "\nLIMIT -1",
         (true, _) => "\nLIMIT 18446744073709551615",
     };
+    // MariaDB takes no `LIMIT` after `LOCK IN SHARE MODE`.
+    let (body, lock) = match tl.lock_at {
+        Some(at) if keep_order => (inner[..at].trim_end(), format!("\n{}", &inner[at..])),
+        _ => (inner, String::new()),
+    };
     // The newline keeps a trailing `-- comment` in the statement from swallowing `)`.
-    let sql = format!("{prefix}{inner}{keep}\n) AS q{wh}{order}{}", limit.unwrap_or_default());
+    let sql = format!("{prefix}{body}{keep}{lock}\n) AS q{wh}{order}{}", limit.unwrap_or_default());
     Wrapped { sql, params, prefix_chars: prefix.chars().count(), inner_chars: inner.chars().count() }
 }
 
@@ -252,7 +269,7 @@ pub fn wrap(sql: &str, d: Dialect, page: &Page, cols: &[Column]) -> (String, Vec
 }
 
 pub(crate) fn build_count(sql: &str, d: Dialect, filters: &[(String, String)], cols: &[Column]) -> Wrapped {
-    let inner = strip(sql);
+    let inner = &*sql_split::as_subquery(strip(sql), d);
     let mut params = Vec::new();
     let wh = where_clause(d, filters, cols, &mut params);
     let count = if d == Dialect::Postgres && !params.is_empty() { "count(*)::text" } else { "count(*)" };
@@ -362,6 +379,23 @@ mod tests {
         assert_eq!(wrap("SELECT a FROM t ORDER BY a", my, &sorted, &[]).0, "SELECT * FROM (SELECT a FROM t ORDER BY a\n) AS q\nORDER BY q.`a` DESC\nLIMIT 11 OFFSET 20");
         // Postgres keeps wrapping.
         assert_eq!(wrap("SELECT a FROM t ORDER BY a", Dialect::Postgres, &page, &[]).0, "SELECT * FROM (SELECT a FROM t ORDER BY a\n) AS q\nLIMIT 11 OFFSET 20");
+    }
+
+    #[test]
+    fn mysql_locks_and_modifiers_in_the_wrapper() {
+        let my = Dialect::MySql;
+        let filtered = Page { size: 10, filters: vec![f("a", "=1")], ..Page::default() };
+        let cols = [col("a", "INT")];
+        assert_eq!(
+            wrap("SELECT a FROM t ORDER BY a -- c\nLOCK IN SHARE MODE", my, &filtered, &cols).0,
+            "SELECT * FROM (SELECT a FROM t ORDER BY a -- c\nLIMIT 18446744073709551615\nLOCK IN SHARE MODE\n) AS q\nWHERE q.`a` = ?\nLIMIT 11 OFFSET 0"
+        );
+        assert_eq!(wrap("SELECT SQL_NO_CACHE a FROM t", my, &filtered, &cols).0, "SELECT * FROM (SELECT  a FROM t\n) AS q\nWHERE q.`a` = ?\nLIMIT 11 OFFSET 0");
+        assert_eq!(build_count("SELECT SQL_CALC_FOUND_ROWS a FROM t", my, &[], &[]).sql, "SELECT count(*) FROM (SELECT  a FROM t\n) AS q");
+        // A plain page keeps the modifier: it is the statement itself with a LIMIT.
+        assert_eq!(wrap("SELECT SQL_NO_CACHE a FROM t", my, &Page::default(), &[]).0, "SELECT SQL_NO_CACHE a FROM t\nLIMIT 101 OFFSET 0");
+        assert!(!appends("SELECT a FROM t PROCEDURE ANALYSE()", my, &Page::default()));
+        assert!(unwrappable("SELECT a FROM t PROCEDURE ANALYSE();", my).is_some() && unwrappable("SELECT a FROM t", my).is_none());
     }
 
     #[test]
