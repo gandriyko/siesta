@@ -915,7 +915,7 @@ mod tests {
     use super::*;
 
     fn conn(url: Option<&str>, host: Option<&str>, port: Option<u16>) -> Connection {
-        Connection { name: "m".into(), driver: db_conn::Driver::Mongo, url: url.map(Into::into), host: host.map(Into::into), socket: None, port, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None }
+        Connection { name: "m".into(), driver: db_conn::Driver::Mongo, url: url.map(Into::into), host: host.map(Into::into), socket: None, port, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false }
     }
 
     #[tokio::test]

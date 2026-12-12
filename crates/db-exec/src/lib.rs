@@ -371,6 +371,9 @@ pub struct Session {
     /// An agent on a `protected` connection: the statement timeout is re-applied before every
     /// statement and the agent's own attempts to change it are refused. Set by the caller.
     pub lock_timeout: bool,
+    /// The first change opens a transaction, which stays open until it is ended
+    /// ([`Session::end_transaction`], or a written `COMMIT` / `ROLLBACK`).
+    pub manual_commit: bool,
     pg_types: HashMap<u32, String>,
     connect_timeout: Duration,
     /// Row cap for statements that cannot be wrapped (default [`MAX_ROWS`]).
@@ -648,6 +651,7 @@ impl Session {
                 timeout_ms: None,
                 timeout_applied: None,
                 lock_timeout: false,
+                manual_commit: false,
                 pg_types: HashMap::new(),
                 connect_timeout,
                 max_rows: MAX_ROWS,
@@ -837,6 +841,8 @@ impl Session {
         *shared.lock().unwrap() = Target::default(); // a cancel must not hit a reused id
         let mut new = Session::open_with(&self.spec.clone(), self.connect_timeout).await?;
         new.max_rows = self.max_rows;
+        new.lock_timeout = self.lock_timeout;
+        new.manual_commit = self.manual_commit;
         new.timeout_ms = self.timeout_ms;
         new.apply_timeout().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
         *shared.lock().unwrap() = new.target.lock().unwrap().clone();
@@ -866,7 +872,51 @@ impl Session {
         if self.spec.read_only {
             read_only_check(sql, self.dialect())?;
         }
+        let mut notes: Vec<String> = vec![];
+        let mut opened = false;
+        if self.manual_commit && kind == Kind::Other {
+            match tx_need(sql, self.dialect()) {
+                TxNeed::Outside if self.in_tx => {
+                    let why = if self.dialect() == Dialect::MySql { "MySQL / MariaDB would commit the open transaction with this statement" } else { "This statement can't run inside the open transaction" };
+                    return Err(DbError { message: format!("{why}: commit or roll it back first, then run it again."), refused: true, ..Default::default() });
+                }
+                TxNeed::Outside => notes.push("Manual commit does not cover this statement: it took effect at once and can't be rolled back.".into()),
+                TxNeed::Any => {}
+                TxNeed::Opens => {
+                    if !self.in_transaction() {
+                        if self.begin().await? {
+                            notes.push("Connection was lost and reopened; session state (variables, temporary tables) was reset.".into());
+                        }
+                        opened = true;
+                    }
+                }
+            }
+        }
+        // Postgres answers COMMIT of a failed transaction with a rollback, and no error.
+        let first = strip(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+        let commits = matches!(first.as_str(), "COMMIT" | "END") && !tx_state(true, sql, self.dialect());
+        let failed = self.in_tx && commits && self.transaction_failed().await;
+        if failed {
+            notes.push("An earlier statement had failed, so Postgres rolled the transaction back: nothing was saved.".into());
+        }
         match self.run_once(sql, kind, page).await {
+            Ok(mut o) => {
+                o.notices.splice(0..0, notes);
+                // The Postgres tag is `application_name`: follow a statement that may change it.
+                self.follow_tag(sql).await;
+                Ok(o)
+            }
+            Err(mut e) if opened && !e.connection_lost => {
+                // Nothing else is in it yet: an open (in Postgres also failed) transaction would
+                // only be in the way.
+                let _ = self.simple("ROLLBACK").await;
+                self.in_tx = false;
+                // Postgres: not allowed in a transaction block; a procedure that ends transactions.
+                if matches!(e.code.as_deref(), Some("25001" | "2D000")) {
+                    e.hint = Some("Manual commit opened a transaction for this statement. Turn Manual commit off for the connection to run it.".into());
+                }
+                Err(e)
+            }
             Err(e) if e.connection_lost => {
                 self.reopen().await?;
                 if kind == Kind::Other {
@@ -881,16 +931,55 @@ impl Session {
                 out.notices.insert(0, "Connection was lost and reopened; session state (variables, temporary tables, open transaction) was reset.".into());
                 Ok(out)
             }
-            r => {
-                // The Postgres tag is `application_name`: follow a statement that may change it.
-                // A failed read (aborted transaction) keeps the old tag: cancel then refuses, never misfires.
-                let lower = sql.to_ascii_lowercase();
-                if self.dialect() == Dialect::Postgres && ["application_name", "reset", "discard"].iter().any(|w| lower.contains(w)) {
-                    let _ = self.read_target().await;
+            Err(e) => {
+                // A COMMIT that fails in Postgres (a deferred constraint) has ended the transaction.
+                if self.dialect() == Dialect::Postgres {
+                    self.in_tx = self.in_tx && tx_state(true, sql, Dialect::Postgres);
                 }
-                r
+                self.follow_tag(sql).await;
+                Err(e)
             }
         }
+    }
+
+    /// Reads the cancel tag again after a statement that may change it (Postgres `application_name`).
+    /// A failed read (aborted transaction) keeps the old tag: cancel then refuses, never misfires.
+    async fn follow_tag(&mut self, sql: &str) {
+        let lower = sql.to_ascii_lowercase();
+        if self.dialect() == Dialect::Postgres && ["application_name", "reset", "discard"].iter().any(|w| lower.contains(w)) {
+            let _ = self.read_target().await;
+        }
+    }
+
+    /// Opens the manual-commit transaction. A connection that died while idle is reopened: nothing
+    /// has run yet, so trying again is safe. `true`: it was reopened.
+    async fn begin(&mut self) -> Result<bool, DbError> {
+        let first = self.simple("BEGIN").await.map_err(|e| DbError::from_sqlx(e, 0, 0));
+        let reopened = match first {
+            Ok(()) => false,
+            Err(e) if e.connection_lost => {
+                self.reopen().await?;
+                self.simple("BEGIN").await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
+                true
+            }
+            Err(e) => return Err(e),
+        };
+        self.in_tx = true;
+        Ok(reopened)
+    }
+
+    /// Postgres: a statement failed in the open transaction, which can now only be rolled back.
+    async fn transaction_failed(&mut self) -> bool {
+        self.dialect() == Dialect::Postgres && self.simple("SELECT 1").await.is_err_and(|e| DbError::from_sqlx(e, 0, 0).code.as_deref() == Some("25P02"))
+    }
+
+    /// Commit / Rollback of the open transaction. A failed Postgres transaction is not "committed"
+    /// into a silent rollback: it stays open and the error says so.
+    pub async fn end_transaction(&mut self, commit: bool) -> Result<(), DbError> {
+        if commit && self.transaction_failed().await {
+            return Err(DbError::msg("An earlier statement of the transaction failed, so Postgres can't commit it. Roll it back."));
+        }
+        self.run(if commit { "COMMIT" } else { "ROLLBACK" }, Kind::Other, &Page::default()).await.map(drop)
     }
 
     /// Every row of a read (`Kind::Query` / `Kind::Read`) into `w`, one at a time, with the
@@ -1436,6 +1525,51 @@ pub(crate) fn tx_state(mut in_tx: bool, sql: &str, d: Dialect) -> bool {
     in_tx
 }
 
+/// How a statement that is not a read goes with a manual-commit transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxNeed {
+    /// A change: it belongs in one.
+    Opens,
+    /// Ends or starts transactions itself, or only sets up the session.
+    Any,
+    /// Can't be in one (Postgres `VACUUM`, `CREATE DATABASE`), or commits it (MySQL DDL).
+    Outside,
+}
+
+pub(crate) fn tx_need(sql: &str, d: Dialect) -> TxNeed {
+    const ANY: &[&str] = &[
+        "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "SET", "RESET", "USE", "SHOW", "DISCARD", "LISTEN", "UNLISTEN", "DEALLOCATE", "PREPARE",
+        "PRAGMA", "ATTACH", "DETACH", "CHECKPOINT",
+    ];
+    let mut out = TxNeed::Any;
+    for st in sql_split::split(sql, d).statements {
+        let text = st.text(sql).to_uppercase();
+        // The first words only: a later one may be a string or a name.
+        let w: Vec<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).take(4).collect();
+        let first = w.first().copied().unwrap_or("");
+        let second = w.get(1).copied().unwrap_or("");
+        let outside = match d {
+            Dialect::Postgres => {
+                first == "VACUUM"
+                    || (matches!(first, "CREATE" | "DROP") && matches!(second, "DATABASE" | "TABLESPACE" | "SUBSCRIPTION"))
+                    || (first == "ALTER" && second == "SYSTEM")
+                    || (matches!(first, "CREATE" | "DROP" | "REINDEX") && w.contains(&"CONCURRENTLY"))
+            }
+            Dialect::MySql => {
+                (matches!(first, "CREATE" | "DROP") && second != "TEMPORARY") || matches!(first, "ALTER" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "ANALYZE" | "OPTIMIZE" | "REPAIR" | "LOCK" | "UNLOCK" | "FLUSH" | "INSTALL" | "UNINSTALL")
+            }
+            _ => first == "VACUUM",
+        };
+        if outside {
+            return TxNeed::Outside;
+        }
+        if !ANY.contains(&first) {
+            out = TxNeed::Opens;
+        }
+    }
+    out
+}
+
 /// `Some(true)` / `Some(false)` when `sql` (MySQL) turns `autocommit` on / off.
 pub(crate) fn autocommit_setting(sql: &str, d: Dialect) -> Option<bool> {
     if d != Dialect::MySql {
@@ -1550,7 +1684,7 @@ fn mysql_ambiguous(sql: &str, sql_mode: &str) -> Option<&'static str> {
 mod tests {
     #[test]
     fn socket_hosts_and_default_user() {
-        let mut c = Connection { name: "t".into(), driver: Driver::Postgres, url: None, host: None, socket: Some(Socket::Path("/tmp".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None };
+        let mut c = Connection { name: "t".into(), driver: Driver::Postgres, url: None, host: None, socket: Some(Socket::Path("/tmp".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false };
         let o = pg_options(&c).unwrap();
         assert!(!matches!(o.get_username(), "" | "anonymous" | "unknown"));
         assert_eq!(Opts::Pg(o).target(), None);
@@ -1559,7 +1693,7 @@ mod tests {
         c.user = None;
         c.url = Some("postgres://alice@h/d".into());
         assert_eq!(pg_options(&c).unwrap().get_username(), "alice");
-        let m = Connection { name: "t".into(), driver: Driver::MySql, url: None, host: None, socket: Some(Socket::Path("/tmp/mysql.sock".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None };
+        let m = Connection { name: "t".into(), driver: Driver::MySql, url: None, host: None, socket: Some(Socket::Path("/tmp/mysql.sock".into())), port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false };
         let o = mysql_options(&m).unwrap();
         assert!(o.get_socket().is_some());
         assert_eq!(Opts::My(o).target(), None);
@@ -1569,7 +1703,7 @@ mod tests {
     use Dialect::{MySql as MY, Postgres as PG};
 
     fn base(driver: Driver) -> Connection {
-        Connection { name: "t".into(), driver, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None }
+        Connection { name: "t".into(), driver, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false }
     }
 
     #[test]
@@ -1797,6 +1931,32 @@ mod tests {
         ] {
             assert_eq!(timeout_change(sql, d), want, "{sql}");
         }
+    }
+
+    #[test]
+    fn what_manual_commit_opens_a_transaction_for() {
+        use TxNeed::{Any, Opens, Outside};
+        for (sql, pg, my) in [
+            ("UPDATE t SET a = 1", Opens, Opens),
+            ("SELECT * FROM t FOR UPDATE", Opens, Opens),
+            ("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", Opens, Opens),
+            ("CALL p()", Opens, Opens),
+            ("CREATE TABLE t (a int)", Opens, Outside),
+            ("CREATE TEMPORARY TABLE t (a int)", Opens, Opens),
+            ("TRUNCATE t", Opens, Outside),
+            ("CREATE TABLE c AS SELECT 'x concurrently'", Opens, Outside),
+            ("CREATE UNIQUE INDEX CONCURRENTLY i ON t (a)", Outside, Outside),
+            ("DROP DATABASE d", Outside, Outside),
+            ("VACUUM FULL t", Outside, Opens),
+            ("begin", Any, Any),
+            ("COMMIT", Any, Any),
+            ("SET search_path = a", Any, Any),
+        ] {
+            assert_eq!((tx_need(sql, PG), tx_need(sql, MY)), (pg, my), "{sql}");
+        }
+        assert_eq!(tx_need("PRAGMA foreign_keys = ON", Dialect::Sqlite), Any);
+        assert_eq!(tx_need("VACUUM", Dialect::Sqlite), Outside);
+        assert_eq!(tx_need("DROP TABLE t", Dialect::Sqlite), Opens);
     }
 
     #[test]

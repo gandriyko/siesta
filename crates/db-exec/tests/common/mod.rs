@@ -30,7 +30,7 @@ pub fn connection(driver: Driver) -> Connection {
         schema: None,
         init_sql: None,
         color: None,
-        statement_timeout_ms: None,
+        statement_timeout_ms: None, manual_commit: false,
     }
 }
 

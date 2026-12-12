@@ -353,7 +353,7 @@ fn connections(format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
         .collect();
     rows.extend(env.conns.errors.iter().map(|(n, e)| json!({ "name": n, "error": e })));
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    emit_objects(out, format, &["name", "driver", "url", "host", "socket", "port", "ssh", "database", "user", "password", "read_only", "protected", "statement_timeout_ms", "error"], &rows);
+    emit_objects(out, format, &["name", "driver", "url", "host", "socket", "port", "ssh", "database", "user", "password", "read_only", "protected", "manual_commit", "statement_timeout_ms", "error"], &rows);
     Ok(0)
 }
 

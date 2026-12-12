@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn base_url_and_auth() {
-        let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None };
+        let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false };
         assert_eq!(base_url(&c).unwrap(), "http://localhost:9200");
         c.url = Some("https://u:p@es.example.com".into());
         assert_eq!(base_url(&c).unwrap(), "https://es.example.com:9200");
@@ -793,7 +793,7 @@ mod tests {
             let body = if head.contains("host: unreachable.invalid:9200\r\n") { "{}" } else { "wrong host" };
             s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });
-        let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: Some("unreachable.invalid".into()), socket: None, port: Some(9200), ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None };
+        let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: Some("unreachable.invalid".into()), socket: None, port: Some(9200), ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false };
         c.ssh = Some("bastion".into());
         let es = Es::open(&c, Some(port)).await.unwrap();
         assert_eq!(es.base, format!("http://unreachable.invalid:{port}"));

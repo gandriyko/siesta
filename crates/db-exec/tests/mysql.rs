@@ -650,3 +650,23 @@ async fn refused_tls_handshake_names_the_fix() {
     let e = Session::open(&c).await.err().expect("no common cipher");
     assert!(e.message.contains("ssl.mode") && e.message.contains("disable"), "{e}");
 }
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn manual_commit() {
+    let mut s = open(MY).await;
+    s.manual_commit = true;
+    // DDL commits by itself: said, and never with an open transaction in its way.
+    run(&mut s, "DROP TABLE IF EXISTS siesta_mc").await;
+    let o = run(&mut s, "CREATE TABLE siesta_mc (id int PRIMARY KEY)").await;
+    assert!(!o.in_transaction && o.notices.iter().any(|n| n.contains("took effect at once")), "{:?}", o.notices);
+    assert!(run(&mut s, "INSERT INTO siesta_mc VALUES (1)").await.in_transaction);
+    let e = try_run(&mut s, "ALTER TABLE siesta_mc ADD x int").await.unwrap_err();
+    assert!(e.refused && e.message.contains("would commit"), "{e}");
+    s.end_transaction(false).await.unwrap();
+    assert_eq!(texts(&run(&mut s, "SELECT count(*) FROM siesta_mc").await), ["0"]);
+    run(&mut s, "INSERT INTO siesta_mc VALUES (1)").await;
+    s.end_transaction(true).await.unwrap();
+    assert_eq!(texts(&run(&mut s, "SELECT count(*) FROM siesta_mc").await), ["1"]);
+    run(&mut s, "DROP TABLE siesta_mc").await;
+}

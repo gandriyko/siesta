@@ -527,7 +527,7 @@ impl Siesta {
         }
         for p in &affected {
             // The next run reconnects under the new name.
-            self.close_sessions(p, None);
+            self.close_sessions(p);
         }
         self.rekey(from, &to);
         self.repoint_history(from, &to);

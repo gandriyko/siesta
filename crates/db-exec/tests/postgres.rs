@@ -668,3 +668,64 @@ async fn person_can_lift_the_statement_timeout() {
     run(&mut s, "SELECT pg_sleep(3)").await;
     assert!(started.elapsed() >= Duration::from_secs(3), "took {:?}", started.elapsed());
 }
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn manual_commit() {
+    let mut s = open(PG).await;
+    run(&mut s, "DROP TABLE IF EXISTS siesta_mc").await;
+    run(&mut s, "CREATE TABLE siesta_mc (id int PRIMARY KEY)").await;
+    s.manual_commit = true;
+    let count = "SELECT count(*)::int FROM siesta_mc";
+    // Reads and SET open nothing; the first change does, and another session sees it after Commit.
+    run(&mut s, count).await;
+    run(&mut s, "SET search_path = public").await;
+    assert!(!s.in_transaction());
+    assert!(run(&mut s, "INSERT INTO siesta_mc VALUES (1)").await.in_transaction);
+    let mut other = open(PG).await;
+    assert_eq!(texts(&run(&mut other, count).await), ["0"]);
+    s.end_transaction(true).await.unwrap();
+    assert!(!s.in_transaction());
+    assert_eq!(texts(&run(&mut other, count).await), ["1"]);
+    // DDL rolls back too.
+    run(&mut s, "DROP TABLE siesta_mc").await;
+    s.end_transaction(false).await.unwrap();
+    assert_eq!(texts(&run(&mut s, count).await), ["1"]);
+    // The first statement failed: no failed transaction is left behind.
+    assert!(try_run(&mut s, "INSERT INTO siesta_mc VALUES (1)").await.is_err());
+    assert!(!s.in_transaction());
+    // A later one failed: Commit refuses instead of rolling back silently.
+    run(&mut s, "INSERT INTO siesta_mc VALUES (2)").await;
+    assert!(try_run(&mut s, "INSERT INTO siesta_mc VALUES (2)").await.is_err());
+    assert!(s.end_transaction(true).await.unwrap_err().message.contains("Roll it back"));
+    assert!(s.in_transaction());
+    // A written COMMIT says what happened.
+    let o = run(&mut s, "COMMIT").await;
+    assert!(!o.in_transaction && o.notices[0].contains("nothing was saved"), "{:?}", o.notices);
+    // What can't be in a transaction runs at once, but never kills an open one.
+    let o = run(&mut s, "VACUUM siesta_mc").await;
+    assert!(!o.in_transaction && o.notices[0].contains("took effect at once"));
+    run(&mut s, "INSERT INTO siesta_mc VALUES (3)").await;
+    assert!(try_run(&mut s, "VACUUM siesta_mc").await.unwrap_err().refused);
+    s.end_transaction(true).await.unwrap();
+    assert_eq!(texts(&run(&mut s, count).await), ["2"]);
+    // A server refusal the list doesn't know: the hint names the way out.
+    run(&mut s, "CREATE OR REPLACE PROCEDURE siesta_mc_p() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$").await;
+    s.end_transaction(true).await.unwrap();
+    let e = try_run(&mut s, "CALL siesta_mc_p()").await.unwrap_err();
+    assert!(e.hint.unwrap().contains("Manual commit") && !s.in_transaction());
+    // A COMMIT that fails ends the transaction.
+    s.manual_commit = false;
+    run(&mut s, "CREATE TABLE siesta_mc_c (id int REFERENCES siesta_mc DEFERRABLE INITIALLY DEFERRED)").await;
+    s.manual_commit = true;
+    run(&mut s, "INSERT INTO siesta_mc_c VALUES (99)").await;
+    assert_eq!(s.end_transaction(true).await.unwrap_err().code.as_deref(), Some("23503"));
+    assert!(!s.in_transaction());
+    // The connection died while idle: reopened before anything ran, so the change is safe to run.
+    run(&mut other, &format!("SELECT pg_terminate_backend({})", s.backend_id())).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let o = run(&mut s, "INSERT INTO siesta_mc VALUES (4)").await;
+    assert!(o.in_transaction && o.notices[0].contains("reopened"), "{:?}", o.notices);
+    s.end_transaction(false).await.unwrap();
+    run(&mut other, "DROP TABLE siesta_mc, siesta_mc_c; DROP PROCEDURE siesta_mc_p()").await;
+}

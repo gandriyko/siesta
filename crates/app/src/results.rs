@@ -1108,9 +1108,6 @@ impl Siesta {
             let dark = cx.theme().is_dark();
             let strip = d.color.as_deref().and_then(|c| parse_color(c, dark)).unwrap_or(muted.opacity(0.5));
             status = status.child(h_flex().gap_1().items_center().child(div().w(px(3.)).h(fs).rounded_full().bg(strip)).child(d.label()));
-            if d.outcome().is_some_and(|o| o.in_transaction) || self.in_tx(&key.as_ref().expect("key").0) {
-                status = status.child(div().text_color(warning).font_weight(FontWeight::BOLD).child("TX ●"));
-            }
             let filters = d.page.filters.len();
             if filters > 0 {
                 status = status.child(
@@ -1127,6 +1124,17 @@ impl Siesta {
             }
         } else if running.is_none() {
             status = status.child(if key.is_some() { format!("{RUN_KEY} to run") } else { "No statement under the cursor".to_string() });
+        }
+        // The file's open transaction, whatever statement is shown.
+        if self.doc().is_some_and(|d| self.in_tx(&d.path)) {
+            let busy = running.is_some();
+            let end = |id: &'static str, label: &'static str, tip: &'static str, commit: bool, cx: &mut Context<Self>| {
+                Button::new(id).label(label).xsmall().disabled(busy).tooltip(tip).on_click(cx.listener(move |this, _, window, cx| this.end_transaction(commit, window, cx)))
+            };
+            status = status
+                .child(div().flex_none().text_color(warning).font_weight(FontWeight::BOLD).child("TX ●"))
+                .child(end("tx-commit", "Commit", "Keep the changes of the open transaction", true, cx).primary())
+                .child(end("tx-rollback", "Rollback", "Undo the changes of the open transaction", false, cx));
         }
         let mut actions = h_flex().flex_none().gap_1();
         if self.ui.table.read(cx).delegate().has_json {

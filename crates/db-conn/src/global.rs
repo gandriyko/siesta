@@ -38,6 +38,7 @@ pub struct ConnectionForm {
     pub color: String,
     pub read_only: bool,
     pub protected: bool,
+    pub manual_commit: bool,
     /// The file holds a `password_enc` (set by `read_form`; the form shows a placeholder).
     pub has_password: bool,
     /// The keys the form does not own (`ssl.ca`, unknown ones), carried so Test sees them too.
@@ -110,7 +111,7 @@ impl ConnectionForm {
             }
         }
         m.remove("prod");
-        for (k, on) in [("read_only", self.read_only), ("protected", self.protected)] {
+        for (k, on) in [("read_only", self.read_only), ("protected", self.protected), ("manual_commit", self.manual_commit && !matches!(driver, Driver::Elastic | Driver::Mongo))] {
             if on {
                 m.insert(k.into(), true.into());
             } else {
@@ -200,7 +201,7 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
     };
     let b = |k: &str| e.get(k).and_then(Value::as_bool).unwrap_or(false);
     let mut base = e.clone();
-    for k in ["host", "socket", "port", "database", "user", "schema", "init_sql", "statement_timeout_ms", "color", "driver", "read_only", "protected", "prod", "password", "password_enc"] {
+    for k in ["host", "socket", "port", "database", "user", "schema", "init_sql", "statement_timeout_ms", "color", "driver", "read_only", "protected", "prod", "manual_commit", "password", "password_enc"] {
         base.remove(k);
     }
     if let Some(Value::Object(o)) = base.get_mut("ssl") {
@@ -258,6 +259,7 @@ pub fn read_form(config: &Path, name: &str) -> Option<ConnectionForm> {
         statement_timeout_ms: s("statement_timeout_ms"),
         color: s("color"),
         read_only: b("read_only"),
+        manual_commit: b("manual_commit"),
         protected: if e.get("protected").is_some_and(|v| !v.is_null()) { b("protected") } else { b("prod") },
         has_password: e.get("password_enc").is_some_and(Value::is_string),
         base,

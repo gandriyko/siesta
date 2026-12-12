@@ -32,6 +32,19 @@ Open tabs and cursors come back on the next launch.
 - Completion after `JOIN` offers the tables linked by a foreign key with their condition, after `ON` the condition alone.
 - A statement with [query parameters](cli.md#query-parameters) (`:name`) asks for their values before it runs. The dialog starts with the values last used in that file (until the app quits; names like `password` or `token` are masked and not kept; History hides them too, but the confirmation dialog and the Query tab show the SQL that runs, values included).
 
+## Transactions
+
+By default every statement takes effect at once, as in `psql`. `BEGIN` opens a transaction by hand.
+
+With **Manual commit** on a connection (its form, or `"manual_commit": true`) the first change opens a transaction. Reads and `SET` don't.
+
+- While a transaction is open, the result header shows **TX ●**, **Commit** and **Rollback**. They are also in the **Run** menu and the command palette.
+- Cells saved in Edit mode wait for **Commit** too.
+- Closing the file, disconnecting and quitting ask first. If the commit fails, the file stays open.
+- If a statement fails in an open Postgres transaction, only **Rollback** is left. Siesta says so instead of committing nothing.
+- Statements that can't be rolled back take effect at once, and Messages says so: `VACUUM`, `CREATE DATABASE`, `CREATE INDEX CONCURRENTLY`, and all DDL on MySQL / MariaDB. With an open transaction Siesta refuses them until you end it.
+- A `SELECT` that calls a function which writes does not open a transaction.
+
 ## Results
 
 - **Paging, sorting and filters** run on the server, for any query. Filter syntax: `text` (contains), `=42`, `!=0`, `>10`, `<=2026-01-01`, `null`, `!null`, `a,b,c` (one of).

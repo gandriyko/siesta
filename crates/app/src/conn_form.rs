@@ -137,6 +137,7 @@ pub(crate) struct ConnForm {
     ssl: Option<SslMode>,
     read_only: bool,
     protected: bool,
+    manual_commit: bool,
     error: Option<String>,
     test: Test,
     running: Option<Running>,
@@ -295,6 +296,7 @@ impl ConnForm {
             ssl: f.ssl_mode,
             read_only: f.read_only,
             protected: f.protected,
+            manual_commit: f.manual_commit,
             base: f.base,
             error: None,
             test: Test::Idle,
@@ -423,6 +425,7 @@ impl ConnForm {
             color: self.color.clone(),
             read_only: self.read_only,
             protected: self.protected,
+            manual_commit: self.manual_commit,
             has_password: self.has_password,
             base: with_ssh(&self.base, &v(&self.ssh), self.socket),
         }
@@ -783,7 +786,8 @@ impl Render for ConnForm {
             ))
             .when(!es && !lite, |f| f.child(Self::field("Database", muted, database)).children(db_note))
             .when(!lite, |f| f.child(h_flex().gap_2().items_start().child(user).child(div().flex_1().min_w_0().child(Self::field(if es { "Password or API key" } else { "Password" }, muted, Input::new(&self.password).mask_toggle())))))
-            .child(h_flex().gap_2().items_end().child(div().flex_1().child(Self::field("Color", muted, color))).child(div().flex_1().pb(px(7.)).child(flags)));
+            .child(h_flex().gap_2().items_end().child(div().flex_1().child(Self::field("Color", muted, color))).child(div().flex_1().pb(px(7.)).child(flags)))
+            .when(sql, |f| f.child(flag("conn-manual", "Manual commit", "In the app the first change opens a transaction, which stays open until you press Commit or Rollback over the result. Off: every statement takes effect at once. The CLI and AI agents always work without it.", self.manual_commit, |t, v| t.manual_commit = v, cx)));
         let advanced = v_flex()
             .gap_2()
             // A socket is local: nothing to tunnel.

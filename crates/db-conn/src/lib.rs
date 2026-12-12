@@ -1,7 +1,7 @@
 //! Connections: one JSON file per connection in `<config dir>/connections/<name>.json`
 //! (`~/.config/siesta` unless `SIESTA_CONFIG_DIR` says otherwise); the file name is the connection name.
 //!
-//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, protected, statement_timeout_ms, schema, init_sql, color.
+//! A file holds driver, url | host / socket / port / database / user, ssh, ssl, read_only, protected, manual_commit, statement_timeout_ms, schema, init_sql, color.
 //! Values may use `${env:NAME}`. The password lives only as `password_enc` (encrypted with the local
 //! key `<data dir>/key`, see [`crypto`]), decrypted when a session opens.
 //! A broken connection lands in `errors`, a suspicious key in `warnings`; the rest loads.
@@ -21,7 +21,7 @@ mod urlparse;
 pub use urlparse::{MONGO_URL_KEPT, ParsedUrl, parse_url, url_password};
 
 // `prod` is the old name of `protected`: still read.
-const KEYS: [&str; 17] = ["statement_timeout_ms", "driver", "url", "host", "port", "database", "user", "ssl", "read_only", "protected", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
+const KEYS: [&str; 18] = ["manual_commit", "statement_timeout_ms", "driver", "url", "host", "port", "database", "user", "ssl", "read_only", "protected", "prod", "schema", "init_sql", "color", "password_enc", "socket", "ssh"];
 const SSL_KEYS: [&str; 4] = ["mode", "ca", "cert", "key"];
 
 /// The folder of the per-connection files inside the config dir.
@@ -279,6 +279,9 @@ pub struct Connection {
     /// This connection's own statement timeout in ms: it replaces the settings-derived one
     /// (`0` = none). `None` = from the settings; see [`effective_timeout`].
     pub statement_timeout_ms: Option<u64>,
+    /// The app opens a transaction for the first change and leaves it open until Commit /
+    /// Rollback. SQL only; the CLI and MCP ignore it (a one-off session would roll back).
+    pub manual_commit: bool,
 }
 
 /// The statement timeout of `conn` in ms (`None` / `0` = none): its own `statement_timeout_ms`
@@ -467,6 +470,7 @@ pub fn masked(c: &Connection) -> Value {
     put("ssl", (!ssl.is_empty()).then(|| ssl.into()));
     put("read_only", Some(c.read_only.into()));
     put("protected", Some(c.protected.into()));
+    put("manual_commit", c.manual_commit.then_some(true.into()));
     put("schema", s(&c.schema));
     put("statement_timeout_ms", c.statement_timeout_ms.map(Value::from));
     put("init_sql", s(&c.init_sql));
@@ -590,6 +594,10 @@ fn parse(name: &str, obj: &Map<String, Value>, dir: &Path, warnings: &mut Vec<St
         }
     }
     let mut c = build(name, &f)?;
+    if c.manual_commit && matches!(c.driver, Driver::Elastic | Driver::Mongo) {
+        warnings.push(format!("{}: 'manual_commit' applies only to SQL connections, ignored", at()));
+        c.manual_commit = false;
+    }
     if c.driver == Driver::Sqlite {
         // The file: `database`, else the url's path; `~` and relative paths as for ssl files.
         let file = c.database.clone().filter(|d| !d.trim().is_empty()).or_else(|| c.url.as_deref().and_then(|u| parse_url(u).ok()).map(|p| p.database));
@@ -693,12 +701,24 @@ fn build(name: &str, f: &Map<String, Value>) -> Result<Connection, String> {
         init_sql: str_of("init_sql")?,
         color: str_of("color")?,
         statement_timeout_ms,
+        manual_commit: flag("manual_commit")?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_commit_is_for_sql_connections() {
+        let t = config(&[("a", r#"{"driver": "postgres", "manual_commit": true}"#), ("b", r#"{"driver": "mysql"}"#), ("c", r#"{"driver": "elasticsearch", "manual_commit": true}"#), ("d", r#"{"driver": "postgres", "manual_commit": "yes"}"#)]);
+        let c = Connections::load(t.path());
+        assert!(c.connections["a"].manual_commit && !c.connections["b"].manual_commit && !c.connections["c"].manual_commit);
+        assert_eq!(masked(&c.connections["a"])["manual_commit"], true);
+        assert!(masked(&c.connections["b"]).get("manual_commit").is_none());
+        assert!(c.warnings.iter().any(|w| w.contains("manual_commit")), "{:?}", c.warnings);
+        assert!(c.errors["d"].contains("manual_commit"));
+    }
     use std::fs;
 
     #[test]

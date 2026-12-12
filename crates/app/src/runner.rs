@@ -229,6 +229,7 @@ pub(crate) async fn acquire(h: &Handles, conn: &Connection, opts: Opts, token: u
     }
     if let Some(s) = g.as_mut() {
         s.max_rows = opts.max_rows;
+        s.manual_commit = conn.manual_commit;
         s.set_statement_timeout(opts.timeout_ms).await?;
     }
     Ok(Some(g))
@@ -294,8 +295,8 @@ pub struct Applied {
 }
 
 /// The UPDATEs of edited cells: each must change exactly one row. Without an open transaction they
-/// run in their own (`BEGIN` … `COMMIT`, `ROLLBACK` on the first failure); inside the user's
-/// transaction they just run, and committing is the user's.
+/// run in their own (`BEGIN` … `COMMIT`, `ROLLBACK` on the first failure; with manual commit it
+/// stays open instead); inside the user's transaction they just run, and committing is the user's.
 async fn apply_job(h: Handles, conn: Connection, opts: Opts, stmts: Vec<String>, token: u64) -> Applied {
     let fail = |e: DbError| Applied { result: Err(e.to_string()), in_tx: false, ran: vec![] };
     let mut g = match acquire(&h, &conn, opts, token).await {
@@ -329,15 +330,36 @@ async fn apply_job(h: Handles, conn: Connection, opts: Opts, stmts: Vec<String>,
             Err(format!("{f}. Rolled back: nothing was saved."))
         }
         (Some(f), false) => Err(format!("{f}. The transaction is still open: roll it back, or fix the rest and commit.")),
-        (None, true) => s.run("COMMIT", Kind::Other, &none).await.map(|_| stmts.len()).map_err(|e| format!("COMMIT failed: {e}")),
-        (None, false) => Ok(stmts.len()),
+        (None, true) if !s.manual_commit => s.run("COMMIT", Kind::Other, &none).await.map(|_| stmts.len()).map_err(|e| format!("COMMIT failed: {e}")),
+        (None, _) => Ok(stmts.len()),
     };
     Applied { result, in_tx: s.in_transaction(), ran }
 }
 
-/// Close the session on the runtime; `finish` (`COMMIT` / `ROLLBACK`) runs first. The handle
-/// completes when the session is closed.
-fn close_slot(slot: Slot, finish: Option<&'static str>) -> tokio::task::JoinHandle<()> {
+/// Commit / Rollback on the session of `h`; also whether a transaction is still open. `closing`: a
+/// running statement is cancelled first and the server gets a few seconds to answer.
+async fn end_tx_job(h: Handles, commit: bool, closing: bool) -> (Result<(), String>, bool) {
+    let work = async {
+        if closing {
+            h.invalidate(); // queued runs of this session end as "Cancelled"
+            let cancel = h.cancel.lock().unwrap().clone();
+            if let Some(c) = cancel.filter(|_| h.session.try_lock().is_err()) {
+                let _ = c.cancel().await;
+            }
+        }
+        let mut g = h.session.lock().await;
+        let Some(s) = g.as_mut() else { return (Ok(()), false) };
+        let r = s.end_transaction(commit).await.map_err(|e| e.to_string());
+        (r, s.in_transaction())
+    };
+    if !closing {
+        return work.await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), work).await.unwrap_or_else(|_| (Err("no answer from the server in 5 s; it may or may not have run".into()), true))
+}
+
+/// Close the session on the runtime. The handle completes when it is closed.
+fn close_slot(slot: Slot) -> tokio::task::JoinHandle<()> {
     let Slot { handles, .. } = slot;
     handles.invalidate(); // queued runs of this session end as "Cancelled"
     let cancel = handles.cancel.lock().unwrap().clone();
@@ -346,10 +368,7 @@ fn close_slot(slot: Slot, finish: Option<&'static str>) -> tokio::task::JoinHand
         if let Some(c) = cancel.filter(|_| handles.session.try_lock().is_err()) {
             let _ = c.cancel().await;
         }
-        if let Some(mut s) = handles.session.lock().await.take() {
-            if let Some(sql) = finish {
-                let _ = s.run(sql, Kind::Other, &Page::default()).await;
-            }
+        if let Some(s) = handles.session.lock().await.take() {
             s.close().await;
         }
     })
@@ -406,7 +425,7 @@ impl Siesta {
     pub(crate) fn close_other_database_sessions(&mut self, path: &Path, conn: &str, keep: &Option<String>) {
         let keys: Vec<_> = self.slots.keys().filter(|(p, c, db)| p == path && c == conn && db != keep).cloned().collect();
         for slot in keys.into_iter().filter_map(|k| self.slots.remove(&k)) {
-            close_slot(slot, None);
+            close_slot(slot);
         }
     }
 
@@ -498,21 +517,21 @@ impl Siesta {
         if self.in_tx(&path) {
             return self.ask_transaction(path, move |_, window, cx| done(window, cx), window, cx);
         }
-        self.close_sessions(&path, None);
+        self.close_sessions(&path);
         done(window, cx);
     }
 
-    /// Close every session of `path` (`finish` runs first); the handles complete when they are closed.
-    pub(crate) fn close_sessions(&mut self, path: &Path, finish: Option<&'static str>) -> Vec<tokio::task::JoinHandle<()>> {
+    /// Close every session of `path`; the handles complete when they are closed.
+    pub(crate) fn close_sessions(&mut self, path: &Path) -> Vec<tokio::task::JoinHandle<()>> {
         let keys: Vec<_> = self.slots.keys().filter(|(p, ..)| p == path).cloned().collect();
-        keys.into_iter().filter_map(|k| self.slots.remove(&k)).map(|slot| close_slot(slot, finish)).collect()
+        keys.into_iter().filter_map(|k| self.slots.remove(&k)).map(close_slot).collect()
     }
 
     /// Close the sessions of connection `name` in every file (its credentials changed); an open
     /// transaction goes with the session.
     pub(crate) fn close_connection_sessions(&mut self, name: &str) -> Vec<tokio::task::JoinHandle<()>> {
         let keys: Vec<_> = self.slots.keys().filter(|(_, n, _)| n == name).cloned().collect();
-        keys.into_iter().filter_map(|k| self.slots.remove(&k)).map(|slot| close_slot(slot, None)).collect()
+        keys.into_iter().filter_map(|k| self.slots.remove(&k)).map(close_slot).collect()
     }
 
     /// Paths with an open transaction in any session.
@@ -1029,8 +1048,8 @@ impl Siesta {
     }
 
     /// A file with an open transaction is about to lose its session (close, Disconnect): Commit /
-    /// Rollback / Cancel. Commit and Rollback close the sessions with that statement and then run
-    /// `then`; Cancel runs nothing.
+    /// Rollback / Cancel. After Commit or Rollback the sessions close and `then` runs; Cancel runs
+    /// nothing, and neither does a Commit that failed: the transaction stays.
     pub(crate) fn ask_transaction(&mut self, path: PathBuf, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static, window: &mut Window, cx: &mut Context<Self>) {
         let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let answer = window.prompt(
@@ -1043,9 +1062,13 @@ impl Siesta {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(answer) = answer.await else { return };
             this.update_in(cx, |this, window, cx| {
-                let Some(finish) = finish_statement(answer) else { return };
-                this.close_sessions(&path, Some(finish));
-                then(this, window, cx);
+                let Some(commit) = commits(answer) else { return };
+                let paths = vec![path.clone()];
+                let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.close_sessions(&path);
+                    then(this, window, cx);
+                };
+                this.end_before_closing(paths, commit, done, window, cx);
             })
             .ok();
         })
@@ -1068,18 +1091,96 @@ impl Siesta {
         let answer = window.prompt(PromptLevel::Warning, &message, detail.as_deref().or(Some("Commit or roll it back before quitting?")), &["Commit", "Rollback", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(answer) = answer.await else { return };
-            let Some(finish) = finish_statement(answer) else { return };
-            let Ok(closing) = this.update(cx, |this, _| open.iter().flat_map(|p| this.close_sessions(p, Some(finish))).collect::<Vec<_>>()) else { return };
-            // Wait (at most a few seconds) for COMMIT / ROLLBACK to reach the server.
-            let wait = RT.spawn(async move {
-                for h in closing {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
-                }
-            });
-            let _ = wait.await;
-            this.update(cx, |_, cx| cx.quit()).ok();
+            let Some(commit) = commits(answer) else { return };
+            this.update_in(cx, |this, window, cx| this.end_before_closing(open, commit, |_, _, cx| cx.quit(), window, cx)).ok();
         })
         .detach();
+    }
+
+    /// Commit / Rollback every open transaction of `paths`, then `then`. A Commit that failed stops
+    /// here with the reason; a failed Rollback doesn't matter, the session goes with its transaction.
+    fn end_before_closing(&mut self, paths: Vec<PathBuf>, commit: bool, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static, window: &mut Window, cx: &mut Context<Self>) {
+        let jobs = self.end_jobs(&paths, commit, true);
+        cx.spawn_in(window, async move |this, cx| {
+            let mut errors = vec![];
+            for (key, job) in jobs {
+                let (result, in_tx) = job.await.unwrap_or_else(|e| (Err(e.to_string()), true));
+                this.update(cx, |this, cx| this.transaction_ended(&key, commit, &result, in_tx, cx)).ok();
+                errors.extend(result.err());
+            }
+            this.update_in(cx, |this, window, cx| match errors.first().filter(|_| commit) {
+                Some(e) => window.push_notification(format!("Commit failed: {e}"), cx),
+                None => then(this, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn end_jobs(&self, paths: &[PathBuf], commit: bool, closing: bool) -> Vec<(SlotKey, tokio::task::JoinHandle<(Result<(), String>, bool)>)> {
+        self.slots.iter().filter(|((p, ..), s)| s.in_tx && paths.contains(p)).map(|(k, s)| (k.clone(), RT.spawn(end_tx_job(s.handles.clone(), commit, closing)))).collect()
+    }
+
+    /// The slot's new state, and the statement in the history.
+    fn transaction_ended(&mut self, key: &SlotKey, commit: bool, result: &Result<(), String>, in_tx: bool, cx: &mut Context<Self>) {
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.in_tx = in_tx;
+        }
+        let entry = db_exec::history::Entry {
+            source: "gui".into(),
+            connection: key.1.clone(),
+            database: key.2.clone(),
+            sql: if commit { "COMMIT" } else { "ROLLBACK" }.into(),
+            error: result.as_ref().err().cloned(),
+            ..Default::default()
+        };
+        self.record_history(&key.0, vec![entry], cx);
+        cx.notify();
+    }
+
+    /// The header's Commit / Rollback: ends the open transaction of the current file.
+    pub(crate) fn end_transaction(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.doc().map(|d| (*d.path).clone()) else { return };
+        if !self.in_tx(&path) {
+            return window.push_notification("No open transaction in this file", cx);
+        }
+        if self.store.entries.iter().any(|(k, e)| k.0 == path && e.running.is_some()) {
+            return window.push_notification("Wait for the running statement", cx);
+        }
+        let jobs = self.end_jobs(std::slice::from_ref(&path), commit, false);
+        cx.spawn_in(window, async move |this, cx| {
+            for (key, job) in jobs {
+                let (result, in_tx) = job.await.unwrap_or_else(|e| (Err(e.to_string()), true));
+                this.update_in(cx, |this, window, cx| {
+                    this.transaction_ended(&key, commit, &result, in_tx, cx);
+                    match &result {
+                        Ok(()) => window.push_notification(if commit { "Committed" } else { "Rolled back" }, cx),
+                        Err(e) => window.push_notification(format!("{} failed: {e}", if commit { "Commit" } else { "Rollback" }), cx),
+                    }
+                    if !commit && result.is_ok() {
+                        this.reread_after_rollback(&key, window, cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// What is on screen may show the undone changes: the shown rows and the schema are read again.
+    fn reread_after_rollback(&mut self, slot: &SlotKey, window: &mut Window, cx: &mut Context<Self>) {
+        let (path, name, database) = slot;
+        let shown = self.shown_key(cx).filter(|k| k.0 == *path && self.pending_changes(cx) == 0);
+        if let Some(key) = shown
+            && self.store.entries.get(&key).and_then(|e| e.done.as_ref()).is_some_and(|d| d.kind == Kind::Query && d.conn == *name && d.database == *database)
+        {
+            self.rerun(&key, window, cx);
+        }
+        let conn = self.docs.iter().find(|d| *d.path == *path).and_then(|d| d.conns.connections.get(name).map(|c| c.with_database(database.as_deref())));
+        if let Some(conn) = conn {
+            self.load_schema(path.clone(), name.clone(), conn, window, cx);
+        }
     }
 }
 
@@ -1089,11 +1190,11 @@ pub(crate) fn opening_tab(current: Tab, fresh: bool, has_plan: bool) -> Tab {
     if fresh && has_plan && current.is_view() { Tab::Plan } else { current }
 }
 
-/// The prompt's answer (`Commit`, `Rollback`, `Cancel`) as the statement that ends the transaction.
-fn finish_statement(answer: usize) -> Option<&'static str> {
+/// The prompt's answer (`Commit`, `Rollback`, `Cancel`): whether to commit, `None` = do nothing.
+fn commits(answer: usize) -> Option<bool> {
     match answer {
-        0 => Some("COMMIT"),
-        1 => Some("ROLLBACK"),
+        0 => Some(true),
+        1 => Some(false),
         _ => None,
     }
 }
@@ -1130,7 +1231,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
-            statement_timeout_ms: None,
+            statement_timeout_ms: None, manual_commit: false,
         }
     }
 
@@ -1177,9 +1278,9 @@ mod tests {
 
     #[test]
     fn transaction_prompt_answers() {
-        use super::finish_statement;
+        use super::commits;
         // Commit / Rollback end the transaction before the session closes; Cancel (and a dismissed prompt) keep everything.
-        assert_eq!([finish_statement(0), finish_statement(1), finish_statement(2), finish_statement(9)], [Some("COMMIT"), Some("ROLLBACK"), None, None]);
+        assert_eq!([commits(0), commits(1), commits(2), commits(9)], [Some(true), Some(false), None, None]);
     }
 
     #[test]
@@ -1234,7 +1335,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
-            statement_timeout_ms: None,
+            statement_timeout_ms: None, manual_commit: false,
         };
         let opts = Opts { stop_on_error: true, timeout_ms: Some(5000), connect_timeout_ms: 10_000, max_rows: 1000 };
         let stmt = |text: &str, kind| Stmt { text: text.into(), kind, page: db_exec::Page { size: 2, ..Default::default() }, range: None, fresh: false, bound: None };
@@ -1313,6 +1414,13 @@ mod tests {
         let a = rt.block_on(apply_job(h.clone(), conn.clone(), opts, sql, h.token()));
         assert!(a.result.as_ref().unwrap_err().contains("changed 0 rows, not 1") && a.result.as_ref().unwrap_err().contains("Rolled back"), "{:?}", a.result);
         assert!(!a.in_tx);
+        assert_eq!(notes(&h), ["A", "NULL"]);
+        // Manual commit: saved cells wait for Commit; closing's Rollback undoes them.
+        let manual = db_conn::Connection { manual_commit: true, ..conn.clone() };
+        let sql = vec!["UPDATE siesta_edit_t SET note = 'z' WHERE id = 1;".to_string()];
+        let a = rt.block_on(apply_job(h.clone(), manual, opts, sql, h.token()));
+        assert_eq!((a.result, a.in_tx), (Ok(1), true));
+        assert_eq!(rt.block_on(super::end_tx_job(h.clone(), false, true)), (Ok(()), false));
         assert_eq!(notes(&h), ["A", "NULL"]);
     }
 

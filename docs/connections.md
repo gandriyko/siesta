@@ -31,6 +31,7 @@ Each connection is one JSON file in `~/.config/siesta/connections/`, named after
 | `protected` | Protected: confirm every write (see below) |
 | `schema` | Postgres `search_path` |
 | `init_sql` | SQL run when a session opens |
+| `manual_commit` | `true`: in the app, changes wait for **Commit** ([Transactions](desktop-app.md#transactions)). SQL connections only; the CLI and AI agents ignore it |
 | `statement_timeout_ms` | This connection's statement timeout in ms. It replaces the one from the settings (longer or shorter). `0` = no limit. Absent: from the settings (see below) |
 | `color` | The colour of the connection's dot and banner |
 

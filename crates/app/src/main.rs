@@ -50,7 +50,7 @@ use siesta_workspace::{OpenFile, WorkspaceState};
 actions!(
     siesta,
     [
-        RunStatement, RunAll, RepeatLast, CancelRun, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, Import, Quit,
+        RunStatement, RunAll, RepeatLast, CancelRun, CommitTransaction, RollbackTransaction, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, Import, Quit,
         PickConnection, ToggleResult, ToggleSplit, GoToFile, GoToStatement, GoToWorkspaceStatement, CommandPalette, PrevStatement,
         NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
         // In the result table ("ResultTable" context), the Record tab ("ResultRecord") and the value dialog ("ValuePopup").
@@ -856,7 +856,7 @@ impl Siesta {
     /// Closes tab `ix` for good: its sessions, results and outline go with it.
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let path = (*self.docs.remove(ix).path).clone();
-        self.close_sessions(&path, None);
+        self.close_sessions(&path);
         self.store.entries.retain(|k, _| k.0 != path);
         self.store.batches.remove(&path);
         if self.ui.pinned.as_ref().is_some_and(|k| k.0 == path) {
@@ -1656,6 +1656,8 @@ impl Render for Siesta {
             .on_action(cx.listener(|this, _: &RepeatLast, window, cx| this.repeat_last(window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel_run(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFilters, window, cx| this.toggle_filters(window, cx)))
+            .on_action(cx.listener(|this, _: &CommitTransaction, window, cx| this.end_transaction(true, window, cx)))
+            .on_action(cx.listener(|this, _: &RollbackTransaction, window, cx| this.end_transaction(false, window, cx)))
             .on_action(cx.listener(|this, _: &RefreshSchema, window, cx| this.refresh_schema(window, cx)))
             // Esc reaches here only when the editor had nothing of its own to close.
             // ponytail: Esc that closes the completion menu also gets here (the menu propagates it).
@@ -1803,6 +1805,8 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Run All in File", RunAll),
             MenuItem::action("Repeat Last", RepeatLast),
             MenuItem::action("Cancel Running", CancelRun),
+            MenuItem::action("Commit Transaction", CommitTransaction),
+            MenuItem::action("Rollback Transaction", RollbackTransaction),
             MenuItem::action("Toggle Column Filters", ToggleFilters),
             MenuItem::separator(),
             MenuItem::action("Pick Connection…", PickConnection),
@@ -1836,6 +1840,8 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Run All in File", Box::new(RunAll)),
         ("Repeat Last", Box::new(RepeatLast)),
         ("Cancel Running", Box::new(CancelRun)),
+        ("Commit Transaction", Box::new(CommitTransaction)),
+        ("Rollback Transaction", Box::new(RollbackTransaction)),
         ("Toggle Column Filters", Box::new(ToggleFilters)),
         ("Pick Connection…", Box::new(PickConnection)),
         ("Refresh Schema", Box::new(RefreshSchema)),
@@ -2113,7 +2119,7 @@ mod tests {
             schema: None,
             init_sql: None,
             color: None,
-            statement_timeout_ms: None,
+            statement_timeout_ms: None, manual_commit: false,
         };
         let stmt = |text: &str, kind| crate::runner::Stmt { text: text.into(), kind, page: Default::default(), range: None, fresh: true, bound: None };
         let outcome = |text: &str, cols: &[(&str, &str)], rows| done(text, cols, rows, false).result.unwrap();
@@ -2194,7 +2200,7 @@ mod tests {
         assert_eq!(visible(&mut cx).1, 1);
         // A new result for the key resets the folds.
         let (conn, stmt) = (
-            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None },
+            db_conn::Connection { name: "dev".into(), driver: db_conn::Driver::Postgres, url: Some("postgres://nobody@127.0.0.1:1/none".into()), host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false },
             crate::runner::Stmt { text: "SELECT 1".into(), kind: sql_split::Kind::Query, page: Default::default(), range: None, fresh: true, bound: None },
         );
         let o = done("SELECT 1", &[("a", "int4")], vec![vec![db_exec::Value::Int(1)]], false).result.unwrap();
@@ -3534,6 +3540,65 @@ mod tests {
         cx.simulate_keystrokes("f4");
         wait(&mut cx, "related row", &|this, cx| this.ui.table.read(cx).delegate().outcome().is_some_and(|o| o.rows == [[db_exec::Value::Int(5), db_exec::Value::Text("ann".into())]]));
         assert_eq!(text_of(&app, &mut cx), "-- @connection shop\nSELECT * FROM orders;\n\nSELECT * FROM users WHERE id = 5;\n");
+    }
+
+    /// Manual commit on a real SQLite file: a change waits for the header's Commit / Rollback, and a
+    /// tab with an open transaction closes only after the answer.
+    #[gpui::test]
+    fn manual_commit_waits_for_the_buttons(tcx: &mut TestAppContext) {
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let db = ws.path().join("m.db");
+        std::fs::write(&db, "").unwrap();
+        let json = serde_json::json!({ "driver": "sqlite", "database": db, "manual_commit": true });
+        std::fs::write(ws.path().join("connections/m.json"), json.to_string()).unwrap();
+        let conn = db_conn::Connections::load(ws.path()).connections["m"].clone();
+        // Another session: what is really saved.
+        let sql = |sql: &str, kind| {
+            crate::runner::RT.block_on(async {
+                let mut s = db_exec::Session::open(&conn).await.unwrap();
+                let o = s.run(sql, kind, &db_exec::Page { size: 10, ..Default::default() }).await.unwrap();
+                s.close().await;
+                o.rows.iter().map(|r| r[0].display()).collect::<Vec<_>>().join(",")
+            })
+        };
+        sql("CREATE TABLE t (a INT)", sql_split::Kind::Other);
+        let saved = || sql("SELECT a FROM t ORDER BY a", sql_split::Kind::Query);
+        let a = ws.path().join("collections/m.sql");
+        std::fs::write(&a, "-- @connection m\nINSERT INTO t VALUES (1);\n").unwrap();
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        shown_at(&app, &mut cx, 1);
+        let wait = |cx: &mut VisualTestContext, what: &str, ok: &dyn Fn(&Siesta) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|_, cx| ok(app.read(cx))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no {what}");
+        };
+        let insert = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| app.update(cx, |this, cx| this.run_current(window, cx)));
+            wait(cx, "transaction", &|this| this.in_tx(&a));
+        };
+        let end = |cx: &mut VisualTestContext, commit: bool| {
+            cx.update(|window, cx| app.update(cx, |this, cx| this.end_transaction(commit, window, cx)));
+            wait(cx, "end", &|this| !this.in_tx(&a));
+        };
+        insert(&mut cx);
+        assert_eq!(saved(), "");
+        end(&mut cx, false);
+        assert_eq!(saved(), "");
+        insert(&mut cx);
+        end(&mut cx, true);
+        assert_eq!(saved(), "1");
+        // Closing the tab asks; Commit saves, then the tab goes.
+        insert(&mut cx);
+        cx.update(|window, cx| app.update(cx, |this, cx| this.close(0, window, cx)));
+        assert!(cx.pending_prompt().unwrap().0.contains("open transaction"));
+        cx.simulate_prompt_answer("Commit");
+        wait(&mut cx, "closed tab", &|this| this.docs.is_empty());
+        assert_eq!(saved(), "1,1");
     }
 
     #[gpui::test]

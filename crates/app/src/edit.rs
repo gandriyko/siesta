@@ -657,7 +657,9 @@ impl Siesta {
         let rows = if n == 1 { "1 row".to_string() } else { format!("{n} rows") };
         let message = if conn.protected { format!("Update {rows} on PROTECTED {}?", done.label()) } else { format!("Update {rows} on {}?", done.label()) };
         let tx = if self.in_tx(&key.0) {
-            "They run in the open transaction: COMMIT to keep them."
+            "They run in the open transaction: Commit to keep them."
+        } else if conn.manual_commit {
+            "They run in a transaction that stays open: Commit to keep them."
         } else {
             "They run in one transaction: if any of them does not change exactly one row, nothing is saved."
         };
@@ -741,7 +743,7 @@ impl Siesta {
             Ok(n) => {
                 e.changes.clear();
                 e.error = None;
-                window.push_notification(format!("Updated {n} row{}", if n == 1 { "" } else { "s" }), cx);
+                window.push_notification(format!("Updated {n} row{}{}", if n == 1 { "" } else { "s" }, if report.in_tx { ", not committed yet" } else { "" }), cx);
                 // The page again, with the saved values.
                 self.rerun(key, window, cx);
             }
