@@ -368,6 +368,8 @@ impl Siesta {
         self.expanded = HashSet::new();
         self.rescan();
         let state = self.base.as_deref().map(siesta_workspace::load_state).unwrap_or_default();
+        // Before the tabs: opening one saves the state.
+        self.store.layouts = crate::columns::Layouts::load(state.columns);
         for f in state.open.iter().filter(|f| f.path.is_file()) {
             if let Some(ix) = self.open(f.path.clone(), None, window, cx) {
                 self.docs[ix].editor.update(cx, |s, cx| s.set_cursor_position(Position::new(f.line, f.column), window, cx));
@@ -786,7 +788,7 @@ impl Siesta {
         }
     }
 
-    /// Open files, cursors, the front tab and the connection per file (`state.json`); reopened on next launch.
+    /// Open files, cursors, the front tab and the result columns (`state.json`); back on the next launch.
     fn remember(&self, cx: &App) {
         let Some(base) = &self.base else { return };
         let open = self
@@ -798,7 +800,7 @@ impl Siesta {
                 OpenFile { path: (*d.path).clone(), line: pos.line, column: pos.character }
             })
             .collect();
-        let state = WorkspaceState { open, current: self.doc().map(|d| (*d.path).clone()) };
+        let state = WorkspaceState { open, current: self.doc().map(|d| (*d.path).clone()), columns: self.store.layouts.save() };
         siesta_workspace::save_state(base, &state);
     }
 
@@ -3801,6 +3803,9 @@ mod tests {
         assert_eq!(selected(&mut cx), (Some((0, 3)), Some((0, 0))));
         cx.update(|window, cx| app.update(cx, |this, cx| this.hide_column(&id("a"), true, window, cx)));
         assert_eq!(names(&mut cx), "d* b c");
+        // Saved at once, so the next launch has it.
+        let saved = siesta_workspace::load_state(base.path()).columns;
+        assert_eq!((saved.len(), &saved[0].pinned, &saved[0].hidden), (1, &vec![id("d")], &vec![id("a")]));
         // The table's third column is the result's `c`: copied, and opened by a double click.
         cx.update(|window, cx| {
             app.update(cx, |this, cx| {
@@ -3849,6 +3854,11 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| app.update(cx, |this, cx| this.show_all_columns(window, cx)));
         assert_eq!(names(&mut cx), "a b");
+        // The next launch: the columns are as they were left.
+        let (app2, mut cx2) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        cx2.update(|_, cx| app2.update(cx, |this, _| this.store.put((a.clone(), "SELECT 1".into()), done("SELECT 1", &cols, vec![row(1)], false))));
+        shown_at(&app2, &mut cx2, 0);
+        assert_eq!(cx2.update(|_, cx| { let g = app2.read(cx).ui.table.read(cx).delegate(); g.cols.clone() }), [3, 1, 2]);
     }
 
     #[gpui::test]

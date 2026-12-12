@@ -2,7 +2,10 @@
 //! come first, hidden ones are left out (in the Record tab too). Only the view changes: filters,
 //! copying and export keep every column.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use db_exec::Column;
 use gpui::{prelude::FluentBuilder as _, *};
@@ -14,6 +17,8 @@ use gpui_component::{
     input::{Input, InputState},
     v_flex,
 };
+
+use siesta_workspace::ResultColumns;
 
 use crate::Siesta;
 
@@ -95,6 +100,50 @@ impl Layout {
         {
             self.hidden.remove(first);
         }
+    }
+}
+
+/// Layouts kept; the one changed longest ago goes first.
+const KEPT: usize = 200;
+
+/// The layouts of every result, the last changed at the end. Saved in `state.json`.
+#[derive(Default)]
+pub struct Layouts(Vec<(Key, Layout)>);
+
+impl Layouts {
+    pub fn get(&self, key: &Key) -> Option<&Layout> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, l)| l)
+    }
+
+    /// A layout that changes nothing is not kept.
+    pub fn set(&mut self, key: Key, layout: Layout) {
+        self.0.retain(|(k, _)| *k != key);
+        if layout != Layout::default() {
+            self.0.push((key, layout));
+        }
+        let over = self.0.len().saturating_sub(KEPT);
+        self.0.drain(..over);
+    }
+
+    /// Files were renamed.
+    pub fn rename(&mut self, to: impl Fn(&Path) -> PathBuf) {
+        for ((path, _), _) in &mut self.0 {
+            *path = to(path);
+        }
+    }
+
+    /// Without the files that are gone.
+    pub fn save(&self) -> Vec<ResultColumns> {
+        let sorted = |h: &HashSet<ColId>| {
+            let mut v: Vec<ColId> = h.iter().cloned().collect();
+            v.sort();
+            v
+        };
+        self.0.iter().filter(|((p, _), _)| p.is_file()).map(|((path, result), l)| ResultColumns { path: path.clone(), result: result.clone(), pinned: l.pinned.clone(), hidden: sorted(&l.hidden) }).collect()
+    }
+
+    pub fn load(saved: Vec<ResultColumns>) -> Self {
+        Layouts(saved.into_iter().map(|c| ((c.path, c.result), Layout { pinned: c.pinned, hidden: c.hidden.into_iter().collect() })).collect())
     }
 }
 
@@ -181,11 +230,13 @@ impl Siesta {
     fn change_layout(&mut self, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Layout, &[ColId]) -> bool) {
         let Some((key, columns)) = self.layout_key(cx) else { return };
         let ids = ids(&columns);
-        let layout = self.store.layouts.entry(key).or_default();
-        if !change(layout, &ids) {
+        let mut layout = self.store.layouts.get(&key).cloned().unwrap_or_default();
+        if !change(&mut layout, &ids) {
             return window.push_notification("At least one column stays visible", cx);
         }
         let (cols, pinned) = layout.apply(&ids);
+        self.store.layouts.set(key, layout);
+        self.remember(cx);
         // A cell edited in place keeps its value; its column may move or go.
         self.commit_inline(window, cx);
         let selected = self.selected(cx);
@@ -252,7 +303,31 @@ impl Siesta {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, ids};
+    use super::{KEPT, Layout, Layouts, ids};
+
+    #[test]
+    fn layouts_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sql");
+        std::fs::write(&file, "").unwrap();
+        let key = |n: usize| (file.clone(), vec![n.to_string()]);
+        let mut l = Layout::default();
+        l.pin(&("b".into(), 1), true);
+        l.hide(&("a".into(), 0), true, &[("a".into(), 0), ("b".into(), 1)]);
+        let mut all = Layouts::default();
+        for n in 0..KEPT + 5 {
+            all.set(key(n), l.clone());
+        }
+        all.set((dir.path().join("gone.sql"), vec![]), l.clone());
+        let mut back = Layouts::load(all.save());
+        assert_eq!(back.get(&key(KEPT + 4)), Some(&l));
+        assert!(back.get(&key(0)).is_none(), "the oldest went");
+        assert!(back.get(&(dir.path().join("gone.sql"), vec![])).is_none());
+        back.set(key(KEPT + 4), Layout::default());
+        assert!(back.get(&key(KEPT + 4)).is_none());
+        back.rename(|_| "/x/b.sql".into());
+        assert!(back.get(&("/x/b.sql".into(), vec![(KEPT + 3).to_string()])).is_some());
+    }
 
     #[test]
     fn pinned_first_hidden_out() {

@@ -547,6 +547,7 @@ impl Siesta {
         }
         let entries = std::mem::take(&mut self.store.entries);
         self.store.entries = entries.into_iter().map(|((p, s), e)| ((mv(&p), s), e)).collect();
+        self.store.layouts.rename(mv);
         let batches = std::mem::take(&mut self.store.batches);
         self.store.batches = batches.into_iter().map(|(p, keys)| (mv(&p), keys.into_iter().map(|(p, s)| (mv(&p), s)).collect())).collect();
         if let Some((p, _)) = &mut self.store.last {

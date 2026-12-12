@@ -13,7 +13,7 @@ Two folders, kept apart on purpose: one for what you write, one for what the app
 
 ~/.siesta/                  what the app writes; keep it private
   key                       the key the passwords are encrypted with
-  state.json                open tabs and cursors, reopened on launch
+  state.json                open tabs and cursors, pinned and hidden result columns
   history/                  every run (statement, connection, outcome; never the data)
   cache/                    database structure per connection, for the DB tab and completion
 ```

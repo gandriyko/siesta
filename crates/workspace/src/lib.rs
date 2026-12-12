@@ -109,6 +109,20 @@ pub struct WorkspaceState {
     pub open: Vec<OpenFile>,
     /// The tab that was in front.
     pub current: Option<PathBuf>,
+    /// Pinned and hidden result columns, the last changed at the end.
+    pub columns: Vec<ResultColumns>,
+}
+
+/// The columns picked for one result of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResultColumns {
+    pub path: PathBuf,
+    /// The result's column names; for documents the statement.
+    pub result: Vec<String>,
+    /// A name and its number among equal names.
+    pub pinned: Vec<(String, usize)>,
+    pub hidden: Vec<(String, usize)>,
 }
 
 /// The saved state; missing or unreadable (or an older layout) is the empty one.
@@ -155,7 +169,7 @@ mod tests {
         let (base, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let a = other.path().join("a.sql");
         assert_eq!(load_state(base.path()), WorkspaceState::default());
-        let st = WorkspaceState { open: vec![OpenFile { path: a.clone(), line: 3, column: 1 }], current: Some(a.clone()) };
+        let st = WorkspaceState { open: vec![OpenFile { path: a.clone(), line: 3, column: 1 }], current: Some(a.clone()), columns: vec![ResultColumns { path: a.clone(), result: vec!["id".into()], pinned: vec![("id".into(), 0)], hidden: vec![] }] };
         save_state(base.path(), &st);
         assert_eq!(load_state(base.path()), st);
         // A state.json of the old per-workspace layout reads as empty, not as an error.

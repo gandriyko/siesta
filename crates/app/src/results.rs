@@ -243,8 +243,8 @@ pub struct Store {
     /// The view (Table / JSON / Raw) last picked per file; a fresh run opens in it.
     // ponytail: in memory only; persist in state.json if it should survive a restart.
     pub views: HashMap<PathBuf, Tab>,
-    /// Pinned and hidden columns, in memory too.
-    pub layouts: HashMap<crate::columns::Key, crate::columns::Layout>,
+    /// Pinned and hidden columns.
+    pub layouts: crate::columns::Layouts,
 }
 
 impl Store {
