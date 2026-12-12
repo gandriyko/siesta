@@ -9,6 +9,8 @@ db-conn = { path = "../db-conn" }
 sql-split = { path = "../sql-split" }
 # Postgres values are decoded from server text, MySQL ones through chrono / json, SQLite ones by storage class; no uuid or decimal crates needed. SQLite is bundled (no system library).
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "mysql", "sqlite-bundled", "runtime-tokio", "tls-rustls", "json", "chrono"] }
+# The SQLite sqlx bundles (same version, no features of our own): its authorizer, which sqlx does not expose.
+libsqlite3-sys = { version = "0.40", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 # History timestamps; the version sqlx already brings in.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

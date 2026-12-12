@@ -366,6 +366,16 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
     let agent_on_protected = conn.protected && agent();
     let refused = if conn.read_only { "read_only_refused" } else { "protected_refused" };
     conn.read_only |= agent_on_protected;
+    let at = |err: CliError, line: usize| match file {
+        Some(p) => err.at(p, Some(line)),
+        None => err.at_line(line),
+    };
+    // On a read-only connection `read_only_check` below refuses these with its own code.
+    if agent() && !conn.read_only {
+        for j in jobs {
+            db_exec::other_file_check(&j.text, dialect_of(conn.driver)).map_err(|e| at(CliError::new("agent_refused", e.message, 4), j.line))?;
+        }
+    }
     // The same refusal as the session's, before anything runs.
     if agent_on_protected {
         for j in jobs {

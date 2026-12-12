@@ -89,6 +89,22 @@ pub(crate) async fn watch(conn: &mut SqliteConnection, stop: std::sync::Arc<Stop
     Ok(())
 }
 
+/// Makes SQLite refuse `ATTACH` (and `VACUUM INTO`, which attaches its target) on this connection.
+pub(crate) async fn deny_attach(conn: &mut SqliteConnection) -> Result<(), DbError> {
+    use std::ffi::{c_char, c_int, c_void};
+    /// The first argument of `SQLITE_ATTACH` is the file name, null when it is an expression. A
+    /// plain `VACUUM` attaches `''`, a temporary database.
+    unsafe extern "C" fn authorize(_: *mut c_void, action: c_int, file: *const c_char, _: *const c_char, _: *const c_char, _: *const c_char) -> c_int {
+        // SAFETY: SQLite passes null or a NUL-terminated string.
+        let temporary = || !file.is_null() && unsafe { *file } == 0;
+        if action == libsqlite3_sys::SQLITE_ATTACH && !temporary() { libsqlite3_sys::SQLITE_DENY } else { libsqlite3_sys::SQLITE_OK }
+    }
+    let mut h = conn.lock_handle().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
+    // SAFETY: the handle is locked and open; the callback is a plain function without user data.
+    let rc = unsafe { libsqlite3_sys::sqlite3_set_authorizer(h.as_raw_handle().as_ptr(), Some(authorize), std::ptr::null_mut()) };
+    if rc == libsqlite3_sys::SQLITE_OK { Ok(()) } else { Err(DbError::msg("SQLite refused the file restriction of an agent's session")) }
+}
+
 /// A column's type: the declared one as sqlx names it (`INTEGER`, `TEXT`, `REAL`, `BLOB`,
 /// `NUMERIC`, `BOOLEAN`, `DATE`, `TIME`, `DATETIME`; `NULL` for an expression).
 pub(crate) fn type_name(t: &sqlx::sqlite::SqliteTypeInfo) -> String {

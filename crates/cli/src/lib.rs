@@ -297,15 +297,19 @@ pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::C
     // An agent on protected cannot change the bound (or lift "none"): the value is re-applied
     // before each statement and its attempts to change it are refused.
     s.lock_timeout = conn.protected && run::agent();
+    if run::agent() {
+        rt.block_on(s.restrict_files()).map_err(err)?;
+    }
     Ok(s)
 }
 
-/// `.sql` and `.es` files under `path` (respects .gitignore), or `path` itself.
+/// Query files under `path` (respects .gitignore; a link named `.sql` to another kind of file is
+/// skipped), or `path` itself.
 fn sql_files(path: &Path) -> Vec<PathBuf> {
     if path.is_file() {
         return vec![path.to_path_buf()];
     }
-    let mut files: Vec<PathBuf> = ignore::Walk::new(path).flatten().map(|e| e.into_path()).filter(|p| p.is_file() && siesta_workspace::is_sql(p)).collect();
+    let mut files: Vec<PathBuf> = ignore::Walk::new(path).flatten().map(|e| e.into_path()).filter(|p| p.is_file() && siesta_workspace::is_query_file(p)).collect();
     files.sort();
     files
 }

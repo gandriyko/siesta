@@ -569,6 +569,8 @@ fn classify(words: &[(u32, &str)]) -> Kind {
         // `EXPLAIN ANALYZE <DML>` executes the DML: never "just a read".
         return match explain_inner(words) {
             Some((inner, true)) if classify(inner) != Kind::Query => Kind::Other,
+            // All of it in parentheses (`EXPLAIN ANALYZE (WITH … DELETE …)`): no inner statement found.
+            None if words.iter().any(|(_, w)| is(w, &["analyze", "analyse"])) && writes_or_locks(words) => Kind::Other,
             _ => Kind::Read,
         };
     }
@@ -587,9 +589,23 @@ fn classify(words: &[(u32, &str)]) -> Kind {
     } else if !is(first, &["select", "table", "values"]) {
         return Kind::Other;
     }
-    let top: Vec<&str> = words.iter().filter(|(d, _)| *d == 0).map(|(_, w)| *w).collect();
-    let locks = top.windows(2).any(|p| is(p[0], &["for"]) && is(p[1], &["update", "share", "no", "key"]));
-    if locks || top.iter().any(|w| is(w, &["into"])) { Kind::Other } else { Kind::Query }
+    if into_or_locks(words) { Kind::Other } else { Kind::Query }
+}
+
+/// `INTO` or `FOR UPDATE | SHARE | NO KEY UPDATE | KEY SHARE`, at any parenthesis depth: MySQL runs
+/// `(SELECT … INTO OUTFILE '…')`, and a subquery's `FOR UPDATE` takes its locks.
+// ponytail: `substring(a FOR share)` with a column of that name is a false refusal, never a miss.
+fn into_or_locks(words: &[(u32, &str)]) -> bool {
+    let at = |i: usize, list: &[&str]| words.get(i).is_some_and(|(_, w)| is(w, list));
+    (0..words.len()).any(|i| {
+        at(i, &["into"])
+            || (at(i, &["for"])
+                && (at(i + 1, &["update", "share"]) || (at(i + 1, &["no"]) && at(i + 2, &["key"])) || (at(i + 1, &["key"]) && at(i + 2, &["share"]))))
+    })
+}
+
+fn writes_or_locks(words: &[(u32, &str)]) -> bool {
+    into_or_locks(words) || words.iter().any(|(_, w)| is(w, &["insert", "update", "delete", "merge"]))
 }
 
 /// SQLite pragmas that only report something, also with an argument (`table_info(t)`).
@@ -665,6 +681,15 @@ pub fn is_schema_changing(text: &str, dialect: Dialect) -> bool {
 /// MariaDB `ANALYZE SELECT …` are not. Comments and strings are skipped like in the splitter.
 pub fn is_explain(text: &str, dialect: Dialect) -> bool {
     dialect.is_sql() && split_words(text, dialect, true).1.first().and_then(|w| w.first()).is_some_and(|&(_, w)| is(w, &["explain"]))
+}
+
+/// SQLite: some statement of `text` is `ATTACH` or `VACUUM … INTO`.
+pub fn opens_other_file(text: &str) -> bool {
+    split_words(text, Dialect::Sqlite, true).1.iter().any(|w| match w.first() {
+        Some((_, f)) if is(f, &["attach"]) => true,
+        Some((_, f)) if is(f, &["vacuum"]) => w.iter().any(|(_, s)| is(s, &["into"])),
+        _ => false,
+    })
 }
 
 /// Why a `read_only` connection must not run `text` (`None`: allowed). Client-side check by
@@ -1031,7 +1056,16 @@ mod tests {
             ("WITH a AS (SELECT 1) SELECT * FROM a", Kind::Query),
             ("WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT * FROM t", Kind::Query),
             ("SELECT 'into', \"for\" FROM t -- into\n", Kind::Query),
-            ("SELECT * FROM (SELECT 1 INTO x) q", Kind::Query),
+            ("SELECT substring(a FOR 2), substring(a FOR key) FROM t", Kind::Query),
+            // Parentheses hide nothing: MySQL 5.7 writes the file.
+            ("SELECT * FROM (SELECT 1 INTO x) q", Kind::Other),
+            ("(SELECT 'x' INTO OUTFILE '/tmp/f')", Kind::Other),
+            ("((SELECT 1 INTO DUMPFILE '/tmp/f'))", Kind::Other),
+            ("(SELECT * FROM t FOR UPDATE)", Kind::Other),
+            ("SELECT * FROM (SELECT * FROM t FOR KEY SHARE) q", Kind::Other),
+            ("EXPLAIN ANALYZE (WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a)", Kind::Other),
+            ("EXPLAIN (ANALYZE) (SELECT 1)", Kind::Read),
+            ("EXPLAIN (WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a)", Kind::Read),
             ("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", Kind::Other),
             ("WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", Kind::Other),
             ("SELECT * INTO new_t FROM t", Kind::Other),

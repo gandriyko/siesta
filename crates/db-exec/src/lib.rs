@@ -373,6 +373,8 @@ pub struct Session {
     /// An agent on a `protected` connection: the statement timeout is re-applied before every
     /// statement and the agent's own attempts to change it are refused. Set by the caller.
     pub lock_timeout: bool,
+    /// An agent's session ([`Session::restrict_files`]): no other SQLite file can be opened.
+    files_restricted: bool,
     /// The first change opens a transaction, which stays open until it is ended
     /// ([`Session::end_transaction`], or a written `COMMIT` / `ROLLBACK`).
     pub manual_commit: bool,
@@ -653,6 +655,7 @@ impl Session {
                 timeout_ms: None,
                 timeout_applied: None,
                 lock_timeout: false,
+                files_restricted: false,
                 manual_commit: false,
                 pg_types: HashMap::new(),
                 connect_timeout,
@@ -670,6 +673,17 @@ impl Session {
     pub async fn set_statement_timeout(&mut self, ms: Option<u64>) -> Result<(), DbError> {
         self.timeout_ms = ms;
         self.apply_timeout().await.map_err(|e| DbError::from_sqlx(e, 0, 0))
+    }
+
+    /// For an agent, after `init_sql` (which is the user's and may `ATTACH`): from now on SQLite
+    /// itself refuses `ATTACH` and `VACUUM INTO`, so the connection reaches no file but its own.
+    /// Nothing to do on the other drivers.
+    pub async fn restrict_files(&mut self) -> Result<(), DbError> {
+        if let Conn::Lite(c) = &mut self.conn {
+            lite::deny_attach(c).await?;
+        }
+        self.files_restricted = true;
+        Ok(())
     }
 
     /// Before every statement of a `read_only` session: the read-only state again, since a statement the text checks let through can lift it
@@ -844,6 +858,9 @@ impl Session {
         let mut new = Session::open_with(&self.spec.clone(), self.connect_timeout).await?;
         new.max_rows = self.max_rows;
         new.lock_timeout = self.lock_timeout;
+        if self.files_restricted {
+            new.restrict_files().await?;
+        }
         new.manual_commit = self.manual_commit;
         new.timeout_ms = self.timeout_ms;
         new.apply_timeout().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
@@ -1608,6 +1625,16 @@ pub fn read_only_check(sql: &str, d: Dialect) -> Result<(), DbError> {
         return Ok(());
     };
     Err(DbError { message, refused: true, ..Default::default() })
+}
+
+/// Refuses an agent's SQLite `ATTACH` and `VACUUM … INTO`, which open or create any file the user
+/// can (another connection's `protected` database too). The clear reason before anything runs;
+/// SQLite enforces it ([`Session::restrict_files`]).
+pub fn other_file_check(sql: &str, d: Dialect) -> Result<(), DbError> {
+    if d != Dialect::Sqlite || !sql_split::opens_other_file(sql) {
+        return Ok(());
+    }
+    Err(DbError { message: "An agent can't open or create other database files (ATTACH, VACUUM INTO); ask the user to run it".into(), refused: true, ..Default::default() })
 }
 
 /// Refuses a statement of an agent on `protected` that changes the statement timeout:

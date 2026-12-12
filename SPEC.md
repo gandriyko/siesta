@@ -21,6 +21,7 @@ A desktop SQL client (Postgres, MySQL / MariaDB, SQLite) in Rust + GPUI where qu
   - **The file must exist; Siesta never creates one.** A typo in the path would otherwise leave an empty database and run the statements in it.
   - **In-process through sqlx with SQLite bundled,** so no system library and one version everywhere. sqlx's own default of foreign keys on is turned off to match the `sqlite3` shell and the apps that wrote the file; `init_sql` turns them on.
   - **`read_only` opens the file read-only** (plus `PRAGMA query_only`): SQLite itself refuses every write, which is stronger than the server sessions of Postgres / MySQL.
+  - **An agent's session opens no other file** (decided 2026-12-12): `ATTACH` would reach the file of a `protected` connection through an ordinary one, and `VACUUM INTO` writes to any path. SQLite's authorizer refuses both after `init_sql` (the user's own, which may attach); a text check before it only gives a clear refusal before anything runs. A person is not limited.
   - **Cancel and the statement timeout go through SQLite's progress handler** (it stops the statement on the connection's worker thread), because there is no server to send a cancel to.
 
 **Siesta deliberately is not:**

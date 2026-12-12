@@ -150,9 +150,7 @@ fn call(name: &str, args: &Value, on_spawn: &dyn Fn(u32)) -> Result<Value, (i64,
 /// The agent may name only query files (`.sql` / `.es` / `.mongodb.js`), also behind a symlink:
 /// the tools print statement text, so any other path would read an arbitrary file (`~/.ssh/…`, `.env`).
 fn query_file(p: &str) -> Result<(), String> {
-    let path = Path::new(p);
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if siesta_workspace::is_sql(path) && siesta_workspace::is_sql(&target) {
+    if siesta_workspace::is_query_file(Path::new(p)) {
         Ok(())
     } else {
         Err(format!("'{p}' is not a .sql, .es or .mongodb.js file"))
@@ -320,7 +318,7 @@ fn tools() -> Value {
             requests in Kibana console format (`GET /index/_search` then a JSON body); search hits come back as rows (`_id` + `_source` fields), \
             other responses as one `response` JSON cell. On a MongoDB connection `sql` holds mongosh calls, one per line or `;` \
             (`db.orders.find({status: 'new'}).sort({at: -1})`, `db.orders.aggregate([…])`); documents come back as rows. Refused with exit 4 before anything runs: \
-            writes on a `read_only` connection (`read_only_refused`) or a `protected` one (`protected_refused`); statements that need confirmation (`-- @confirm`, \
+            writes on a `read_only` connection (`read_only_refused`) or a `protected` one (`protected_refused`); SQLite `ATTACH` and `VACUUM INTO` (`agent_refused`); statements that need confirmation (`-- @confirm`, \
             destructive ones when `run.confirm_destructive` is `always`) — ask the user to run those.",
             json!({"sql": s("SQL text, Elasticsearch requests or MongoDB calls (by the connection's driver); one or several statements"), "file": s("A .sql / .es / .mongodb.js file to run instead of `sql`"),
                    "statements": json!({"type": "array", "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; none = all"}),

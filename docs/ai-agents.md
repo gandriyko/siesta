@@ -60,7 +60,7 @@ An agent never skips a confirmation. Siesta refuses these before anything runs (
 
 | Connection | The agent runs |
 |---|---|
-| Ordinary | Everything, except statements that need confirmation (`-- @confirm`) |
+| Ordinary | Everything, except statements that need confirmation (`-- @confirm`) and, on SQLite, opening or creating another file (`ATTACH`, `VACUUM INTO`) |
 | `read_only` | Reads only |
 | `protected` | Reads only (SQL reads run in a server read-only session) |
 

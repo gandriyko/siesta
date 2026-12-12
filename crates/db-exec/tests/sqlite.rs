@@ -179,3 +179,28 @@ async fn foreign_keys() {
     assert_eq!(keys, want);
     s.close().await;
 }
+
+/// An agent's session reaches no file but its own: SQLite refuses, whatever the text checks saw.
+#[tokio::test]
+async fn restricted_session_opens_no_other_file() {
+    let (dir, c) = fixture().await;
+    let other = dir.path().join("other.db");
+    std::fs::File::create(&other).unwrap();
+    let (new, attach) = (dir.path().join("new.txt"), format!("ATTACH '{}' AS o", other.display()));
+    let mut s = Session::open(&c).await.unwrap();
+    s.run(&attach, Kind::Other, &Page::default()).await.unwrap();
+    s.run("DETACH o", Kind::Other, &Page::default()).await.unwrap();
+    s.restrict_files().await.unwrap();
+    let expr = format!("ATTACH '{}' || '' AS o", other.display());
+    let hidden = format!("SELECT 1; {attach}");
+    let vacuum = format!("VACUUM INTO '{}'", new.display());
+    for sql in [&attach, &expr, &hidden, &vacuum] {
+        let e = s.run(sql, Kind::Other, &Page::default()).await.unwrap_err();
+        assert!(e.message.contains("not authorized") || e.message.contains("authorization denied"), "{sql}: {e}");
+    }
+    assert!(!new.exists());
+    // Its own file works as before.
+    s.run("DELETE FROM t WHERE id = 1", Kind::Other, &Page::default()).await.unwrap();
+    s.run("VACUUM", Kind::Other, &Page::default()).await.unwrap();
+    s.close().await;
+}

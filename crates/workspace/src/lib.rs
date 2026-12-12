@@ -14,6 +14,11 @@ pub fn is_sql(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql")) || own_dialect(p).is_some()
 }
 
+/// [`is_sql`] that a symlink can't fake: the file it leads to is a query file too.
+pub fn is_query_file(p: &Path) -> bool {
+    is_sql(p) && std::fs::canonicalize(p).map_or(true, |target| is_sql(&target))
+}
+
 /// An Elasticsearch requests file (Kibana console format).
 pub fn is_es(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("es"))

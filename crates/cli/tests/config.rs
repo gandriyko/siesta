@@ -203,3 +203,40 @@ fn undecryptable_password_exits_2_with_a_clear_message() {
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("Can't decrypt the password of `cfg-enc`") && text.contains("Set the password again"), "{text}");
 }
+
+/// What an agent (here a Claude Code shell) may not reach: other SQLite files, and files behind a
+/// `.sql` link in a listed folder.
+#[test]
+fn agents_stay_out_of_other_files() {
+    let e = Env::new(&[("lite", r#"{"driver": "sqlite", "database": "../../app.db"}"#)]);
+    let at = |n: &str| e.dir.path().join(n).display().to_string();
+    std::fs::write(at("app.db"), "").unwrap();
+    std::fs::write(at("other.db"), "").unwrap();
+    std::fs::create_dir(at("q")).unwrap();
+    std::fs::write(at("secret.env"), "TOKEN=abc").unwrap();
+    std::fs::write(at("q/ok.sql"), "SELECT 1;").unwrap();
+    std::os::unix::fs::symlink(at("secret.env"), at("q/trap.sql")).unwrap();
+    std::os::unix::fs::symlink(at("q/ok.sql"), at("q/link.sql")).unwrap();
+    let (code, v, text) = e.go(&["list", &at("q"), "--output", "json"]);
+    assert_eq!((code, v.as_array().unwrap().len()), (0, 2), "{text}");
+    assert!(!text.contains("TOKEN"));
+
+    let before = std::env::var_os("CLAUDECODE");
+    let exec = |sql: &str| {
+        let (code, v, _) = e.go(&["exec", "-c", "lite", sql, "--yes", "--output", "json"]);
+        (code, v["error"]["code"].as_str().map(String::from))
+    };
+    unsafe { std::env::set_var("CLAUDECODE", "1") };
+    let attach = format!("CREATE TABLE first(a); ATTACH '{}' AS o", at("other.db"));
+    let refused = [exec(&attach), exec(&format!("VACUUM main INTO '{}'", at("copy.db")))];
+    // Refused before anything ran: the batch's first statement did not happen.
+    let untouched = exec("CREATE TABLE first(a)");
+    unsafe { std::env::remove_var("CLAUDECODE") };
+    let person = exec(&format!("ATTACH '{}' AS o", at("other.db")));
+    if let Some(v) = before {
+        unsafe { std::env::set_var("CLAUDECODE", v) };
+    }
+    assert_eq!(refused, [(4, Some("agent_refused".into())), (4, Some("agent_refused".into()))]);
+    assert_eq!((untouched, person), ((0, None), (0, None)));
+    assert!(!std::path::Path::new(&at("copy.db")).exists());
+}

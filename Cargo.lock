@@ -1574,6 +1574,7 @@ dependencies = [
  "csv",
  "db-conn",
  "futures-util",
+ "libsqlite3-sys",
  "mongodb",
  "reqwest",
  "serde",
