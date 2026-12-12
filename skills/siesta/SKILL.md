@@ -317,7 +317,7 @@ on stderr, so JSON on stdout stays clean.
   `schema` or `init_sql`.
 - Keys: `driver` (`postgres` | `mysql` | `sqlite` | `elasticsearch` | `mongodb`; MariaDB is `mysql`), or `url`, or `host` / `socket` / `port` / `database`
   (the default database, optional: a file or `-d` can pick any other the credentials can access) / `user`; `ssl` (`mode`, `ca`, `cert`, `key`), `read_only`, `protected` (production: every
-  non-read statement needs confirmation in a terminal), `schema` (Postgres `search_path`), `init_sql`, `statement_timeout_ms` (this connection's own timeout in ms, `0` = none; replaces the settings' value), `color`.
+  non-read statement needs confirmation in a terminal), `schema` (Postgres `search_path`), `init_sql`, `manual_commit` (the app only: changes wait for Commit; the CLI and MCP ignore it), `statement_timeout_ms` (this connection's own timeout in ms, `0` = none; replaces the settings' value), `color`.
   `socket`: `true` connects through the local Unix socket found at connect time (Postgres: a folder with `.s.PGSQL.<port>` among `/tmp`,
   `/var/run/postgresql`, Homebrew's; MySQL: the usual `mysql.sock` / `mysqld.sock` files), or a path (Postgres: the folder, MySQL: the file); `host` is then ignored.
   A `host` that starts with `/` still works as a socket path. `siesta connections` shows `socket`.
