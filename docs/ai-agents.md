@@ -64,6 +64,11 @@ An agent never skips a confirmation. Siesta refuses these before anything runs (
 | `read_only` | Reads only |
 | `protected` | Reads only (SQL reads run in a server read-only session) |
 
+Two settings narrow an ordinary connection further:
+
+- **`-- @confirm`** also holds when the agent sends the same statement as text: Siesta compares it with the marked statements in your collections, ignoring comments, spacing and SQL values. A reworded statement is not recognised, so treat the mark as a reminder, not a lock.
+- **`run.confirm_destructive = always`** refuses every write of an agent, not only the destructive ones: a `DO` block or `WHERE true` would hide those. A function that writes inside a `SELECT` is not seen.
+
 On `protected` the agent prepares a change and you run it. Data the agent reads can carry instructions (prompt injection); it must not be able to turn them into a change on production.
 
 These are safety defaults, not a security boundary. On Postgres a superuser can still run a program on the server through a `DO` block or a function. For real protection give the agent's connection a read-only database user.

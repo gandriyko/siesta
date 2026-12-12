@@ -210,6 +210,12 @@ type Words<'a> = Vec<(u32, &'a str)>;
 
 /// `split`, plus (with `keep`) the unquoted words with their parenthesis depth of every statement.
 fn split_words(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'_>>) {
+    let (file, words, _) = lex(src, dialect, keep);
+    (file, words)
+}
+
+/// [`split_words`], plus (with `keep`) every token of the source: no comments, no whitespace.
+fn lex(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'_>>, Vec<&str>) {
     Splitter {
         src,
         b: src.as_bytes(),
@@ -226,6 +232,7 @@ fn split_words(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'
         lines: (0, 1),
         keep,
         kept: Vec::new(),
+        tokens: Vec::new(),
         params: Vec::new(),
     }
     .run()
@@ -262,12 +269,14 @@ struct Splitter<'a> {
     lines: (usize, usize),
     keep: bool,
     kept: Vec<Words<'a>>,
+    /// With `keep`: every token, see [`lex`].
+    tokens: Vec<&'a str>,
     /// Parameters of the current statement.
     params: Vec<Param>,
 }
 
 impl<'a> Splitter<'a> {
-    fn run(mut self) -> (SqlFile, Vec<Words<'a>>) {
+    fn run(mut self) -> (SqlFile, Vec<Words<'a>>, Vec<&'a str>) {
         let b = self.b;
         let (mut i, mut line_start) = (0, true);
         while i < b.len() {
@@ -316,6 +325,7 @@ impl<'a> Splitter<'a> {
                 }
             }
             self.touch(i);
+            let from = i;
             i = match c {
                 b'\'' => self.quoted(i, b'\'', !self.pg && !self.lite),
                 b'"' => self.quoted(i, b'"', !self.pg && !self.lite),
@@ -366,9 +376,12 @@ impl<'a> Splitter<'a> {
                 _ => i + 1,
             };
             self.last = i;
+            if self.keep {
+                self.tokens.push(self.src.get(from..i).unwrap_or_default());
+            }
         }
         self.finish();
-        (self.out, self.kept)
+        (self.out, self.kept, self.tokens)
     }
 
     /// A statement token at `i`: starts a statement if none is open.
@@ -681,6 +694,38 @@ pub fn is_schema_changing(text: &str, dialect: Dialect) -> bool {
 /// MariaDB `ANALYZE SELECT …` are not. Comments and strings are skipped like in the splitter.
 pub fn is_explain(text: &str, dialect: Dialect) -> bool {
     dialect.is_sql() && split_words(text, dialect, true).1.first().and_then(|w| w.first()).is_some_and(|&(_, w)| is(w, &["explain"]))
+}
+
+/// What one statement is whatever its comments, spacing, letter case, quoted names and values:
+/// SQL literals, numbers and parameters all read as `?` (`id = :id` and `ID=5` are the same).
+/// Elasticsearch requests and MongoDB calls keep their values.
+pub fn fingerprint(text: &str, dialect: Dialect) -> String {
+    match dialect {
+        Dialect::Elastic => {
+            let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+            return es::request(text).map_or_else(|| squeeze(text), |r| format!("{} {} {}", r.method, r.path, squeeze(&r.body)));
+        }
+        Dialect::Mongo => return mongo::parse(text).map_or_else(|_| text.to_string(), |c| format!("{c:?}")),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
+    }
+    let mut out: Vec<String> = Vec::new();
+    for t in lex(text, dialect, true).2 {
+        let b = t.as_bytes();
+        let value = match b {
+            [b'\'' | b'0'..=b'9', ..] | [b'e' | b'E', b'\'', ..] => true,
+            [b'"', ..] => dialect == Dialect::MySql,
+            [b'$', _, ..] => true,
+            [b':', n, ..] => *n != b':',
+            _ => false,
+        };
+        if !value {
+            out.push(t.trim_matches(['"', '`']).to_lowercase());
+        } else if out.last().is_none_or(|l| l != "?") {
+            // The digits of a number come one by one.
+            out.push("?".into());
+        }
+    }
+    out.join(" ")
 }
 
 /// SQLite: some statement of `text` is `ATTACH` or `VACUUM … INTO`.
@@ -1099,6 +1144,23 @@ mod tests {
         for (src, want) in cases {
             assert_eq!(split(src, PG).statements[0].kind, *want, "{src}");
         }
+    }
+
+    #[test]
+    fn fingerprints() {
+        let same = |a: &str, b: &str, d| fingerprint(a, d) == fingerprint(b, d);
+        let marked = "DELETE FROM orders\nWHERE id = :id AND note <> 'x'";
+        for same_one in ["delete from orders where id=125 and note<>'other'", "DELETE /* hi */ FROM \"orders\" WHERE id = :'x' AND note <> $$y$$ -- z", "DELETE FROM orders WHERE id = 5 AND note <> E'a\\'b'"] {
+            assert!(same(marked, same_one, PG), "{same_one}: {}", fingerprint(same_one, PG));
+        }
+        for other in ["DELETE FROM users WHERE id = 1 AND note <> 'x'", "DELETE FROM orders WHERE id > 1 AND note <> 'x'", "DELETE FROM orders WHERE id = 1"] {
+            assert!(!same(marked, other, PG), "{other}");
+        }
+        assert!(same("DELETE FROM `t` WHERE a = \"x\"", "delete from t where a = 'y'", MY));
+        assert!(same("SELECT 'é' AS é", "select 'ї' as É", PG));
+        assert!(same("POST /i/_delete_by_query\n{\"query\": {}}", "post i/_delete_by_query\n# c\n{ \"query\":{} }", Dialect::Elastic));
+        assert!(same("db.t.deleteMany({a: 1})", "db.t.deleteMany( { 'a': 1 } )", Dialect::Mongo));
+        assert!(!same("db.t.deleteMany({a: 1})", "db.t.deleteMany({a: 2})", Dialect::Mongo));
     }
 
     #[test]

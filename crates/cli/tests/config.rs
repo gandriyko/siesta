@@ -258,3 +258,35 @@ fn agents_run_no_programs_through_copy() {
     assert_eq!(program.as_deref(), Some("agent_refused"));
     assert_eq!((stdout.as_deref(), person.as_deref()), (Some("connection_failed"), Some("connection_failed")));
 }
+
+#[test]
+fn agents_do_not_get_around_confirmations() {
+    let e = Env::new(&[("lite", r#"{"driver": "sqlite", "database": "../../app.db"}"#)]);
+    std::fs::write(e.dir.path().join("app.db"), "").unwrap();
+    let exec = |sql: &str| {
+        let (code, v, _) = e.go(&["exec", "-c", "lite", sql, "--yes", "--output", "json"]);
+        (code, v["error"]["code"].as_str().map(String::from))
+    };
+    let refused = (4, Some("confirmation_required".to_string()));
+    assert_eq!(exec("CREATE TABLE t(a, b)").0, 0);
+    std::fs::create_dir_all(e.dir.path().join("config/collections/sub")).unwrap();
+    std::fs::write(e.dir.path().join("config/collections/sub/c.sql"), "-- @confirm\nDELETE FROM t WHERE a = :a;\n\nDELETE FROM t WHERE b = 1;\n").unwrap();
+
+    let before = std::env::var_os("CLAUDECODE");
+    unsafe { std::env::set_var("CLAUDECODE", "1") };
+    let marked = exec("SELECT 1; delete from t /* x */ where a=99");
+    let unmarked = exec("DELETE FROM t WHERE b = 2");
+    std::fs::write(e.dir.path().join("config/settings.json"), r#"{"run": {"confirm_destructive": "always"}}"#).unwrap();
+    let always = ["DELETE FROM t WHERE true", "INSERT INTO t VALUES (1, 2)", "DROP TABLE t"].map(exec);
+    let read = exec("SELECT * FROM t");
+    unsafe { std::env::remove_var("CLAUDECODE") };
+    // A person's `--yes` still answers, and only for what is destructive or marked in the file run.
+    let person = [exec("DELETE FROM t WHERE a = 99"), exec("DROP TABLE t")];
+    if let Some(v) = before {
+        unsafe { std::env::set_var("CLAUDECODE", v) };
+    }
+    assert_eq!(marked, refused);
+    assert_eq!((unmarked.0, read.0), (0, 0));
+    assert!(always.iter().all(|r| *r == refused), "{always:?}");
+    assert!(person.iter().all(|r| r.0 == 0), "{person:?}");
+}

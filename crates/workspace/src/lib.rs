@@ -76,6 +76,21 @@ pub fn scan(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The query file of the central folder `collections` where one of `statements` is marked
+/// `-- @confirm`, and which of them (by [`sql_split::fingerprint`], read as `dialect`).
+pub fn marked_confirm(collections: &Path, statements: &[&str], dialect: sql_split::Dialect) -> Option<(usize, PathBuf)> {
+    let wanted: Vec<String> = statements.iter().map(|s| sql_split::fingerprint(s, dialect)).collect();
+    scan(collections).into_iter().filter(|p| p.is_file() && mismatch(p, dialect).is_none()).find_map(|p| {
+        let src = std::fs::read_to_string(&p).ok().filter(|s| s.contains("@confirm"))?;
+        let file = sql_split::split(&src, dialect);
+        let i = file.statements.iter().filter(|s| s.confirm).find_map(|s| {
+            let marked = sql_split::fingerprint(s.text(&src), dialect);
+            wanted.iter().position(|w| *w == marked)
+        })?;
+        Some((i, p))
+    })
+}
+
 /// Rewrites `-- @connection old` to the new name (`renames`: `(old, new)` pairs) on disk in every
 /// query file of the central folder `collections`. Returns how many files were changed and the
 /// errors of those that could not be written.

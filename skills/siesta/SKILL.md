@@ -129,8 +129,8 @@ before anything runs — ask the user to run these:
   `25006`; MySQL `/*! … */` comments are refused. Prepare an `UPDATE` and give it to the user;
 - SQLite `ATTACH` and `VACUUM INTO` on any connection (`agent_refused`): an agent's session opens no file but the connection's own;
 - Postgres `COPY … TO / FROM PROGRAM` and `COPY` with a server file name on any connection (`agent_refused`); `STDIN` / `STDOUT` are not refused;
-- statements that need confirmation (`confirmation_required`: `-- @confirm`, and destructive ones
-  under `run.confirm_destructive = always`, see Safety). Relative paths resolve against the
+- statements that need confirmation (`confirmation_required`: `-- @confirm`, also when you send the same
+  statement as text with other values; every write under `run.confirm_destructive = always`, see Safety). Relative paths resolve against the
 directory the client starts the server in. Register it, for example in Claude Code (`siesta` must be on `PATH`: `cargo install --path crates/app`):
 `claude mcp add -s user siesta -- siesta mcp`, then check `claude mcp get siesta` says Connected. In Codex:
 `codex mcp add siesta -- siesta mcp`. The tools appear in a new session.
@@ -346,7 +346,7 @@ on stderr, so JSON on stdout stays clean.
 
 - On a connection with `"protected": true` every statement that is not a plain read (DML, DDL, `SELECT … INTO`, `FOR UPDATE`, `SET`, `BEGIN`, `CALL`, …) needs confirmation; `SELECT` / `SHOW` / `DESCRIBE` / `EXPLAIN` run without it. Elsewhere a
   statement needs it when it has `-- @confirm`, or, with the setting `run.confirm_destructive` = `always`,
-  when it is `UPDATE` / `DELETE` without `WHERE`, `DROP`, `TRUNCATE` or `ALTER`.
+  when it is `UPDATE` / `DELETE` without `WHERE`, `DROP`, `TRUNCATE` or `ALTER` (for an agent: any write).
 - Without a terminal the CLI never asks: it exits `4` (error code `confirmation_required`) before running
   anything, so a batch is never half-run. In a terminal it asks `[y/N]`. `--yes` skips the question, but not for a non-read statement on a `protected` connection without a terminal: that is refused with `protected_needs_terminal` (exit `4`), so you cannot unlock production with a flag; the user runs it in a terminal.
 - On a `protected` connection a statement stops after `run.protected_statement_timeout_ms` (default 60 s; on MySQL

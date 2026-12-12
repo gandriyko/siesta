@@ -319,7 +319,7 @@ fn tools() -> Value {
             other responses as one `response` JSON cell. On a MongoDB connection `sql` holds mongosh calls, one per line or `;` \
             (`db.orders.find({status: 'new'}).sort({at: -1})`, `db.orders.aggregate([…])`); documents come back as rows. Refused with exit 4 before anything runs: \
             writes on a `read_only` connection (`read_only_refused`) or a `protected` one (`protected_refused`); SQLite `ATTACH` and `VACUUM INTO`, Postgres `COPY` with `PROGRAM` or a server file (`agent_refused`); statements that need confirmation (`-- @confirm`, \
-            destructive ones when `run.confirm_destructive` is `always`) — ask the user to run those.",
+            also the same statement given as `sql`; every write when `run.confirm_destructive` is `always`) — ask the user to run those.",
             json!({"sql": s("SQL text, Elasticsearch requests or MongoDB calls (by the connection's driver); one or several statements"), "file": s("A .sql / .es / .mongodb.js file to run instead of `sql`"),
                    "statements": json!({"type": "array", "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; none = all"}),
                    "params": json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]},

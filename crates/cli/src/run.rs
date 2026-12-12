@@ -296,6 +296,9 @@ fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes:
             Some("protected connection")
         } else if j.confirm {
             Some("marked -- @confirm")
+        } else if policy == ConfirmDestructive::Always && agent() {
+            // Any write: `DO $$ … DROP … $$`, `PREPARE` or `DELETE … WHERE true` would pass for harmless.
+            sql_split::read_only_violation(&j.text, dialect_of(conn.driver)).map(|_| "run.confirm_destructive is `always`: an agent's writes are for the user")
         } else if policy == ConfirmDestructive::Always {
             sql_split::destructive_reason(&j.text, dialect_of(conn.driver))
         } else {
@@ -328,7 +331,7 @@ fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes:
             Some(p) => err.at(p, Some(j.line)),
             None => err.at_line(j.line),
         };
-        return Err(if interactive { err } else { err.hint("pass --yes to run it") });
+        return Err(if interactive { err } else { err.hint(if agent() { "ask the user to run it" } else { "pass --yes to run it" }) });
     }
     Ok(())
 }
@@ -403,6 +406,15 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
                     None => err.at_line(j.line),
                 });
             }
+        }
+    }
+    if agent() && let Some(config) = siesta_settings::config_dir() {
+        // The same statement given as text, or from a copy of the file, is still a marked one.
+        // ponytail: a reworded statement is another one; only `protected` / `read_only` stop that.
+        let texts: Vec<&str> = jobs.iter().map(|j| j.bound.template.as_str()).collect();
+        if let Some((i, marked)) = siesta_workspace::marked_confirm(&siesta_settings::collections_dir_in(&config), &texts, dialect_of(conn.driver)) {
+            let m = format!("statement at line {} on '{}' needs confirmation: marked -- @confirm in {}", jobs[i].line, conn.name, marked.display());
+            return Err(at(CliError::new("confirmation_required", m, 4), jobs[i].line).hint("ask the user to run it"));
         }
     }
     confirm(env, conn, jobs, file, yes && !agent(), agent_on_protected)
