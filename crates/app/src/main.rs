@@ -17,6 +17,7 @@ mod highlight;
 mod keymap;
 mod lang;
 mod palette;
+mod related;
 mod plan_view;
 mod results;
 mod runner;
@@ -53,7 +54,7 @@ actions!(
         PickConnection, ToggleResult, ToggleSplit, GoToFile, GoToStatement, GoToWorkspaceStatement, CommandPalette, PrevStatement,
         NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
         // In the result table ("ResultTable" context), the Record tab ("ResultRecord") and the value dialog ("ValuePopup").
-        CopyCells, OpenCell, OpenRow, NextPage, PrevPage, RecordPrev, RecordNext, PopupPrev, PopupNext
+        CopyCells, OpenCell, OpenRow, RelatedRows, NextPage, PrevPage, RecordPrev, RecordNext, PopupPrev, PopupNext
     ]
 );
 
@@ -3429,7 +3430,7 @@ mod tests {
             name: name.into(),
             kind: TableKind::Table,
             columns: vec![ColumnInfo { name: "id".into(), data_type: "integer".into(), nullable: false, primary_key: true, ordinal: 1 }],
-            indexes: vec![],
+            indexes: vec![], foreign_keys: vec![],
         };
         db_exec::Schema {
             schemas: vec![
@@ -3441,6 +3442,98 @@ mod tests {
 
     fn text_of(app: &Entity<Siesta>, cx: &mut VisualTestContext) -> String {
         cx.update(|_, cx| app.read(cx).doc().unwrap().editor.read(cx).value().to_string())
+    }
+
+    #[gpui::test]
+    fn a_related_row_opens_under_the_statement_once(tcx: &mut TestAppContext) {
+        use db_exec::Value::Int;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        cx.update(|_, cx| app.update(cx, |this, _| this.store.put((a.clone(), "SELECT 1".into()), done("SELECT 1", &[("id", "int4"), ("user_id", "int4")], vec![vec![Int(1), Int(5)]], false))));
+        shown_at(&app, &mut cx, 0);
+        // A right click on a cell selects it and opens the menu.
+        cx.update(|_, cx| app.read(cx).ui.table.clone()).update(&mut cx, |_, cx| cx.emit(gpui_component::table::TableEvent::RightClickedCell(0, 1)));
+        cx.run_until_parked();
+        let (menu, cell) = cx.update(|_, cx| (app.read(cx).ui.cell_menu.is_some(), app.read(cx).ui.table.read(cx).selected_cell()));
+        assert_eq!((menu, cell), (true, Some((0, 1))));
+        let sql = "SELECT * FROM users WHERE id = 5";
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| app.update(cx, |this, cx| this.open_link(&a, sql, window, cx)));
+            cx.run_until_parked();
+        };
+        open(&mut cx);
+        let want = format!("SELECT 1;\n\n{sql};\n\nSELECT 2;\n\n-- @name third\nSELECT 3;\n");
+        assert_eq!(text_of(&app, &mut cx), want);
+        // Again, from the first statement: the cursor goes to the one already there.
+        shown_at(&app, &mut cx, 0);
+        open(&mut cx);
+        assert_eq!((text_of(&app, &mut cx), cursor_line(&app, &mut cx)), (want, 2));
+    }
+
+    /// The whole way on a real SQLite file: run, right-click a cell with the mouse, F4.
+    #[gpui::test]
+    fn f4_follows_a_foreign_key(tcx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px, size};
+        // With the components' own keys, as `main` has them (Esc in a menu).
+        tcx.update(|cx| {
+            gpui_component::init(cx);
+            crate::keymap::init(cx);
+        });
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let db = ws.path().join("shop.db");
+        std::fs::write(&db, "").unwrap(); // an empty file is an empty database
+        let json = serde_json::json!({ "driver": "sqlite", "database": db });
+        std::fs::write(ws.path().join("connections/shop.json"), json.to_string()).unwrap();
+        let conns = db_conn::Connections::load(ws.path());
+        crate::runner::RT.block_on(async {
+            let mut s = db_exec::Session::open(&conns.connections["shop"]).await.unwrap();
+            for sql in ["CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INT REFERENCES users)", "INSERT INTO users VALUES (5, 'ann')", "INSERT INTO orders VALUES (1, 5)"] {
+                s.run(sql, sql_split::Kind::Other, &db_exec::Page::default()).await.unwrap();
+            }
+            s.close().await;
+        });
+        let a = ws.path().join("collections/shop.sql");
+        std::fs::write(&a, "-- @connection shop\nSELECT * FROM orders;\n").unwrap();
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        let wait = |cx: &mut VisualTestContext, what: &str, ok: &dyn Fn(&Siesta, &gpui::App) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|_, cx| ok(app.read(cx), cx)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no {what}");
+        };
+        wait(&mut cx, "schema", &|this, _| !this.schemas.borrow().schemas.is_empty());
+        shown_at(&app, &mut cx, 1);
+        cx.update(|window, cx| app.update(cx, |this, cx| this.run_current(window, cx)));
+        wait(&mut cx, "rows", &|this, cx| this.ui.table.read(cx).delegate().outcome().is_some_and(|o| o.rows.len() == 1));
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        // Where the cells are depends on the layout: the first one a right click finds.
+        let menu = |cx: &mut VisualTestContext| cx.update(|_, cx| app.read(cx).ui.cell_menu.is_some());
+        'found: for y in (440..780).step_by(8) {
+            for x in (300..1190).step_by(300) {
+                let at = point(px(x as f32), px(y as f32));
+                cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+                cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+                cx.run_until_parked();
+                if menu(&mut cx) {
+                    break 'found;
+                }
+            }
+        }
+        assert!(menu(&mut cx), "the cell's menu opens");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!menu(&mut cx));
+        cx.update(|_, cx| app.read(cx).ui.table.clone()).update(&mut cx, |t, cx| t.set_selected_cell(0, 1, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f4");
+        wait(&mut cx, "related row", &|this, cx| this.ui.table.read(cx).delegate().outcome().is_some_and(|o| o.rows == [[db_exec::Value::Int(5), db_exec::Value::Text("ann".into())]]));
+        assert_eq!(text_of(&app, &mut cx), "-- @connection shop\nSELECT * FROM orders;\n\nSELECT * FROM users WHERE id = 5;\n");
     }
 
     #[gpui::test]

@@ -309,7 +309,7 @@ fn tools() -> Value {
         tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",
             json!({"path": s("File or directory (default: current directory)")}), &[], true),
         tool("schema", "Structure of a connection. Without `table`: only the names of tables and views (Elasticsearch: indices; MongoDB: collections); narrow them with `filter`. \
-            With `table`: its columns and indexes (Elasticsearch: mapping fields; MongoDB: fields seen in sample documents). `detail` gives columns of every listed table at once (use with `filter`). \
+            With `table`: its columns, indexes and foreign keys (Elasticsearch: mapping fields; MongoDB: fields seen in sample documents). `detail` gives columns of every listed table at once (use with `filter`). \
             The CREATE statement of a table with `ddl` (Elasticsearch: `PUT /index` with the mapping; MongoDB: `db.createCollection` and `createIndex` calls).",
             json!({"table": s("`table` or `schema.table`; none = the list of tables and views"), "connection": connection, "database": database,
                    "filter": s("Without `table`: only names containing this text, case ignored (with a `.`: `schema.table`)"),

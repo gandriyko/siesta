@@ -47,7 +47,7 @@ enum Cmd {
         #[arg(long, value_enum, global = true)]
         output: Option<Format>,
     },
-    /// Tables, columns and indexes of a connection (for writing correct SQL)
+    /// Tables, columns, indexes and foreign keys of a connection (for writing correct SQL)
     Schema(SchemaArgs),
     /// MCP server on stdio for AI agents (tools: connections, test_connection,
     /// databases, schema, list_statements, run_sql, export; on read_only and protected connections only reads)
@@ -504,6 +504,9 @@ fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliE
                 for i in &t.indexes {
                     put(out, format!("index {} ({}){}{}", i.name, i.columns.join(", "), if i.primary { " PRIMARY KEY" } else { "" }, if i.unique && !i.primary { " UNIQUE" } else { "" }));
                 }
+                for f in &t.foreign_keys {
+                    put(out, format!("foreign key ({}) -> {}.{} ({})", f.columns.join(", "), f.ref_schema, f.ref_table, f.ref_columns.join(", ")));
+                }
             }
         }
     }
@@ -547,7 +550,7 @@ mod tests {
 
     #[test]
     fn schema_filter_and_names() {
-        let table = |name: &str, kind| Table { name: name.into(), kind, columns: vec![], indexes: vec![] };
+        let table = |name: &str, kind| Table { name: name.into(), kind, columns: vec![], indexes: vec![], foreign_keys: vec![] };
         let node = |name: &str, tables| db_exec::SchemaNode { name: name.into(), tables };
         use db_exec::TableKind::{Table as T, View as V};
         let all = db_exec::Schema { schemas: vec![node("app", vec![table("Orders", T), table("order_totals", V), table("users", T)]), node("audit", vec![table("log", T)])] };

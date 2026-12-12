@@ -14,7 +14,7 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 | `test_connection` | Opens a connection, reports the server version |
 | `databases` | Databases the credentials can access |
 | `export` | Every row of one read into a new file in `~/Downloads`; only the path and row count come back |
-| `schema` | Names of tables and views (filtered on request); columns, indexes and DDL of one table |
+| `schema` | Names of tables and views (filtered on request); columns, indexes, foreign keys and DDL of one table |
 | `list_statements` | Statements of a `.sql` / `.es` / `.mongodb.js` file or folder |
 | `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver; `params` fills `:name` |
 

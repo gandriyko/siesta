@@ -23,6 +23,8 @@ pub(crate) enum DbRow {
     Table { schema: String, name: String, view: bool, open: bool, columns: usize },
     Column { name: String, ty: String, pk: bool, not_null: bool },
     Index { name: String, columns: String, unique: bool, primary: bool },
+    /// `user_id → users (id)`.
+    ForeignKey(String),
 }
 
 impl DbRow {
@@ -30,7 +32,7 @@ impl DbRow {
         match self {
             DbRow::Schema { .. } => 0,
             DbRow::Table { .. } => 1,
-            DbRow::Column { .. } | DbRow::Index { .. } => 2,
+            DbRow::Column { .. } | DbRow::Index { .. } | DbRow::ForeignKey(_) => 2,
         }
     }
 }
@@ -90,6 +92,10 @@ pub(crate) fn rows(schema: &Schema, query: &str, toggled: &HashSet<String>) -> V
             out.extend(shown.into_iter().map(|c| DbRow::Column { name: c.name.clone(), ty: c.data_type.clone(), pk: c.primary_key, not_null: !c.nullable }));
             if name_hit {
                 out.extend(t.indexes.iter().map(|i| DbRow::Index { name: i.name.clone(), columns: i.columns.join(", "), unique: i.unique, primary: i.primary }));
+                out.extend(t.foreign_keys.iter().map(|f| {
+                    let to = if f.ref_schema == sn.name { f.ref_table.clone() } else { format!("{}.{}", f.ref_schema, f.ref_table) };
+                    DbRow::ForeignKey(format!("{} → {to} ({})", f.columns.join(", "), f.ref_columns.join(", ")))
+                }));
             }
         }
     }
@@ -344,6 +350,7 @@ impl Siesta {
                 .when(*primary, |r| r.child(badge("PRIMARY")))
                 .when(*unique && !*primary, |r| r.child(badge("UNIQUE")))
                 .into_any_element(),
+            DbRow::ForeignKey(text) => base.cursor_default().child(spacer()).child(div().flex_1().truncate().child(text.clone())).child(badge("FK")).into_any_element(),
         };
         div().w_full().px_1().child(el).into_any_element()
     }
@@ -468,6 +475,7 @@ mod tests {
             kind,
             columns: cols.iter().map(|(c, pk)| col(c, *pk)).collect(),
             indexes: vec![Index { name: format!("{n}_pkey"), columns: vec!["id".into()], unique: true, primary: true }],
+            foreign_keys: vec![],
         };
         Schema {
             schemas: vec![
@@ -487,6 +495,7 @@ mod tests {
                 DbRow::Table { name, view, open, .. } => format!("T {name}{} {open}", if *view { " view" } else { "" }),
                 DbRow::Column { name, pk, not_null, .. } => format!("C {name}{}{}", if *pk { " pk" } else { "" }, if *not_null { " nn" } else { "" }),
                 DbRow::Index { name, .. } => format!("I {name}"),
+                DbRow::ForeignKey(text) => format!("F {text}"),
             })
             .collect()
     }

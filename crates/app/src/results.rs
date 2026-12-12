@@ -22,7 +22,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState, RopeExt as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     tab::{Tab as TabItem, TabBar},
     table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -512,6 +512,8 @@ impl TableDelegate for Grid {
             })
         };
         let menu = menu.item(item("Copy row", Siesta::copy_row_tsv)).item(item("Copy as JSON", Siesta::copy_row_json)).item(item("Copy as INSERT", Siesta::copy_row_insert));
+        let sql = self.done.as_ref().is_some_and(|d| d.dialect().is_sql() && d.kind == Kind::Query);
+        let menu = if sql { menu.separator().item(item("Related rows…", |this, _, window, cx| this.related_rows(window, cx))) } else { menu };
         if self.editable.is_empty() {
             return menu;
         }
@@ -580,6 +582,8 @@ pub struct Ui {
     /// The header's JSON preview toggle for this session; `None` follows `results.json_preview_lines`.
     pub json_on: Option<bool>,
     pub pinned: Option<Key>,
+    /// The right-click menu of a table cell, and where it opened.
+    pub cell_menu: Option<(Point<Pixels>, Entity<PopupMenu>, Subscription)>,
     pub popup: Option<Entity<crate::value_popup::Popup>>,
     /// Edit mode of one result (the header's Edit button).
     pub edit: Option<crate::edit::Edit>,
@@ -608,6 +612,7 @@ impl Ui {
             // a double click, Enter or Space opens the value.
             match ev {
                 TableEvent::DoubleClickedCell(r, c) => this.open_cell(*r, *c, window, cx),
+                TableEvent::RightClickedCell(r, c) => this.open_cell_menu(*r, *c, window, cx),
                 // The selection left the cell being edited (any way at all): editing ends there.
                 TableEvent::SelectCell(r, c) if this.ui.edit.as_ref().and_then(|e| e.inline.as_ref()).is_some_and(|i| (i.row, i.col) != (*r, *c)) => this.commit_inline(window, cx),
                 _ => {}
@@ -626,7 +631,7 @@ impl Ui {
                 this.apply_json_filter(window, cx);
             }
         }));
-        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_scroll: ScrollHandle::new(), record_scrolled: Default::default(), _subs: subs }
+        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, cell_menu: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_scroll: ScrollHandle::new(), record_scrolled: Default::default(), _subs: subs }
     }
 }
 
@@ -959,7 +964,7 @@ impl Siesta {
         }
     }
 
-    fn with_row<R>(&self, row: usize, cx: &App, f: impl FnOnce(&Done, &Outcome, &[Value]) -> R) -> Option<R> {
+    pub(crate) fn with_row<R>(&self, row: usize, cx: &App, f: impl FnOnce(&Done, &Outcome, &[Value]) -> R) -> Option<R> {
         let g = self.ui.table.read(cx).delegate();
         let (done, o) = (g.done.as_ref()?, g.outcome()?);
         Some(f(done, o, o.rows.get(*g.order.get(row)?)?))
@@ -995,6 +1000,25 @@ impl Siesta {
         let text = format!("{head}\n{}", tsv(g.order.iter().map(|&i| o.rows[i].as_slice())));
         let n = o.rows.len();
         self.copy_text(Some(text), &format!("{n} rows"), window, cx);
+    }
+
+    /// A right click on a cell selects it and opens its menu. The table's own menu never opens
+    /// there: the cell keeps the click from it.
+    fn open_cell_menu(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self.ui.table.clone();
+        table.update(cx, |t, cx| t.set_selected_cell(row, col, cx));
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| table.update(cx, |t, cx| t.delegate_mut().context_menu(row, menu, window, cx)));
+        let sub = cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, window, cx| {
+            // An item may have moved the focus already (a dialog, the editor).
+            if menu.focus_handle(cx).contains_focused(window, cx) {
+                this.focus_table(window, cx);
+            }
+            this.ui.cell_menu = None;
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.ui.cell_menu = Some((window.mouse_position(), menu, sub));
+        cx.notify();
     }
 
     /// Enter / Space: the selected cell in the popup.
@@ -1311,9 +1335,11 @@ impl Siesta {
             .on_action(cx.listener(|this, _: &crate::CopyCells, window, cx| this.copy_selection(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenCell, window, cx| this.open_selected(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenRow, window, cx| this.open_selected_row(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::RelatedRows, window, cx| this.related_rows(window, cx)))
             .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
             .on_action(cx.listener(|this, _: &crate::PrevPage, window, cx| this.step_page(false, window, cx)))
             .child(DataTable::new(&self.ui.table).small().bordered(false).stripe(true).when(open, |d| d.header_row_height(head)))
+            .children(self.ui.cell_menu.as_ref().map(|(at, menu, _)| deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(1)))
             .into_any_element()
     }
 
@@ -1456,6 +1482,7 @@ impl Siesta {
                 let (row, col) = (this.record_row(cx), this.record_col(cx));
                 this.edit_record_field(row, col, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &crate::RelatedRows, window, cx| this.related_rows(window, cx)))
             .on_action(cx.listener(|this, _: &crate::NextPage, window, cx| this.step_page(true, window, cx)))
             .on_action(cx.listener(|this, _: &crate::PrevPage, window, cx| this.step_page(false, window, cx)))
             .child(div().flex_none().py_1().child(nav))

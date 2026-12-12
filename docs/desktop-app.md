@@ -9,7 +9,7 @@
 | Part | What it does |
 |---|---|
 | **Sidebar → Files** | **CONNECTIONS** (each connection and its databases) and **FILES** (your query files) |
-| **Sidebar → DB** | The connection's schemas, tables, columns and indexes |
+| **Sidebar → DB** | The connection's schemas, tables, columns, indexes and foreign keys |
 | **Editor** | One tab per file; the statement under the cursor is highlighted, a ▶ next to its line runs it |
 | **Pickers (top right)** | The file's connection and database |
 | **Result panel** | The last result of each statement: Plan (EXPLAIN), Table, Record, JSON, Raw, Messages, Query |
@@ -29,6 +29,7 @@ Open tabs and cursors come back on the next launch.
 - <kbd>⌘</kbd> <kbd>Enter</kbd> runs the statement under the cursor, or the selection.
 - A file runs on the connection its `-- @connection NAME` line names. The connection picker writes that line for you. See [Connections](connections.md).
 - Errors from the server are underlined at their position.
+- Completion after `JOIN` offers the tables linked by a foreign key with their condition, after `ON` the condition alone.
 - A statement with [query parameters](cli.md#query-parameters) (`:name`) asks for their values before it runs. The dialog starts with the values last used in that file (until the app quits; names like `password` or `token` are masked and not kept; History hides them too, but the confirmation dialog and the Query tab show the SQL that runs, values included).
 
 ## Results
@@ -37,6 +38,7 @@ Open tabs and cursors come back on the next launch.
 - **Count all** counts the rows of the whole query.
 - **Plan** shows `EXPLAIN` output as a collapsible tree (Postgres text and `FORMAT JSON`, MySQL `FORMAT=TREE` / `EXPLAIN ANALYZE`): estimated and actual rows, time and loops, and each node's share of the time (or of the estimated cost without `ANALYZE`). The slowest node is highlighted. Other `EXPLAIN` output (MariaDB, `FORMAT=JSON` on MySQL / MariaDB) stays a table.
 - **Record** shows the row selected in the table as a list of fields: name, type and value, for results too wide to read across. <kbd>↑</kbd> / <kbd>↓</kbd> go to the previous / next row, <kbd>Enter</kbd> or a double click opens a field, <kbd>⌘</kbd> <kbd>C</kbd> copies it. In Edit mode a JSON, long text or binary value opens there in its editing window; short values are edited in the Table.
+- **Related rows** (<kbd>F4</kbd>, or a right click on a cell) follows the foreign keys of the selected cell: the row it points at, and the rows of other tables that point at it. The `SELECT` goes into the file under the current statement and runs. Several places are offered in a list. Postgres, MySQL / MariaDB and SQLite.
 - **JSON** shows the page as foldable JSON with a JSONPath filter (`$[*].user.address.city`).
 - **Raw** shows the server's own JSON (Elasticsearch and MongoDB only).
 - **Cell values:** JSON / JSONB is shown as JSON, with a preview on hover; a double click opens the value with search.
@@ -64,6 +66,7 @@ Every run is stored: statement, connection, time, duration, rows or error. Never
 | <kbd>⇧</kbd> <kbd>⌥</kbd> <kbd>F</kbd> | Format the statement under the cursor, or the selection (<kbd>⌘</kbd> <kbd>A</kbd> first for the whole file); also the button next to the connection picker |
 | <kbd>⌘</kbd> <kbd>J</kbd> | Toggle the result panel |
 | <kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>F</kbd> | Column filters |
+| <kbd>F4</kbd> | Related rows of the selected cell |
 | <kbd>⌘</kbd> <kbd>[</kbd> / <kbd>⌘</kbd> <kbd>]</kbd> | Previous / next page of results |
 | <kbd>⌘</kbd> <kbd>B</kbd> | Toggle the sidebar |
 | <kbd>⌘</kbd> <kbd>,</kbd> | Settings |

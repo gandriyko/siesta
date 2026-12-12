@@ -201,7 +201,7 @@ mod tests {
 
     fn schema() -> Schema {
         let col = |name: &str, ty: &str| ColumnInfo { name: name.into(), data_type: ty.into(), nullable: true, primary_key: false, ordinal: 0 };
-        let t = |name: &str, cols: Vec<ColumnInfo>| Table { name: name.into(), kind: TableKind::Table, columns: cols, indexes: vec![] };
+        let t = |name: &str, cols: Vec<ColumnInfo>| Table { name: name.into(), kind: TableKind::Table, columns: cols, indexes: vec![], foreign_keys: vec![] };
         Schema {
             schemas: vec![SchemaNode {
                 name: "indices".into(),

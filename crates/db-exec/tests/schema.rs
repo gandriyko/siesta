@@ -48,6 +48,10 @@ async fn check(driver: Driver) {
     let idx = child.indexes.iter().find(|i| i.name == "siesta_sc_idx").expect("secondary index");
     assert_eq!((idx.columns.as_slice(), idx.unique, idx.primary), (["parent_id".to_string(), "b".to_string()].as_slice(), false, false));
 
+    let fk = &child.foreign_keys[..];
+    assert!(matches!(fk, [f] if !f.name.is_empty() && f.columns == ["parent_id"] && (f.ref_schema.as_str(), f.ref_table.as_str()) == (db.as_str(), "siesta_sc_parent") && f.ref_columns == ["id"]), "{fk:?}");
+    assert!(parent.foreign_keys.is_empty());
+
     let (_, view) = schema.find("siesta_sc_v").unwrap();
     assert_eq!(view.kind, TableKind::View);
     assert_eq!(view.columns.len(), 1);

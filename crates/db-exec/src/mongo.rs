@@ -773,7 +773,7 @@ impl Mongo {
                 .enumerate()
                 .map(|(i, (name, data_type))| crate::ColumnInfo { primary_key: name == "_id", name, data_type, nullable: true, ordinal: i as u32 + 1 })
                 .collect();
-            out.push(crate::Table { name, kind: if view { crate::TableKind::View } else { crate::TableKind::Table }, columns, indexes });
+            out.push(crate::Table { name, kind: if view { crate::TableKind::View } else { crate::TableKind::Table }, columns, indexes, foreign_keys: vec![] });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)

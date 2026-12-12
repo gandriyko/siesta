@@ -11,7 +11,7 @@ From an agent, use the CLI only; never launch the GUI.
 ## Rules for agents
 
 - Read the schema before writing SQL: `siesta schema -c NAME` lists tables, `siesta schema -c NAME TABLE`
-  gives the columns, types, primary key and indexes. Do not guess column names.
+  gives the columns, types, primary key, indexes and foreign keys. Do not guess column names or join conditions.
 - Pass `--output json` (or `jsonl`) when you read the result; without a TTY JSON is the default.
 - Prefer a read-only connection. Add `--read-only` to anything that must not change data: the
   client refuses writes before sending (and the server session is read-only). Use it for every exploratory query. It is a safety default, not a security
@@ -45,7 +45,7 @@ Statements are addressed by `@name`, `:LINE` (any line of the statement) or `#N`
 | `siesta connections test NAME` | Open a connection and report the server version |
 | `siesta connections databases NAME` | Databases on the server of a connection that its credentials can access (`name`); with `-d` / `-- @database` you can run in any of them |
 | `siesta connections set-password NAME` | Store the password of a connection, encrypted, in its file (hidden prompt, or one line from stdin); the user does this, not you |
-| `siesta schema [TABLE]` | Every table and view, or one table (`table` or `schema.table`) with columns and indexes |
+| `siesta schema [TABLE]` | Every table and view, or one table (`table` or `schema.table`) with columns, indexes and foreign keys |
 | `siesta mcp` | MCP server on stdio (see below) |
 
 `list`, `run`, `exec`, `connections` and `schema` take `--output table|json|jsonl|csv`
@@ -171,9 +171,9 @@ directory the client starts the server in. Register it, for example in Claude Co
 - Errors before any statement runs (exit `2`, `3`, `4`) print `{"error": {"code", "message", "file", "line", "hint"}}`.
   Read `hint`: it names the fix, for example the available connections.
 
-`schema --output json`: `{"schema": "siesta.schema/v1", "connection", "schemas": [{"name", "tables": [{"name", "kind": "table"|"view", "columns": [{"name", "data_type", "nullable", "primary_key", "ordinal"}], "indexes": [{"name", "columns", "unique", "primary"}]}]}]}`.
+`schema --output json`: `{"schema": "siesta.schema/v1", "connection", "schemas": [{"name", "tables": [{"name", "kind": "table"|"view", "columns": [{"name", "data_type", "nullable", "primary_key", "ordinal"}], "indexes": [{"name", "columns", "unique", "primary"}], "foreign_keys"?: [{"name", "columns", "ref_schema", "ref_table", "ref_columns"}]}]}]}`. `foreign_keys` is left out when there are none; on SQLite their `name` is empty.
 With `--names`: `{"schema": "siesta.schema.names/v1", "connection", "schemas": [{"name", "tables": [..names], "views": [..names]}], "total", "truncated"}`.
-With a table: `{"schema": "siesta.schema/v1", "connection", "table": {"schema", "name", "kind", "columns", "indexes", "ddl"?}}`.
+With a table: `{"schema": "siesta.schema/v1", "connection", "table": {"schema", "name", "kind", "columns", "indexes", "foreign_keys"?, "ddl"?}}`.
 
 `csv` prints the header and rows of each result (NULL as an empty field), without summaries.
 

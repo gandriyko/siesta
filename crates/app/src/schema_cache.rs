@@ -101,6 +101,7 @@ mod tests {
                     kind: TableKind::View,
                     columns: vec![ColumnInfo { name: "id".into(), data_type: "integer".into(), nullable: false, primary_key: true, ordinal: 1 }],
                     indexes: vec![Index { name: "users_pkey".into(), columns: vec!["id".into()], unique: true, primary: true }],
+            foreign_keys: vec![],
                 }],
             }],
         };

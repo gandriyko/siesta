@@ -160,3 +160,22 @@ async fn export_and_missing_file() {
     assert!(e.message.contains("not found"), "{e}");
     assert!(!dir.path().join("typo.db").exists());
 }
+
+#[tokio::test]
+async fn foreign_keys() {
+    let (_dir, c) = fixture().await;
+    let mut s = Session::open(&c).await.unwrap();
+    for sql in [
+        "CREATE TABLE Pair (a INT, b INT, PRIMARY KEY (b, a))",
+        "CREATE TABLE link (t_id INT REFERENCES T(ID), x INT, y INT, up INT REFERENCES link(t_id), FOREIGN KEY (x, y) REFERENCES pair)",
+    ] {
+        s.run(sql, Kind::Other, &Page::default()).await.unwrap();
+    }
+    let schema = s.schema().await.unwrap();
+    let link = schema.find("link").unwrap().1;
+    let mut keys: Vec<(String, String, String)> = link.foreign_keys.iter().map(|f| (f.columns.join(","), f.ref_table.clone(), f.ref_columns.join(","))).collect();
+    keys.sort();
+    let want = [("t_id", "t", "id"), ("up", "link", "t_id"), ("x,y", "Pair", "b,a")].map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+    assert_eq!(keys, want);
+    s.close().await;
+}

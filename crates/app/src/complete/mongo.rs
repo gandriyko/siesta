@@ -195,7 +195,7 @@ mod tests {
 
     fn schema() -> Schema {
         let col = |name: &str, ty: &str| ColumnInfo { name: name.into(), data_type: ty.into(), nullable: true, primary_key: name == "_id", ordinal: 0 };
-        let t = |name: &str, kind, cols: Vec<ColumnInfo>| Table { name: name.into(), kind, columns: cols, indexes: vec![] };
+        let t = |name: &str, kind, cols: Vec<ColumnInfo>| Table { name: name.into(), kind, columns: cols, indexes: vec![], foreign_keys: vec![] };
         Schema {
             schemas: vec![SchemaNode {
                 name: "app".into(),

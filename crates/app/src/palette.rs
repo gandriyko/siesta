@@ -50,7 +50,7 @@ fn matches(items: &[Item], query: &str) -> Vec<usize> {
 }
 
 impl Siesta {
-    fn open_picker(&mut self, placeholder: &str, items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_picker(&mut self, placeholder: &str, items: Vec<Item>, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_string()));
         let selected = Rc::new(Cell::new(0usize));
         // The dialog is rebuilt on window refresh; typing has to trigger one.

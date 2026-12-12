@@ -562,7 +562,7 @@ impl Siesta {
         }
     }
 
-    fn focus_table(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_table(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.ui.table.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
     }

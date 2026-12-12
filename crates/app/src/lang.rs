@@ -36,7 +36,7 @@ impl Lang {
 fn kind(k: Kind) -> CompletionItemKind {
     match k {
         Kind::Keyword | Kind::Directive => CompletionItemKind::KEYWORD,
-        Kind::Snippet => CompletionItemKind::SNIPPET,
+        Kind::Snippet | Kind::Join => CompletionItemKind::SNIPPET,
         Kind::Table => CompletionItemKind::CLASS,
         Kind::View => CompletionItemKind::INTERFACE,
         Kind::Column => CompletionItemKind::FIELD,
@@ -52,6 +52,10 @@ impl CompletionProvider for Lang {
         let sql = self.0.borrow().dialect.is_sql();
         if sql && src[..offset.min(src.len())].ends_with('-') && trigger.trigger_kind == lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER {
             found.items.retain(|i| i.kind == Kind::Directive);
+        }
+        // A space opens the menu only for a join over a foreign key (after `JOIN` and `ON`).
+        if sql && src[..offset.min(src.len())].ends_with(' ') && trigger.trigger_kind == lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER {
+            found.items.retain(|i| i.kind == Kind::Join);
         }
         let range = lsp_types::Range::new(text.offset_to_position(found.start), text.offset_to_position(offset));
         let items = found
@@ -71,6 +75,10 @@ impl CompletionProvider for Lang {
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         // Letters refine the word; `.` opens `alias.` / `db.`; `@` and `-` are `-- @page-size`;
         // quotes open `"Table` / `"field`; `$` is a Mongo operator; `/` and `,` an Elasticsearch path.
+        // A space may follow `JOIN` / `ON` (see `completions`).
+        if new_text == " " {
+            return self.0.borrow().dialect.is_sql();
+        }
         let extra = match self.0.borrow().dialect {
             Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => "_.@-\"`",
             Dialect::Mongo => "_.@$\"'`",

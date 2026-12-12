@@ -35,6 +35,9 @@ pub struct Table {
     pub kind: TableKind,
     pub columns: Vec<ColumnInfo>,
     pub indexes: Vec<Index>,
+    /// Keys of this table pointing at others; empty for views, Elasticsearch and MongoDB.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_keys: Vec<ForeignKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +57,17 @@ pub struct Index {
     pub columns: Vec<String>,
     pub unique: bool,
     pub primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    /// Empty on SQLite, which does not report it.
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_schema: String,
+    pub ref_table: String,
+    /// Pairs with `columns`.
+    pub ref_columns: Vec<String>,
 }
 
 impl Schema {
@@ -122,7 +136,7 @@ impl Session {
         Ok(names)
     }
 
-    /// Reads the whole structure with four catalog queries.
+    /// Reads the whole structure with five catalog queries.
     pub async fn schema(&mut self) -> Result<Schema, DbError> {
         if let crate::Conn::Es(es) = &self.conn {
             // One node: indices as tables, mapping fields (dotted paths) as columns.
@@ -134,7 +148,7 @@ impl Session {
                     name,
                     kind: TableKind::Table,
                     columns: fields.into_iter().enumerate().map(|(i, (name, data_type))| ColumnInfo { name, data_type, nullable: true, primary_key: false, ordinal: i as u32 + 1 }).collect(),
-                    indexes: vec![],
+                    indexes: vec![], foreign_keys: vec![],
                 })
                 .collect();
             return Ok(Schema { schemas: vec![SchemaNode { name: "indices".into(), tables }] });
@@ -144,7 +158,7 @@ impl Session {
             return Ok(Schema { schemas: vec![SchemaNode { name: m.db.clone(), tables: m.collections(&self.spec).await? }] });
         }
         let pg = self.dialect() == Dialect::Postgres;
-        let (tables, columns, indexes) = if self.dialect() == Dialect::Sqlite {
+        let (tables, columns, indexes, foreign) = if self.dialect() == Dialect::Sqlite {
             // `temp` holds this session's own temporary tables; `sqlite_*` are internal.
             let t = "SELECT schema, name, type FROM pragma_table_list WHERE schema <> 'temp' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND type IN ('table', 'view', 'virtual')";
             (
@@ -157,6 +171,12 @@ impl Session {
                     "SELECT t.schema, t.name, l.name, l.\"unique\", l.origin = 'pk', i.name FROM ({t}) t \
                      JOIN pragma_index_list(t.name, t.schema) l JOIN pragma_index_info(l.name, t.schema) i \
                      WHERE i.name IS NOT NULL ORDER BY 1, 2, 3, i.seqno"
+                ),
+                // `REFERENCES t` without columns means its primary key.
+                format!(
+                    "SELECT t.schema, t.name, f.id, f.\"from\", t.schema, f.\"table\", \
+                     COALESCE(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\", t.schema) p WHERE p.pk = f.seq + 1)) \
+                     FROM ({t}) t JOIN pragma_foreign_key_list(t.name, t.schema) f ORDER BY 1, 2, 3, f.seq"
                 ),
             )
         } else if pg {
@@ -176,6 +196,18 @@ impl Session {
                  WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg\\_%' \
                  ORDER BY 1, 2, 3, k.ord"
                     .to_string(),
+                // A key to a partitioned table is repeated for each partition: only the key itself.
+                "SELECT n.nspname, t.relname, c.conname, a.attname, fn.nspname, ft.relname, fa.attname \
+                 FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_class ft ON ft.oid = c.confrelid JOIN pg_namespace fn ON fn.oid = ft.relnamespace \
+                 CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(att, ref, ord) \
+                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.att \
+                 JOIN pg_attribute fa ON fa.attrelid = ft.oid AND fa.attnum = k.ref \
+                 WHERE c.contype = 'f' AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg\\_%' \
+                 AND NOT EXISTS (SELECT 1 FROM pg_inherits h JOIN pg_constraint p ON p.confrelid = h.inhparent \
+                 WHERE h.inhrelid = c.confrelid AND p.contype = 'f' AND p.conrelid = c.conrelid AND p.conkey = c.conkey) \
+                 ORDER BY 1, 2, 3, k.ord"
+                    .to_string(),
             )
         } else {
             let w = format!(
@@ -192,12 +224,17 @@ impl Session {
                      CAST(index_name = 'PRIMARY' AS CHAR), CAST(column_name AS CHAR) FROM information_schema.statistics WHERE {w} \
                      AND column_name IS NOT NULL ORDER BY 1, 2, 3, seq_in_index"
                 ),
+                format!(
+                    "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(constraint_name AS CHAR), CAST(column_name AS CHAR), \
+                     CAST(referenced_table_schema AS CHAR), CAST(referenced_table_name AS CHAR), CAST(referenced_column_name AS CHAR) \
+                     FROM information_schema.key_column_usage WHERE ({w}) AND referenced_table_name IS NOT NULL ORDER BY 1, 2, 3, ordinal_position"
+                ),
             )
         };
         let mut out = Schema::default();
         for r in self.catalog(&tables).await? {
             let kind = if text(&r[2]).to_ascii_uppercase().contains("VIEW") { TableKind::View } else { TableKind::Table };
-            node(&mut out, &text(&r[0])).tables.push(Table { name: text(&r[1]), kind, columns: vec![], indexes: vec![] });
+            node(&mut out, &text(&r[0])).tables.push(Table { name: text(&r[1]), kind, columns: vec![], indexes: vec![], foreign_keys: vec![] });
         }
         for r in self.catalog(&columns).await? {
             if let Some(t) = table(&mut out, &text(&r[0]), &text(&r[1])) {
@@ -214,6 +251,27 @@ impl Session {
                 Some(i) => i.columns.push(col),
                 None => t.indexes.push(Index { name, columns: vec![col], unique: flag(&r[3]), primary: flag(&r[4]) }),
             }
+        }
+        let lite = self.dialect() == Dialect::Sqlite;
+        let mut last = None;
+        for r in self.catalog(&foreign).await? {
+            let (schema, name, id) = (text(&r[0]), text(&r[1]), text(&r[2]));
+            let (ref_schema, mut ref_table, mut ref_column) = (text(&r[4]), text(&r[5]), text(&r[6]));
+            if lite && let Some(t) = out.schemas.iter().filter(|s| s.name == ref_schema).flat_map(|s| &s.tables).find(|t| t.name.eq_ignore_ascii_case(&ref_table)) {
+                // SQLite gives them as the key was written; names ignore case there.
+                ref_table = t.name.clone();
+                ref_column = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&ref_column)).map_or(ref_column, |c| c.name.clone());
+            }
+            let Some(t) = table(&mut out, &schema, &name) else { continue };
+            let key = Some((schema, name, id.clone()));
+            match t.foreign_keys.last_mut().filter(|_| last == key) {
+                Some(f) => {
+                    f.columns.push(text(&r[3]));
+                    f.ref_columns.push(ref_column);
+                }
+                None => t.foreign_keys.push(ForeignKey { name: if lite { String::new() } else { id }, columns: vec![text(&r[3])], ref_schema, ref_table, ref_columns: vec![ref_column] }),
+            }
+            last = key;
         }
         for t in out.schemas.iter_mut().flat_map(|s| &mut s.tables) {
             for c in &mut t.columns {
@@ -342,7 +400,7 @@ mod tests {
 
     #[test]
     fn find_by_bare_or_qualified_name() {
-        let t = |n: &str| Table { name: n.into(), kind: TableKind::Table, columns: vec![], indexes: vec![] };
+        let t = |n: &str| Table { name: n.into(), kind: TableKind::Table, columns: vec![], indexes: vec![], foreign_keys: vec![] };
         let s = Schema { schemas: vec![SchemaNode { name: "a".into(), tables: vec![t("x")] }, SchemaNode { name: "b".into(), tables: vec![t("x"), t("y")] }] };
         assert_eq!(s.find("x").unwrap().0, "a");
         assert_eq!(s.find("b.x").unwrap().0, "b");

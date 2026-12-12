@@ -22,16 +22,19 @@ pub enum Kind {
     Column,
     Function,
     Directive,
+    /// A join over a foreign key: `users ON users.id = o.user_id`, or the condition alone.
+    Join,
 }
 
 impl Kind {
     /// Menu order of equally good matches.
     fn rank(self) -> u8 {
         match self {
-            Kind::Column | Kind::Table | Kind::View | Kind::Directive => 0,
-            Kind::Keyword => 1,
-            Kind::Snippet => 2,
-            Kind::Function => 3,
+            Kind::Join => 0,
+            Kind::Column | Kind::Table | Kind::View | Kind::Directive => 1,
+            Kind::Keyword => 2,
+            Kind::Snippet => 3,
+            Kind::Function => 4,
         }
     }
 }
@@ -327,6 +330,53 @@ fn resolve<'a>(schema: &'a Schema, refs: &[TableRef], q: &[&str], default: Optio
     }
 }
 
+// ---- joins over foreign keys ----
+
+/// `(qualifier as written, schema, table)` of a statement's table known to the schema.
+type Known<'a> = (String, &'a str, &'a Table);
+
+fn known<'a>(schema: &'a Schema, refs: &[TableRef], d: Dialect, default: Option<&str>) -> Vec<Known<'a>> {
+    refs.iter()
+        .filter_map(|r| {
+            let (s, t) = find_table(schema, r.schema.as_deref(), &r.table, default)?;
+            Some((ident(d, r.alias.as_deref().unwrap_or(&t.name)), s, t))
+        })
+        .collect()
+}
+
+/// The conditions that join `new` to `old`: each foreign key between them, whichever side has it.
+fn conditions(new: &Known, old: &Known, d: Dialect) -> Vec<String> {
+    let pairs = |from: &Known, to: &Known| -> Vec<Vec<(String, String)>> {
+        from.2.foreign_keys.iter().filter(|f| f.ref_schema == to.1 && f.ref_table == to.2.name).map(|f| f.columns.iter().cloned().zip(f.ref_columns.iter().cloned()).collect()).collect()
+    };
+    let sql = |new_old: Vec<(String, String)>| new_old.iter().map(|(n, o)| format!("{}.{} = {}.{}", new.0, ident(d, n), old.0, ident(d, o))).collect::<Vec<_>>().join(" AND ");
+    let mut out: Vec<String> = pairs(new, old).into_iter().map(sql).collect();
+    out.extend(pairs(old, new).into_iter().map(|p| sql(p.into_iter().map(|(a, b)| (b, a)).collect())));
+    out.dedup();
+    out
+}
+
+fn join_item(text: String) -> Item {
+    Item { label: text.clone(), insert: text, detail: "foreign key".into(), kind: Kind::Join }
+}
+
+/// After `JOIN`: every table a foreign key links to the statement's tables, with its condition.
+fn join_tables(schema: &Schema, before: &[Known], d: Dialect, default: Option<&str>) -> Vec<Item> {
+    let mut out = vec![];
+    for sn in &schema.schemas {
+        for t in &sn.tables {
+            let new: Known = (ident(d, &t.name), &sn.name, t);
+            // Joined to itself a table needs an alias only the user can name.
+            if before.iter().any(|o| o.0.eq_ignore_ascii_case(&new.0)) {
+                continue;
+            }
+            let name = qualified(d, &sn.name, &t.name, needs_prefix(schema, &sn.name, default));
+            out.extend(before.iter().flat_map(|old| conditions(&new, old, d)).map(|c| join_item(format!("{name} ON {c}"))));
+        }
+    }
+    out
+}
+
 // ---- candidates ----
 
 fn column_item(c: &ColumnInfo, table: Option<&str>) -> Item {
@@ -541,6 +591,15 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, schema: Option<&Schema>, 
             let prefixed = needs_prefix(schema, &sn.name, default);
             items.extend(sn.tables.iter().map(|t| table_item(d, &sn.name, t, prefixed, quote)));
         }
+        // Not where the join already goes on (`JOIN us| u ON …`).
+        let (rest, _) = lex(&text[cursor..end.max(cursor)], d);
+        let goes_on = rest.first().is_some_and(|t| {
+            let rest = &text[cursor..];
+            t.t == T::Quoted || is_punct(rest, *t, '.') || is_kw(rest, *t, &["on", "using", "as"]) || (t.t == T::Word && !is_kw(rest, *t, NOT_ALIAS))
+        });
+        if in_kw(Some(before), &["join"]) && !goes_on {
+            items.extend(join_tables(schema, &known(schema, &refs(&prefix[..word_at], d), d, default), d, default));
+        }
     } else if matches!(before.t, T::Word | T::Quoted) && last_is(&["from", "join", "into", "update"]) && depth == 0 {
         // After `FROM users` or `FROM users u`: what continues the clause.
         items = words(CONTINUE, Kind::Keyword, "");
@@ -553,6 +612,12 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, schema: Option<&Schema>, 
                 if let Some((_, t)) = find_table(schema, r.schema.as_deref(), &r.table, default) {
                     items.extend(t.columns.iter().map(|c| column_item(c, many.then_some(t.name.as_str()))));
                 }
+            }
+        }
+        if let Some(schema) = schema.filter(|_| in_kw(Some(before), &["on"])) {
+            let tables = known(schema, &refs(&prefix[..word_at], d), d, default);
+            if let Some((new, old)) = tables.split_last() {
+                items.extend(old.iter().filter(|o| o.0 != new.0).flat_map(|o| conditions(new, o, d)).map(join_item));
             }
         }
         // `INSERT INTO t (` takes columns only.
@@ -613,7 +678,7 @@ mod tests {
 
     fn table(name: &str, kind: TableKind, cols: &[(&str, &str)]) -> Table {
         let columns = cols.iter().enumerate().map(|(i, (n, t))| col(n, t, i == 0, i != 0, i as u32 + 1)).collect();
-        Table { name: name.into(), kind, columns, indexes: vec![] }
+        Table { name: name.into(), kind, columns, indexes: vec![], foreign_keys: vec![] }
     }
 
     fn schema() -> Schema {
@@ -640,6 +705,34 @@ mod tests {
     fn at(text: &str, d: Dialect, s: Option<&Schema>) -> Completion {
         let cursor = text.find('|').expect("cursor");
         complete(&text.replacen('|', "", 1), cursor, d, s, Some("public"))
+    }
+
+    /// `orders.user_id → Users.id`, `analytics.events.id → orders.id`.
+    fn linked() -> Schema {
+        let mut s = schema();
+        let fk = |col: &str, sch: &str, table: &str| db_exec::ForeignKey { name: String::new(), columns: vec![col.into()], ref_schema: sch.into(), ref_table: table.into(), ref_columns: vec!["id".into()] };
+        s.schemas[1].tables[1].foreign_keys = vec![fk("user_id", "public", "Users")];
+        s.schemas[0].tables[0].foreign_keys = vec![fk("id", "public", "orders")];
+        s
+    }
+
+    #[test]
+    fn joins_follow_foreign_keys() {
+        let s = linked();
+        let joins = |text: &str| -> Vec<String> { at(text, PG, Some(&s)).items.into_iter().filter(|i| i.kind == Kind::Join).map(|i| i.insert).collect() };
+        // Both directions, first in the list; names quoted and prefixed as they must be written.
+        let c = at("SELECT * FROM orders o JOIN |", PG, Some(&s));
+        assert_eq!(labels(&c)[..2], ["\"Users\" ON \"Users\".id = o.user_id", "analytics.events ON events.id = o.id"]);
+        assert_eq!(joins("SELECT * FROM orders JOIN |\nWHERE 1 = 1"), ["\"Users\" ON \"Users\".id = orders.user_id", "analytics.events ON events.id = orders.id"]);
+        assert_eq!(joins("SELECT * FROM \"Users\" u LEFT JOIN ord|"), ["orders ON orders.user_id = u.id"]);
+        // The join already goes on, or the place takes a plain table.
+        assert!(joins("SELECT * FROM orders o JOIN us| u ON u.id = 1").is_empty());
+        assert!(joins("SELECT * FROM orders o JOIN us| ON 1 = 1").is_empty());
+        assert!(joins("SELECT * FROM orders o, |").is_empty());
+        // After ON: the condition between the joined table and the ones before it.
+        assert_eq!(joins("SELECT * FROM orders o JOIN \"Users\" AS u ON |"), ["u.id = o.user_id"]);
+        assert_eq!(joins("SELECT * FROM \"Users\" u JOIN orders ON | WHERE 1 = 1"), ["orders.user_id = u.id"]);
+        assert!(joins("SELECT * FROM orders o JOIN \"Users\" u ON u.id = |").is_empty());
     }
 
     fn labels(c: &Completion) -> Vec<&str> {
