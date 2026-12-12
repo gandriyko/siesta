@@ -903,13 +903,13 @@ impl Session {
             read_only_check(sql, self.dialect())?;
         }
         let r = match &self.conn {
-            Conn::Es(_) => Err(DbError::msg("Export of Elasticsearch results is not supported yet").into()),
+            Conn::Es(es) => es.export(sql, kind, page, w, progress).await,
             Conn::Mongo(m) => m.export(sql, kind, page, w, progress, &self.spec).await,
             Conn::Pg(_) | Conn::My(_) | Conn::Lite(_) => self.export_sql(sql, page, w, progress).await,
         };
         r.map_err(|e| match e {
             ExportError::Db(mut e) if timed_out(&e) => {
-                e.message = format!("{} (stopped after {} rows: raise `run.statement_timeout_ms` / `run.protected_statement_timeout_ms` or narrow the query)", e.message, w.rows());
+                e.message = format!("{} (stopped after {} rows: raise `run.statement_timeout_ms` / `run.protected_statement_timeout_ms` or narrow the query)", e.message, progress.load(Ordering::Relaxed));
                 ExportError::Db(e)
             }
             e => e,

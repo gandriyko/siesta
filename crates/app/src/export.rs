@@ -1,6 +1,6 @@
 //! "Export…" of a shown result: every row of a read, run again on the result's session and
 //! streamed into the file picked in the save dialog. What cannot run again (a write's returned
-//! rows, Elasticsearch responses) is written from the rows already fetched.
+//! rows, a page of an Elasticsearch scroll) is written from the rows already fetched.
 
 use std::{
     path::{Path, PathBuf},
@@ -22,7 +22,16 @@ use crate::{
 
 /// The result can be read again, so the export holds every row.
 pub fn runs_again(done: &Done) -> bool {
-    matches!(done.kind, Kind::Query | Kind::Read) && done.driver != Driver::Elastic
+    matches!(done.kind, Kind::Query | Kind::Read) && !(done.driver == Driver::Elastic && reads_next_page(&done.text))
+}
+
+/// An Elasticsearch request that moves a scroll or an SQL cursor on: again, it gives the page after
+/// the shown one.
+fn reads_next_page(text: &str) -> bool {
+    sql_split::es_request(text).is_some_and(|r| {
+        let path = r.path.split('?').next().unwrap_or("");
+        path.contains("/_search/scroll") || (path.trim_matches('/') == "_sql" && r.body.contains("\"cursor\""))
+    })
 }
 
 /// MongoDB documents have no fixed columns: no CSV of a re-read.
@@ -178,5 +187,18 @@ impl Siesta {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reads_next_page;
+
+    #[test]
+    fn a_scroll_page_is_not_read_again() {
+        assert!(reads_next_page("POST /_search/scroll\n{\"scroll_id\": \"x\"}"));
+        assert!(reads_next_page("POST /_sql?format=json\n{\"cursor\": \"x\"}"));
+        assert!(!reads_next_page("GET /i/_search?scroll=1m"));
+        assert!(!reads_next_page("POST /_sql\n{\"query\": \"SELECT 1\"}"));
     }
 }

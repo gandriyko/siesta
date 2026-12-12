@@ -44,6 +44,7 @@ POST /_sql?format=json
 - Results open in the **JSON** tab. **Raw** shows the whole response (`hits.total`, `aggregations`, `_shards`). **Table** shows documents in rows.
 - A `_search` without its own `size` / `from` pages on the server. The column sort and filters go into the request.
 - For aggregations, set `"size": 0`.
+- **Export** and `siesta export` write every hit of a `_search`, also past 10 000, and every row of `_sql`. A `_search` with its own `size` / `from` writes only those hits. A failed shard fails the export.
 
 ## Safety
 

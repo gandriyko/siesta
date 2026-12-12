@@ -10,15 +10,21 @@
 // ponytail: client-side cancel; send an `X-Opaque-Id` and `POST _tasks/<id>/_cancel` if long
 // searches must stop on the server too.
 
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use db_conn::{Connection, SslMode};
 use serde_json::{Map, Value as J, json};
 use sql_split::{EsRequest, Kind};
 
-use crate::{Column, DbError, Outcome, Page, Value, wrap::{Cond, Op, parse_filter}};
+use crate::{Column, DbError, ExportError, ExportFormat, Outcome, Page, Value, Writer, wrap::{Cond, Op, parse_filter}};
 
 enum Auth {
     None,
@@ -187,15 +193,7 @@ impl Es {
         let started = Instant::now();
         let r = sql_split::es_request(text).ok_or_else(|| DbError::msg("Not a request: the first line must be METHOD /path"))?;
         let path = cat_as_json(&r.path);
-        // The safety checks classified the written text; refuse if the URL the client really sends
-        // is another kind of request (any path trick the normalization missed).
-        let url = reqwest::Url::parse(&format!("{}{path}", self.base)).map_err(|e| DbError::msg(format!("invalid path {path}: {e}")))?;
-        // The protected rule judged the written path's shape (`<index>/_update/<id>`): the sent one must
-        // have the same segments, else the client changed it in a way the checks did not see.
-        let written = path.split(['?', '#']).next().unwrap_or("");
-        if sql_split::es_kind(&r.method, url.path()) != kind || written.matches('/').count() != url.path().matches('/').count() {
-            return Err(DbError { message: format!("Refused: {} {path} is sent as {}, another kind of request than it reads as", r.method, url.path()), refused: true, ..Default::default() });
-        }
+        self.check_sent(&r, &path, kind)?;
         let paged = if kind == Kind::Query { paged_body(&r.body, page) } else { None };
         let body = paged.clone().unwrap_or_else(|| r.body.clone());
         let (status, resp) = self.send(&r.method, &path, &body).await?;
@@ -220,6 +218,139 @@ impl Es {
             raw: s.raw,
             duration: started.elapsed(),
         })
+    }
+
+    /// The safety checks classified the written text; refuse if the URL the client really sends
+    /// is another kind of request (any path trick the normalization missed).
+    fn check_sent(&self, r: &EsRequest, path: &str, kind: Kind) -> Result<(), DbError> {
+        let url = reqwest::Url::parse(&format!("{}{path}", self.base)).map_err(|e| DbError::msg(format!("invalid path {path}: {e}")))?;
+        // The protected rule judged the written path's shape (`<index>/_update/<id>`): the sent one must
+        // have the same segments, else the client changed it in a way the checks did not see.
+        let written = path.split(['?', '#']).next().unwrap_or("");
+        if sql_split::es_kind(&r.method, url.path()) != kind || written.matches('/').count() != url.path().matches('/').count() {
+            return Err(DbError { message: format!("Refused: {} {path} is sent as {}, another kind of request than it reads as", r.method, url.path()), refused: true, ..Default::default() });
+        }
+        Ok(())
+    }
+
+    /// [`crate::Session::export`]: every document of a `_search` through a scroll (a snapshot, so
+    /// paging past 10 000 hits works on any version), every page of `_sql` through its cursor; a
+    /// search with its own `size` / `from` and other reads write their one response.
+    /// The scroll / cursor is closed on the server however the export ends.
+    pub(crate) async fn export<W: Write>(&self, text: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        let r = sql_split::es_request(text).ok_or_else(|| DbError::msg("Not a request: the first line must be METHOD /path"))?;
+        let mut close = None;
+        let timeout = async {
+            match self.timeout {
+                Some(t) => tokio::time::sleep(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        let result = tokio::select! {
+            r = self.export_pages(&r, kind, page, w, progress, &mut close) => r,
+            _ = self.abort.notified() => Err(DbError::msg("Cancelled (the request was dropped; Elasticsearch may still finish it)").into()),
+            _ = timeout => Err(DbError::msg("Not finished within the statement timeout").into()),
+        };
+        if let Some((method, path, body)) = close {
+            // Best effort: the server drops it by itself after a while.
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.send(method, path, &body.to_string())).await;
+        }
+        result
+    }
+
+    async fn export_pages<W: Write>(&self, r: &EsRequest, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64, close: &mut Option<Close>) -> Result<(), ExportError> {
+        let written = cat_as_json(&r.path);
+        let bare = written.split(['?', '#']).next().unwrap_or("").trim_matches('/').to_string();
+        let (mut path, mut body, mut scroll) = (written, r.body.clone(), false);
+        if kind == Kind::Query {
+            let own: Map<String, J> = if body.trim().is_empty() { Map::new() } else { serde_json::from_str(&body).map_err(|e| DbError::msg(format!("Cannot export: the body is not a JSON object ({e})")))? };
+            // `size` / `from` is the statement's own limit, in the body or in the path.
+            let in_path = has_param(&path, "size") || has_param(&path, "from");
+            scroll = !in_path && !own.contains_key("size") && !own.contains_key("from");
+            if let Some(Ok(mut b)) = paged_body(&body, page).map(|b| serde_json::from_str::<Map<String, J>>(&b)) {
+                b.shift_remove("from");
+                b.shift_remove("size");
+                if scroll {
+                    b.insert("size".into(), json!(EXPORT_BATCH));
+                    b.shift_remove("track_total_hits"); // a scroll always counts
+                }
+                body = J::Object(b).to_string();
+            }
+            if scroll {
+                path = with_param(&with_param(&path, "track_total_hits", "true"), "scroll", SCROLL_KEEP);
+            }
+        } else if bare == "_sql" {
+            // Text formats and columns instead of rows would lose the pages after the first.
+            path = with_param(&path, "format", "json");
+            if let Ok(mut b) = serde_json::from_str::<Map<String, J>>(&body) {
+                b.shift_remove("columnar");
+                body = J::Object(b).to_string();
+            }
+        }
+        self.check_sent(r, &path, kind)?;
+        let (status, resp) = self.send(&r.method, &path, &body).await?;
+        if status >= 400 && r.method != "HEAD" {
+            let mut e = http_error(status, &resp);
+            if scroll && e.message.contains("scroll") {
+                e.message += " (an export reads every hit through a scroll; with its own `size` in the body the search runs as written)";
+            }
+            return Err(e.into());
+        }
+        let mut v: J = serde_json::from_str(&resp).unwrap_or_default();
+
+        if bare == "_sql" && v["columns"].is_array() && v["rows"].is_array() {
+            let columns = shape(r, status, &resp, None, 0).columns;
+            w.columns(&columns)?;
+            loop {
+                let cursor = v["cursor"].as_str().map(str::to_string);
+                *close = cursor.as_ref().map(|c| ("POST", "/_sql/close", json!({ "cursor": c })));
+                for row in v["rows"].as_array().into_iter().flatten() {
+                    w.row(&row.as_array().into_iter().flatten().map(value).collect::<Vec<_>>())?;
+                }
+                progress.store(w.rows(), Ordering::Relaxed);
+                let Some(c) = cursor else { return Ok(()) };
+                v = self.next_page("/_sql?format=json", json!({ "cursor": c })).await?;
+            }
+        }
+
+        let aggs_only = v.get("aggregations").is_some() && v["hits"]["hits"].as_array().is_some_and(Vec::is_empty);
+        if kind != Kind::Query || (!scroll && (aggs_only || !v["hits"]["hits"].is_array())) {
+            let s = shape(r, status, &resp, None, usize::MAX);
+            w.columns(&s.columns)?;
+            for row in &s.rows {
+                w.row(row)?;
+            }
+            progress.store(w.rows(), Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let target = bare.strip_suffix("_search").unwrap_or("").trim_end_matches('/');
+        let mut docs = Docs::new(w, target, progress)?;
+        loop {
+            let id = v["_scroll_id"].as_str().map(str::to_string);
+            if let Some(id) = &id {
+                *close = Some(("DELETE", "/_search/scroll", json!({ "scroll_id": id })));
+            }
+            whole(&v)?;
+            let hits = v["hits"]["hits"].as_array().ok_or_else(|| DbError::msg("Cannot export: the response has no hits (remove `filter_path`)"))?;
+            for h in hits {
+                docs.push(h)?;
+            }
+            if !scroll || hits.is_empty() {
+                break;
+            }
+            let id = id.ok_or_else(|| DbError::msg("Cannot export: the response has no _scroll_id (remove `filter_path`)"))?;
+            v = self.next_page("/_search/scroll", json!({ "scroll": SCROLL_KEEP, "scroll_id": id })).await?;
+        }
+        docs.finish().await
+    }
+
+    async fn next_page(&self, path: &str, body: J) -> Result<J, DbError> {
+        let (status, resp) = self.send("POST", path, &body.to_string()).await?;
+        if status >= 400 {
+            return Err(http_error(status, &resp));
+        }
+        serde_json::from_str(&resp).map_err(|e| DbError::msg(format!("unexpected response to POST {path}: {e}")))
     }
 
     /// `_count` with the same query and filters as the `_search` in `text`.
@@ -248,6 +379,102 @@ impl Es {
             return Err(http_error(status, &resp));
         }
         Ok(flatten_mappings(&serde_json::from_str(&resp).unwrap_or_default()))
+    }
+}
+
+/// Documents an export asks for at once.
+const EXPORT_BATCH: u64 = 1000;
+/// How long the server keeps a scroll between two batches.
+const SCROLL_KEEP: &str = "2m";
+
+/// The request that closes a scroll or an SQL cursor: method, path, body.
+type Close = (&'static str, &'static str, J);
+
+fn has_param(path: &str, name: &str) -> bool {
+    let query = path.split('#').next().unwrap_or("").split_once('?').map_or("", |(_, q)| q);
+    query.split('&').any(|p| p.split('=').next() == Some(name))
+}
+
+/// `path` with the query parameter set, replacing the written one.
+fn with_param(path: &str, name: &str, value: &str) -> String {
+    let path = path.split('#').next().unwrap_or("");
+    let (p, query) = path.split_once('?').unwrap_or((path, ""));
+    let kept: String = query.split('&').filter(|q| !q.is_empty() && q.split('=').next() != Some(name)).map(|q| format!("{q}&")).collect();
+    format!("{p}?{kept}{name}={value}")
+}
+
+/// An export is every document or an error: a partial search is not written as a whole one.
+fn whole(v: &J) -> Result<(), DbError> {
+    if v["timed_out"] == true {
+        return Err(DbError::msg("The search timed out on the server: the export would be partial"));
+    }
+    match v["_shards"]["failed"].as_u64() {
+        Some(n) if n > 0 => Err(DbError::msg(format!("{n} shard(s) failed: the export would be partial"))),
+        _ => Ok(()),
+    }
+}
+
+/// Search hits on their way out: `_id` + the `_source` fields, and `_index` where the hit's index
+/// is not the one the request names (patterns, aliases). JSON takes each as it comes. CSV needs
+/// every column before the first row, and only the last document completes them: the documents wait
+/// in an unnamed temporary file.
+struct Docs<'a, W: Write> {
+    w: &'a mut Writer<W>,
+    target: &'a str,
+    progress: &'a AtomicU64,
+    count: u64,
+    spool: Option<BufWriter<File>>,
+    names: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl<'a, W: Write> Docs<'a, W> {
+    fn new(w: &'a mut Writer<W>, target: &'a str, progress: &'a AtomicU64) -> std::io::Result<Self> {
+        let spool = if w.format() == ExportFormat::Csv { Some(BufWriter::new(tempfile::tempfile()?)) } else { None };
+        Ok(Docs { w, target, progress, count: 0, spool, names: vec!["_id".into()], seen: HashSet::from(["_id".into()]) })
+    }
+
+    fn push(&mut self, hit: &J) -> std::io::Result<()> {
+        let mut doc = Map::new();
+        doc.insert("_id".into(), hit["_id"].clone());
+        if hit["_index"] != self.target {
+            doc.insert("_index".into(), hit["_index"].clone());
+        }
+        if let Some(src) = hit.get("_source").or(hit.get("fields")).and_then(J::as_object) {
+            doc.extend(src.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        match &mut self.spool {
+            Some(f) => {
+                for k in doc.keys() {
+                    if !self.seen.contains(k) {
+                        self.seen.insert(k.clone());
+                        self.names.push(k.clone());
+                    }
+                }
+                serde_json::to_writer(&mut *f, &doc)?;
+                f.write_all(b"\n")?;
+            }
+            None => self.w.document(&J::Object(doc))?,
+        }
+        self.count += 1;
+        self.progress.store(self.count, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<(), ExportError> {
+        let Some(spool) = self.spool else { return Ok(()) };
+        let mut file = spool.into_inner().map_err(|e| e.into_error())?;
+        file.rewind()?;
+        self.w.columns(&self.names.iter().map(|n| Column { name: n.clone(), type_name: String::new() }).collect::<Vec<_>>())?;
+        for (i, line) in BufReader::new(file).lines().enumerate() {
+            let doc: J = serde_json::from_str(&line?).map_err(std::io::Error::from)?;
+            self.w.row(&self.names.iter().map(|n| value(&doc[n.as_str()])).collect::<Vec<_>>())?;
+            // Lets a cancel or the timeout in.
+            if i % 1000 == 999 {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -607,6 +834,21 @@ mod tests {
         // Unpaged: the row cap, not a page.
         let s = shape(&req("GET /a/_search"), 200, resp, None, 2);
         assert!(s.truncated && !s.has_more);
+    }
+
+    #[test]
+    fn query_parameters() {
+        assert_eq!(with_param("/i/_search", "scroll", "2m"), "/i/_search?scroll=2m");
+        assert_eq!(with_param("/i/_search?scroll=1s&q=a:b#x", "scroll", "2m"), "/i/_search?q=a:b&scroll=2m");
+        assert!(has_param("/i/_search?q=x&size=5", "size"));
+        assert!(!has_param("/i/_search?q=size", "size") && !has_param("/size/_search", "size"));
+    }
+
+    #[test]
+    fn a_partial_search_is_not_exported() {
+        assert!(whole(&json!({"timed_out": false, "_shards": {"failed": 0}})).is_ok());
+        assert!(whole(&json!({"timed_out": true})).is_err());
+        assert!(whole(&json!({"_shards": {"failed": 1}})).is_err());
     }
 
     #[test]

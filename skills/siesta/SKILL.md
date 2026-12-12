@@ -75,7 +75,9 @@ The app asks for the values in a dialog.
 
 - `siesta export report.sql @users --format jsonl > users.jsonl`, or `siesta export -c dev --sql 'SELECT …'`.
 - `--sql SQL` — one statement instead of a file (`-` = stdin); needs `-c`.
-- `--format csv|json|jsonl` — default `csv`; MongoDB: `json` / `jsonl`. Elasticsearch: not supported yet.
+- `--format csv|json|jsonl` — default `csv`; MongoDB: `json` / `jsonl`.
+- Elasticsearch: a `_search` writes every hit (past 10 000 too) and `_sql` every row; a `_search` with its own
+  `size` / `from` and other reads write their one response.
 - `--download NAME` — write `~/Downloads/NAME` (`.csv`, `.json`, `.jsonl`; a plain name; never overwrites; at most
   1 GiB) and print `{"path", "rows"}`.
 - `-c`, `-d`, `--param`, `--read-only`, `--yes` as for `run`. Errors go to stderr; stdout carries only data.
