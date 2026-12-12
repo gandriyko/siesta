@@ -22,7 +22,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState, RopeExt as _},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     tab::{Tab as TabItem, TabBar},
     table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -243,6 +243,8 @@ pub struct Store {
     /// The view (Table / JSON / Raw) last picked per file; a fresh run opens in it.
     // ponytail: in memory only; persist in state.json if it should survive a restart.
     pub views: HashMap<PathBuf, Tab>,
+    /// Pinned and hidden columns, in memory too.
+    pub layouts: HashMap<crate::columns::Key, crate::columns::Layout>,
 }
 
 impl Store {
@@ -262,6 +264,10 @@ pub struct Grid {
     pub done: Option<Arc<Done>>,
     /// Display order of the rows (identity, or the local sort).
     pub order: Vec<usize>,
+    /// The columns as the table shows them: indexes into the result's, the first `pinned` in place.
+    /// The table's own column numbers count these; everywhere else a column is the result's.
+    pub cols: Vec<usize>,
+    pinned: usize,
     numeric: Vec<bool>,
     widths: Vec<Pixels>,
     sort: Vec<(String, bool)>,
@@ -304,6 +310,8 @@ impl Grid {
             view,
             done: None,
             order: vec![],
+            cols: vec![],
+            pinned: 0,
             numeric: vec![],
             widths: vec![],
             sort: vec![],
@@ -339,6 +347,20 @@ impl Grid {
         Some(c)
     }
 
+    pub(crate) fn lay_out(&mut self, cols: Vec<usize>, pinned: usize, widths: &[(usize, Pixels)]) {
+        (self.cols, self.pinned) = (cols, pinned);
+        for &(c, w) in widths {
+            if let Some(old) = self.widths.get_mut(c) {
+                *old = w;
+            }
+        }
+    }
+
+    /// Where the table shows the result's column `col`; `None`: hidden.
+    pub fn shown_col(&self, col: usize) -> Option<usize> {
+        self.cols.iter().position(|&c| c == col)
+    }
+
     /// Whether the rows are tall (the JSON preview is on and there is JSON to show).
     pub fn tall(&self) -> bool {
         self.json_lines > 0 && self.has_json
@@ -348,7 +370,7 @@ impl Grid {
         self.done.as_ref().and_then(|d| d.outcome())
     }
 
-    /// The value at display position (`row`, `col`).
+    /// The value of the result's column `col` in the display row `row`.
     pub fn value(&self, row: usize, col: usize) -> Option<&Value> {
         self.outcome()?.rows.get(*self.order.get(row)?)?.get(col)
     }
@@ -381,6 +403,7 @@ impl Grid {
                 numeric.push(is_numeric_column(&o.rows, i));
             }
         }
+        (self.cols, self.pinned) = ((0..widths.len()).collect(), 0);
         (self.done, self.order, self.numeric, self.widths, self.sort) = (Some(done), order, numeric, widths, sort);
         (self.null_text, self.preview_bytes) = (null_text.to_string(), preview_bytes);
         self.json_lines = if previews.is_empty() { 0 } else { json_lines };
@@ -393,7 +416,7 @@ impl Grid {
 
 impl TableDelegate for Grid {
     fn columns_count(&self, _: &App) -> usize {
-        self.outcome().map_or(0, |o| o.columns.len())
+        self.cols.len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -401,14 +424,20 @@ impl TableDelegate for Grid {
     }
 
     fn column(&self, ix: usize, _: &App) -> Column {
+        let pinned = ix < self.pinned;
+        let ix = self.cols[ix];
         let name = self.outcome().map_or_else(String::new, |o| o.columns[ix].name.clone());
         let c = Column::new(name.clone(), name).width(self.widths.get(ix).copied().unwrap_or(px(120.))).resizable(true).movable(false).selectable(true);
+        let c = if pinned { c.fixed_left() } else { c };
         if self.numeric.get(ix) == Some(&true) { c.text_right() } else { c }
     }
 
     /// Name and type, the sort mark, and (with Cmd+Alt+F) the filter field. A click sorts.
     fn render_th(&mut self, ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
-        let Some(col) = self.outcome().map(|o| o.columns[ix].clone()) else { return div().into_any_element() };
+        let pinned = ix < self.pinned;
+        let all_shown = self.outcome().is_some_and(|o| o.columns.len() == self.cols.len());
+        let Some((ix, col)) = self.cols.get(ix).and_then(|&ix| Some((ix, self.outcome()?.columns.get(ix)?.clone()))) else { return div().into_any_element() };
+        let id = self.outcome().map(|o| crate::columns::ids(&o.columns)[ix].clone()).unwrap_or_default();
         let t = cx.theme();
         let mark =self.sort.iter().position(|(n, _)| *n == col.name).map(|i| {
             let arrow = if self.sort[i].1 { "↓" } else { "↑" };
@@ -437,6 +466,20 @@ impl TableDelegate for Grid {
             )
             // Only names in the header; the type is a hover away.
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(col.type_name.clone()).build(window, cx));
+        let view = self.view.clone();
+        let head = head.context_menu(move |menu, _, _| {
+            let item = |label: &'static str, run: fn(&mut Siesta, &crate::columns::ColId, &mut Window, &mut Context<Siesta>)| {
+                let (view, id) = (view.clone(), id.clone());
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    view.update(cx, |this, cx| run(this, &id, window, cx)).ok();
+                })
+            };
+            menu.item(if pinned { item("Unpin column", |this, id, window, cx| this.pin_column(id, false, window, cx)) } else { item("Pin column", |this, id, window, cx| this.pin_column(id, true, window, cx)) })
+                .item(item("Hide column", |this, id, window, cx| this.hide_column(id, true, window, cx)))
+                .when(!all_shown, |m| m.item(item("Show all columns", |this, _, window, cx| this.show_all_columns(window, cx))))
+                .separator()
+                .item(item("Columns…", |this, _, window, cx| this.open_columns(window, cx)))
+        });
         let filter = self.show_filters.then(|| self.filters.get(ix).cloned()).flatten().map(|input| {
             // A click in the field must not sort.
             div().id(("th-filter", ix)).w_full().pt_1().on_click(|_, _, cx| cx.stop_propagation()).child(Input::new(&input).small().cleanable(true))
@@ -452,6 +495,7 @@ impl TableDelegate for Grid {
     }
 
     fn render_td(&mut self, row: usize, col: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let Some(&col) = self.cols.get(col) else { return div().into_any_element() };
         // Edited in place: the field, which keeps its clicks (they must not reselect the table)
         // and turns Esc into cancel.
         if let Some((_, _, input)) = self.editing.as_ref().filter(|(r, c, _)| (*r, *c) == (row, col)) {
@@ -521,7 +565,7 @@ impl TableDelegate for Grid {
     }
 
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
-        self.value(row, col).map(tsv_cell).unwrap_or_default()
+        self.cols.get(col).and_then(|&c| self.value(row, c)).map(tsv_cell).unwrap_or_default()
     }
 }
 
@@ -582,6 +626,8 @@ pub struct Ui {
     /// The header's JSON preview toggle for this session; `None` follows `results.json_preview_lines`.
     pub json_on: Option<bool>,
     pub pinned: Option<Key>,
+    /// The table's horizontal scroll when the mouse went down (see `keep_scroll`).
+    pub(crate) pressed_at: Option<Pixels>,
     /// The right-click menu of a table cell, and where it opened.
     pub cell_menu: Option<(Point<Pixels>, Entity<PopupMenu>, Subscription)>,
     pub popup: Option<Entity<crate::value_popup::Popup>>,
@@ -610,11 +656,26 @@ impl Ui {
         let subs = vec![cx.subscribe_in(&table, window, |this, _, ev: &TableEvent, window, cx| {
             // A single click only selects (it must be possible to select and copy);
             // a double click, Enter or Space opens the value.
+            let col = |this: &Siesta, c: usize, cx: &App| this.ui.table.read(cx).delegate().cols.get(c).copied();
             match ev {
-                TableEvent::DoubleClickedCell(r, c) => this.open_cell(*r, *c, window, cx),
-                TableEvent::RightClickedCell(r, c) => this.open_cell_menu(*r, *c, window, cx),
-                // The selection left the cell being edited (any way at all): editing ends there.
-                TableEvent::SelectCell(r, c) if this.ui.edit.as_ref().and_then(|e| e.inline.as_ref()).is_some_and(|i| (i.row, i.col) != (*r, *c)) => this.commit_inline(window, cx),
+                TableEvent::DoubleClickedCell(r, c) => {
+                    if let Some(c) = col(this, *c, cx) {
+                        this.open_cell(*r, c, window, cx);
+                    }
+                }
+                TableEvent::RightClickedCell(r, c) => {
+                    if let Some(c) = col(this, *c, cx) {
+                        this.open_cell_menu(*r, c, window, cx);
+                    }
+                }
+                TableEvent::SelectCell(r, c) => {
+                    this.keep_scroll(*c, cx);
+                    let c = col(this, *c, cx);
+                    // The selection left the cell being edited (any way at all): editing ends there.
+                    if this.ui.edit.as_ref().and_then(|e| e.inline.as_ref()).is_some_and(|i| (i.row, Some(i.col)) != (*r, c)) {
+                        this.commit_inline(window, cx);
+                    }
+                }
                 _ => {}
             }
         })];
@@ -631,7 +692,7 @@ impl Ui {
                 this.apply_json_filter(window, cx);
             }
         }));
-        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, cell_menu: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_scroll: ScrollHandle::new(), record_scrolled: Default::default(), _subs: subs }
+        Ui { table, meta, meta_shown: None, json, json_filter, json_shown: None, json_source: String::new(), filter_cols: vec![], filter_subs: vec![], filters_open: false, shown: None, json_on: None, pinned: None, pressed_at: None, cell_menu: None, popup: None, edit: None, record_focus: cx.focus_handle(), record_scroll: ScrollHandle::new(), record_scrolled: Default::default(), _subs: subs }
     }
 }
 
@@ -772,11 +833,17 @@ impl Siesta {
             }
             let open = self.ui.filters_open;
             let local_sort = page.sort.clone();
+            let layout = self.shown_layout(cx).map(|(c, l)| l.apply(&crate::columns::ids(&c)));
             self.ui.table.update(cx, |t, cx| {
                 let g = t.delegate_mut();
                 g.show_filters = open;
                 match done {
-                    Some(d) => g.load(d, local_sort, &null_text, preview, fs, json_lines, mono),
+                    Some(d) => {
+                        g.load(d, local_sort, &null_text, preview, fs, json_lines, mono);
+                        if let Some((cols, pinned)) = layout {
+                            g.lay_out(cols, pinned, &[]);
+                        }
+                    }
                     None => *g = Grid { filters: std::mem::take(&mut g.filters), ..Grid::new(g.view.clone()) },
                 }
                 t.clear_selection(cx);
@@ -950,8 +1017,32 @@ impl Siesta {
 
     // ---- selection and copying ----
 
-    fn selected(&self, cx: &App) -> Option<(usize, usize)> {
-        self.ui.table.read(cx).selected_cell()
+    /// The selected cell: the display row and the result's column.
+    pub(crate) fn selected(&self, cx: &App) -> Option<(usize, usize)> {
+        let t = self.ui.table.read(cx);
+        let (r, c) = t.selected_cell()?;
+        Some((r, *t.delegate().cols.get(c)?))
+    }
+
+    /// Selects the cell of the result's column `col`; a hidden column can't be selected.
+    fn select_cell(&self, row: usize, col: usize, cx: &mut App) {
+        self.ui.table.update(cx, |t, cx| {
+            if let Some(c) = t.delegate().shown_col(col) {
+                t.set_selected_cell(row, c, cx);
+            }
+        });
+    }
+
+    /// The component scrolls to a clicked cell, for a pinned one to the first column: a pinned cell
+    /// is in view anyway, so the table stays where it was.
+    fn keep_scroll(&mut self, shown: usize, cx: &mut Context<Self>) {
+        let Some(x) = self.ui.pressed_at.take() else { return };
+        let t = self.ui.table.read(cx);
+        if shown < t.delegate().pinned {
+            let mut offset = t.horizontal_scroll_handle.offset();
+            offset.x = x;
+            t.horizontal_scroll_handle.set_offset(offset);
+        }
     }
 
     /// Cmd+C: the selected cell (or row) for pasting into a spreadsheet.
@@ -1006,7 +1097,7 @@ impl Siesta {
     /// there: the cell keeps the click from it.
     fn open_cell_menu(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let table = self.ui.table.clone();
-        table.update(cx, |t, cx| t.set_selected_cell(row, col, cx));
+        self.select_cell(row, col, cx);
         let menu = PopupMenu::build(window, cx, |menu, window, cx| table.update(cx, |t, cx| t.delegate_mut().context_menu(row, menu, window, cx)));
         let sub = cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, window, cx| {
             // An item may have moved the focus already (a dialog, the editor).
@@ -1160,6 +1251,17 @@ impl Siesta {
                         .tooltip("Column filters (Cmd+Alt+F)")
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_filters(window, cx))),
                 )
+                .child({
+                    let hidden = self.shown_layout(cx).map_or(0, |(c, l)| crate::columns::ids(&c).iter().filter(|i| l.is_hidden(i)).count());
+                    Button::new("columns")
+                        .icon(icon(include_bytes!("../assets/columns.svg")))
+                        // Said here, or the missing columns would look like the query's doing.
+                        .when(hidden > 0, |b| b.label(format!("{hidden} hidden")))
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Columns: show, hide, pin")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_columns(window, cx)))
+                })
                 .child(Button::new("copy-result").icon(IconName::Copy).ghost().xsmall().tooltip("Copy the page as TSV").on_click(cx.listener(|this, _, window, cx| this.copy_result(window, cx))));
             if let Some(d) = done.clone() {
                 let view = cx.entity().downgrade();
@@ -1340,6 +1442,7 @@ impl Siesta {
             .flex_1()
             .min_h_0()
             .when(loading, |d| d.opacity(0.55))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.ui.pressed_at = Some(this.ui.table.read(cx).horizontal_scroll_handle.offset().x)))
             .on_action(cx.listener(|this, _: &crate::CopyCells, window, cx| this.copy_selection(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenCell, window, cx| this.open_selected(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenRow, window, cx| this.open_selected_row(window, cx)))
@@ -1360,14 +1463,12 @@ impl Siesta {
 
     /// The field the Record tab highlights: the column selected in the table, else the first.
     pub(crate) fn record_col(&self, cx: &App) -> usize {
-        let t = self.ui.table.read(cx);
-        let n = t.delegate().outcome().map_or(0, |o| o.columns.len());
-        t.selected_cell().map_or(0, |(_, c)| c).min(n.saturating_sub(1))
+        self.selected(cx).map_or_else(|| self.ui.table.read(cx).delegate().cols.first().copied().unwrap_or(0), |(_, c)| c)
     }
 
     /// Highlight a field of the Record tab: the table selects that cell.
     pub(crate) fn select_record_field(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
-        self.ui.table.update(cx, |t, cx| t.set_selected_cell(row, col, cx));
+        self.select_cell(row, col, cx);
         cx.notify();
     }
 
@@ -1406,21 +1507,21 @@ impl Siesta {
         };
         let sig = Some((g.done.as_ref().map_or(0, |d| Arc::as_ptr(d) as usize), row, sel));
         // Owned, so the borrow of the table ends before the listeners need the context.
-        let fields: Vec<(String, String, String, bool, bool)> = o
-            .columns
+        let at = g.shown_col(sel).unwrap_or(0);
+        let fields: Vec<(usize, String, String, String, bool, bool)> = g
+            .cols
             .iter()
-            .zip(&o.rows[ri])
-            .enumerate()
-            .map(|(ci, (c, v))| {
+            .filter_map(|&ci| Some((ci, o.columns.get(ci)?, o.rows[ri].get(ci)?)))
+            .map(|(ci, c, v)| {
                 let (text, null, pending) = match g.changes.get(&(ri, ci)) {
                     Some(new) => (new.as_ref().map_or_else(|| g.null_text.clone(), |v| cell_display(&v.as_value(), &g.null_text, g.preview_bytes)), new.is_none(), true),
                     None => (cell_display(v, &g.null_text, g.preview_bytes), matches!(v, Value::Null | Value::Bytes(_)), false),
                 };
-                (c.name.clone(), c.type_name.clone(), text, null, pending)
+                (ci, c.name.clone(), c.type_name.clone(), text, null, pending)
             })
             .collect();
         if self.ui.record_scrolled.get() != sig {
-            self.ui.record_scroll.scroll_to_item(sel);
+            self.ui.record_scroll.scroll_to_item(at);
             // gpui scrolls only once the list's overflow is known: on its first layout it drops the
             // request, so it is made again on the next frame.
             if self.ui.record_scroll.bounds().size.height > px(0.) {
@@ -1431,7 +1532,7 @@ impl Siesta {
         }
         let t = cx.theme();
         let (fs, even, active, active_border, warning) = (t.font_size, t.table_even, t.table_active, t.table_active_border, t.warning);
-        let longest = fields.iter().map(|f| f.0.chars().count().max(f.1.chars().count())).max().unwrap_or(4);
+        let longest = fields.iter().map(|f| f.1.chars().count().max(f.2.chars().count())).max().unwrap_or(4);
         let name_w = (fs * 0.62 * longest as f32 + px(12.)).clamp(px(80.), px(260.));
         let nav = h_flex()
             .flex_none()
@@ -1443,7 +1544,7 @@ impl Siesta {
             .child(Button::new("record-prev").icon(IconName::ChevronUp).ghost().xsmall().disabled(row == 0).tooltip("Previous row (↑)").on_click(cx.listener(|this, _, _, cx| this.step_record(false, cx))))
             .child(Button::new("record-next").icon(IconName::ChevronDown).ghost().xsmall().disabled(row + 1 >= n).tooltip("Next row (↓)").on_click(cx.listener(|this, _, _, cx| this.step_record(true, cx))))
             .child(format!("Row {} of {n} on this page", row + 1));
-        let list = fields.into_iter().enumerate().map(|(ci, (name, ty, text, null, pending))| {
+        let list = fields.into_iter().enumerate().map(|(i, (ci, name, ty, text, null, pending))| {
             h_flex()
                 .id(("record-field", ci))
                 .w_full()
@@ -1451,7 +1552,7 @@ impl Siesta {
                 .py_1()
                 .gap_3()
                 .items_start()
-                .when(ci % 2 == 1, |d| d.bg(even))
+                .when(i % 2 == 1, |d| d.bg(even))
                 // As the table's selected cell: its fill and frame.
                 .border_1()
                 .border_color(if ci == sel { active_border } else { transparent_black() })

@@ -569,7 +569,7 @@ impl Siesta {
 
     /// Context menu in edit mode: the selected cell becomes NULL (`null`) or gets its value back.
     pub(crate) fn set_selected(&mut self, null: bool, _: usize, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((row, col)) = self.ui.table.read(cx).selected_cell() else { return };
+        let Some((row, col)) = self.selected(cx) else { return };
         if self.shown_edit(cx).and_then(|e| e.target()).is_none_or(|t| t.cols.get(col).is_none_or(Option::is_none)) {
             return;
         }

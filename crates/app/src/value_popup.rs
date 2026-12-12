@@ -165,7 +165,9 @@ impl Popup {
         self.pos = pos as usize;
         let (pos, col) = (self.pos, self.col.unwrap_or(0));
         self.table.update(cx, |t, cx| {
-            t.set_selected_cell(pos, col, cx);
+            if let Some(c) = t.delegate().shown_col(col) {
+                t.set_selected_cell(pos, c, cx);
+            }
             t.scroll_to_row(pos, cx);
         });
         self.load(window, cx);

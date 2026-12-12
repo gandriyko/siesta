@@ -77,7 +77,7 @@ impl Siesta {
         if !done.dialect().is_sql() || done.kind != Kind::Query {
             return window.push_notification("Only the rows of a SELECT have related rows", cx);
         }
-        let cell = if tab == Tab::Record { Some((self.record_row(cx), self.record_col(cx))) } else { self.ui.table.read(cx).selected_cell() };
+        let cell = if tab == Tab::Record { Some((self.record_row(cx), self.record_col(cx))) } else { self.selected(cx) };
         let row = cell.and_then(|(r, _)| self.with_row(r, cx, |_, _, v| v.to_vec()));
         let Some((row, (_, col))) = row.zip(cell) else { return window.push_notification("Select a cell first", cx) };
         // The statement goes into the file and runs on the file's connection: it must be the result's.

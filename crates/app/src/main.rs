@@ -4,6 +4,7 @@
 //! Running statements lives in `runner`, the result panel and table in `results`, the value
 //! dialog in `value_popup`, pure formatting in `format`; everything else of the shell is here.
 
+mod columns;
 mod complete;
 mod conn_form;
 mod history_page;
@@ -53,7 +54,7 @@ actions!(
     [
         RunStatement, RunAll, RepeatLast, CancelRun, CommitTransaction, RollbackTransaction, SaveFile, CloseTab, ToggleSidebar, NextTab, OpenSettings, OpenConnections, Import, Quit,
         PickConnection, ToggleResult, ToggleSplit, GoToFile, GoToStatement, GoToWorkspaceStatement, CommandPalette, PrevStatement,
-        NextStatement, FocusEditor, ToggleFilters, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
+        NextStatement, FocusEditor, ToggleFilters, ShowColumns, RefreshSchema, ToggleHistory, RenameFile, FormatFile, About,
         // In the result table ("ResultTable" context), the Record tab ("ResultRecord") and the value dialog ("ValuePopup").
         CopyCells, OpenCell, OpenRow, RelatedRows, NextPage, PrevPage, RecordPrev, RecordNext, PopupPrev, PopupNext
     ]
@@ -1657,6 +1658,7 @@ impl Render for Siesta {
             .on_action(cx.listener(|this, _: &RepeatLast, window, cx| this.repeat_last(window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel_run(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFilters, window, cx| this.toggle_filters(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowColumns, window, cx| this.open_columns(window, cx)))
             .on_action(cx.listener(|this, _: &CommitTransaction, window, cx| this.end_transaction(true, window, cx)))
             .on_action(cx.listener(|this, _: &RollbackTransaction, window, cx| this.end_transaction(false, window, cx)))
             .on_action(cx.listener(|this, _: &RefreshSchema, window, cx| this.refresh_schema(window, cx)))
@@ -1809,6 +1811,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Commit Transaction", CommitTransaction),
             MenuItem::action("Rollback Transaction", RollbackTransaction),
             MenuItem::action("Toggle Column Filters", ToggleFilters),
+            MenuItem::action("Columns…", ShowColumns),
             MenuItem::separator(),
             MenuItem::action("Pick Connection…", PickConnection),
             MenuItem::action("Refresh Schema", RefreshSchema),
@@ -1844,6 +1847,7 @@ fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Commit Transaction", Box::new(CommitTransaction)),
         ("Rollback Transaction", Box::new(RollbackTransaction)),
         ("Toggle Column Filters", Box::new(ToggleFilters)),
+        ("Columns…", Box::new(ShowColumns)),
         ("Pick Connection…", Box::new(PickConnection)),
         ("Refresh Schema", Box::new(RefreshSchema)),
         ("Go to File…", Box::new(GoToFile)),
@@ -3730,6 +3734,121 @@ mod tests {
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         assert_eq!(sql("SELECT count(*) FROM t", sql_split::Kind::Query), "2");
+    }
+
+    /// The component scrolls to a clicked cell, for a pinned one to the first column: undone.
+    #[gpui::test]
+    fn a_click_on_a_pinned_cell_keeps_the_scroll(tcx: &mut TestAppContext) {
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        let names: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
+        let cols: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "int4")).collect();
+        cx.update(|_, cx| app.update(cx, |this, _| this.store.put((a.clone(), "SELECT 1".into()), done("SELECT 1", &cols, vec![(0..80).map(db_exec::Value::Int).collect()], false))));
+        shown_at(&app, &mut cx, 0);
+        cx.update(|window, cx| app.update(cx, |this, cx| this.pin_column(&("c5".into(), 0), true, window, cx)));
+        cx.run_until_parked();
+        let table = cx.update(|_, cx| app.read(cx).ui.table.clone());
+        let scroll = |cx: &mut VisualTestContext| cx.update(|_, cx| table.read(cx).horizontal_scroll_handle.offset().x);
+        table.update(&mut cx, |t, cx| t.set_selected_cell(0, 79, cx));
+        cx.run_until_parked();
+        let x = scroll(&mut cx);
+        assert!(x < gpui::px(-500.), "{x:?}");
+        // With the mouse (it notes the scroll first) the table stays, with the keys it goes along.
+        cx.update(|_, cx| app.update(cx, |this, _| this.ui.pressed_at = Some(x)));
+        table.update(&mut cx, |t, cx| t.set_selected_cell(0, 0, cx));
+        cx.run_until_parked();
+        assert_eq!(scroll(&mut cx), x);
+        table.update(&mut cx, |t, cx| t.set_selected_cell(0, 0, cx));
+        cx.run_until_parked();
+        assert_eq!(scroll(&mut cx), gpui::px(0.));
+    }
+
+    /// Pinned and hidden columns move the table's column numbers, never which value is meant.
+    #[gpui::test]
+    fn pinned_and_hidden_columns(tcx: &mut TestAppContext) {
+        use db_exec::Value::Int;
+        use gpui_component::table::TableDelegate as _;
+        tcx.update(|cx| {
+            gpui_component::init(cx);
+            crate::keymap::init(cx);
+        });
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        let cols = [("a", "int4"), ("b", "int4"), ("c", "int4"), ("d", "int4")];
+        let row = |n: i64| vec![Int(n), Int(n + 1), Int(n + 2), Int(n + 3)];
+        let put = |cx: &mut VisualTestContext, sql: &str, n: i64| cx.update(|_, cx| app.update(cx, |this, _| this.store.put((a.clone(), sql.into()), done(sql, &cols, vec![row(n)], false))));
+        put(&mut cx, "SELECT 1", 10);
+        shown_at(&app, &mut cx, 0);
+        let id = |n: &str| (n.to_string(), 0);
+        let names = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let t = app.read(cx).ui.table.read(cx);
+                (0..t.delegate().columns_count(cx)).map(|i| t.delegate().column(i, cx)).map(|c| format!("{}{}", c.name, if c.fixed.is_some() { "*" } else { "" })).collect::<Vec<_>>().join(" ")
+            })
+        };
+        let selected = |cx: &mut VisualTestContext| cx.update(|_, cx| (app.read(cx).selected(cx), app.read(cx).ui.table.read(cx).selected_cell()));
+        // `d` is selected, then pinned: the selection stays on it, at the table's first column.
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                this.ui.table.update(cx, |t, cx| t.set_selected_cell(0, 3, cx));
+                this.pin_column(&id("d"), true, window, cx);
+            })
+        });
+        assert_eq!(names(&mut cx), "d* a b c");
+        assert_eq!(selected(&mut cx), (Some((0, 3)), Some((0, 0))));
+        cx.update(|window, cx| app.update(cx, |this, cx| this.hide_column(&id("a"), true, window, cx)));
+        assert_eq!(names(&mut cx), "d* b c");
+        // The table's third column is the result's `c`: copied, and opened by a double click.
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                this.ui.table.update(cx, |t, cx| t.set_selected_cell(0, 2, cx));
+                this.copy_selection(window, cx);
+            })
+        });
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("12"));
+        cx.update(|_, cx| app.read(cx).ui.table.clone()).update(&mut cx, |_, cx| cx.emit(gpui_component::table::TableEvent::DoubleClickedCell(0, 2)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| app.read(cx).ui.popup.clone().unwrap().read(cx).source().to_string()), "12");
+        cx.update(gpui_component::WindowExt::close_dialog);
+        // Another statement of the file with the same columns looks the same, one with others does not.
+        put(&mut cx, "SELECT 2", 20);
+        shown_at(&app, &mut cx, 2);
+        assert_eq!(names(&mut cx), "d* b c");
+        cx.update(|_, cx| app.update(cx, |this, _| this.store.put((a.clone(), "SELECT 3".into()), done("SELECT 3", &cols[..2], vec![vec![Int(1), Int(2)]], false))));
+        shown_at(&app, &mut cx, 5);
+        assert_eq!(names(&mut cx), "a b");
+        // The last shown column stays.
+        cx.update(|window, cx| {
+            app.update(cx, |this, cx| {
+                this.hide_column(&id("a"), true, window, cx);
+                this.hide_column(&id("b"), true, window, cx);
+            })
+        });
+        assert_eq!(names(&mut cx), "b");
+        // A right click on a heading: its menu's first item pins the column.
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        cx.run_until_parked();
+        for (y, x) in (440..620).step_by(8).flat_map(|y| [260, 280, 300, 320].map(|x| (y, x))) {
+            let at = gpui::point(gpui::px(x as f32), gpui::px(y as f32));
+            cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("down enter");
+            if names(&mut cx) == "b*" {
+                break;
+            }
+            cx.simulate_keystrokes("escape");
+        }
+        assert_eq!(names(&mut cx), "b*");
+        cx.update(|window, cx| app.update(cx, |this, cx| this.pin_column(&id("b"), false, window, cx)));
+        // The dialog renders, "Show all" brings everything back.
+        cx.update(|window, cx| app.update(cx, |this, cx| this.open_columns(window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| app.update(cx, |this, cx| this.show_all_columns(window, cx)));
+        assert_eq!(names(&mut cx), "a b");
     }
 
     #[gpui::test]

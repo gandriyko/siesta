@@ -1,0 +1,234 @@
+//! Which columns of a result the table shows, and which stay in place while it scrolls: pinned ones
+//! come first, hidden ones are left out (in the Record tab too). Only the view changes: filters,
+//! copying and export keep every column.
+
+use std::{collections::HashSet, path::PathBuf};
+
+use db_exec::Column;
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+
+use crate::Siesta;
+
+/// A column by name; a repeated name (`SELECT a.id, b.id`) also by its number.
+pub type ColId = (String, usize);
+
+pub fn ids(columns: &[Column]) -> Vec<ColId> {
+    columns.iter().enumerate().map(|(i, c)| (c.name.clone(), columns[..i].iter().filter(|o| o.name == c.name).count())).collect()
+}
+
+/// The file, and what tells its results apart: the column names, so the choice survives an edited
+/// `WHERE`; for documents, whose columns differ from page to page, the statement.
+pub type Key = (PathBuf, Vec<String>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// In the order they were pinned.
+    pinned: Vec<ColId>,
+    hidden: HashSet<ColId>,
+}
+
+impl Layout {
+    /// The shown columns as indexes into `ids`, pinned ones first, and how many are pinned.
+    pub fn apply(&self, ids: &[ColId]) -> (Vec<usize>, usize) {
+        let mut cols: Vec<usize> = self.pinned.iter().filter(|p| !self.hidden.contains(*p)).filter_map(|p| ids.iter().position(|i| i == p)).collect();
+        let pinned = cols.len();
+        cols.extend((0..ids.len()).filter(|&i| !self.hidden.contains(&ids[i]) && !self.pinned.contains(&ids[i])));
+        // A page of documents with only hidden fields: an empty table would look like no data.
+        if cols.is_empty() { ((0..ids.len()).collect(), 0) } else { (cols, pinned) }
+    }
+
+    pub fn is_hidden(&self, id: &ColId) -> bool {
+        self.hidden.contains(id)
+    }
+
+    pub fn is_pinned(&self, id: &ColId) -> bool {
+        self.pinned.contains(id)
+    }
+
+    /// Pinning a hidden column shows it.
+    pub fn pin(&mut self, id: &ColId, on: bool) {
+        self.pinned.retain(|p| p != id);
+        if on {
+            self.hidden.remove(id);
+            self.pinned.push(id.clone());
+        }
+    }
+
+    /// `false`: not done, it is the last one shown.
+    pub fn hide(&mut self, id: &ColId, on: bool, ids: &[ColId]) -> bool {
+        if !on {
+            self.hidden.remove(id);
+        } else if ids.iter().all(|i| i == id || self.hidden.contains(i)) {
+            return false;
+        } else {
+            self.hidden.insert(id.clone());
+        }
+        true
+    }
+
+    pub fn show_all(&mut self) {
+        self.hidden.clear();
+    }
+}
+
+/// The "Columns…" dialog: search, show / hide, pin. Every click applies at once.
+struct ColumnsForm {
+    app: WeakEntity<Siesta>,
+    search: Entity<InputState>,
+}
+
+impl Render for ColumnsForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let (columns, layout) = self.app.upgrade().and_then(|a| a.read(cx).shown_layout(cx)).unwrap_or_default();
+        let ids = ids(&columns);
+        let hidden = ids.iter().filter(|i| layout.is_hidden(i)).count();
+        let rows = columns.iter().zip(&ids).enumerate().filter(|(_, (c, _))| c.name.to_lowercase().contains(&query)).map(|(i, (c, id))| {
+            let pinned = layout.is_pinned(id);
+            let (show, pin) = (id.clone(), id.clone());
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .child(Checkbox::new(("column-show", i)).label(c.name.clone()).checked(!layout.is_hidden(id)).on_click(cx.listener(move |this, on: &bool, window, cx| {
+                    let (id, on) = (show.clone(), *on);
+                    this.app.update(cx, |app, cx| app.hide_column(&id, !on, window, cx)).ok();
+                    cx.notify();
+                })))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(c.type_name.clone()))
+                .child(
+                    Button::new(("column-pin", i)).icon(Icon::default().data(include_bytes!("../assets/pin.svg"))).xsmall().map(|b| if pinned { b.primary() } else { b.ghost() }).tooltip(if pinned { "Unpin" } else { "Pin to the left" }).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.app.update(cx, |app, cx| app.pin_column(&pin, !pinned, window, cx)).ok();
+                            cx.notify();
+                        },
+                    )),
+                )
+        });
+        let list = v_flex().id("columns-list").max_h(window.viewport_size().height * 0.55).overflow_y_scroll().gap_2().children(rows);
+        v_flex().gap_3().child(Input::new(&self.search).cleanable(true)).child(list).child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().text_sm().text_color(muted).child(if hidden == 0 { format!("{} columns", ids.len()) } else { format!("{hidden} of {} hidden", ids.len()) }))
+                .child(Button::new("columns-all").label("Show all").disabled(hidden == 0).on_click(cx.listener(|this, _, window, cx| {
+                    this.app.update(cx, |app, cx| app.show_all_columns(window, cx)).ok();
+                    cx.notify();
+                })))
+                .child(Button::new("columns-done").label("Done").primary().on_click(|_, window, cx| window.close_dialog(cx))),
+        )
+    }
+}
+
+impl Siesta {
+    /// The columns of the shown result and their layout.
+    pub(crate) fn shown_layout(&self, cx: &App) -> Option<(Vec<Column>, Layout)> {
+        let (key, columns) = self.layout_key(cx)?;
+        Some((columns, self.store.layouts.get(&key).cloned().unwrap_or_default()))
+    }
+
+    fn layout_key(&self, cx: &App) -> Option<(Key, Vec<Column>)> {
+        let shown = self.shown_key(cx)?;
+        let done = self.store.entries.get(&shown)?.done.clone()?;
+        let columns = done.outcome()?.columns.clone();
+        let names = if done.dialect().is_sql() { columns.iter().map(|c| c.name.clone()).collect() } else { vec![shown.1] };
+        Some(((shown.0, names), columns))
+    }
+
+    /// Changes the layout of the shown result and lays the table out again.
+    fn change_layout(&mut self, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Layout, &[ColId]) -> bool) {
+        let Some((key, columns)) = self.layout_key(cx) else { return };
+        let ids = ids(&columns);
+        let layout = self.store.layouts.entry(key).or_default();
+        if !change(layout, &ids) {
+            return window.push_notification("At least one column stays visible", cx);
+        }
+        let (cols, pinned) = layout.apply(&ids);
+        // A cell edited in place keeps its value; its column may move or go.
+        self.commit_inline(window, cx);
+        let selected = self.selected(cx);
+        self.ui.table.update(cx, |t, cx| {
+            // The widths the user dragged stay with their columns.
+            let widths: Vec<(usize, Pixels)> = t.delegate().cols.iter().enumerate().filter_map(|(i, &c)| Some((c, t.col_width(i)?))).collect();
+            t.delegate_mut().lay_out(cols, pinned, &widths);
+            t.refresh(cx);
+            match selected.and_then(|(r, c)| Some((r, t.delegate().shown_col(c)?))) {
+                Some((r, c)) => t.set_selected_cell(r, c, cx),
+                None => t.clear_selection(cx),
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn pin_column(&mut self, id: &ColId, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_layout(window, cx, |l, _| {
+            l.pin(id, on);
+            true
+        });
+    }
+
+    pub(crate) fn hide_column(&mut self, id: &ColId, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_layout(window, cx, |l, ids| l.hide(id, on, ids));
+    }
+
+    pub(crate) fn show_all_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_layout(window, cx, |l, _| {
+            l.show_all();
+            true
+        });
+    }
+
+    /// "Columns…": the result header's button, the Run menu, the palette.
+    pub(crate) fn open_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown_layout(cx).is_none_or(|(c, _)| c.is_empty()) {
+            return window.push_notification("No result with columns is shown", cx);
+        }
+        let app = cx.entity().downgrade();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search columns"));
+        let input = search.clone();
+        let form = cx.new(|cx| {
+            cx.observe(&search, |_, _, cx| cx.notify()).detach();
+            ColumnsForm { app, search }
+        });
+        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(460.)).title("Columns").child(form.clone()));
+        input.update(cx, |s, cx| s.focus(window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, ids};
+
+    #[test]
+    fn pinned_first_hidden_out() {
+        let cols: Vec<db_exec::Column> = ["id", "a", "id", "b"].iter().map(|n| db_exec::Column { name: n.to_string(), type_name: String::new() }).collect();
+        let ids = ids(&cols);
+        let mut l = Layout::default();
+        assert_eq!(l.apply(&ids), (vec![0, 1, 2, 3], 0));
+        l.pin(&ids[3], true);
+        l.pin(&ids[2], true); // the second `id`, not the first
+        assert_eq!(l.apply(&ids), (vec![3, 2, 0, 1], 2));
+        assert!(l.hide(&ids[3], true, &ids) && l.hide(&ids[0], true, &ids));
+        assert_eq!(l.apply(&ids), (vec![2, 1], 1));
+        // Shown again it is still pinned; unpinned it goes back to its place.
+        l.hide(&ids[3], false, &ids);
+        l.pin(&ids[2], false);
+        assert_eq!(l.apply(&ids), (vec![3, 1, 2], 1));
+        // The last one can't be hidden.
+        assert!(l.hide(&ids[1], true, &ids) && l.hide(&ids[2], true, &ids) && !l.hide(&ids[3], true, &ids));
+        // Another page of documents, all of its fields hidden.
+        assert_eq!(l.apply(&ids[..1]), (vec![0], 0));
+        l.show_all();
+        assert_eq!(l.apply(&ids), (vec![3, 0, 1, 2], 1));
+    }
+}
