@@ -59,6 +59,18 @@ With **Manual commit** on a connection (its form, or `"manual_commit": true`) th
 - **Export** writes every row to a CSV, JSON or JSON Lines file: the read runs again on the same session, with the shown sort and filters, and rows stream to disk. **Stop** cancels it and leaves no file. The statement timeout applies. What can't run again (rows returned by a write, a page of an Elasticsearch scroll) exports as fetched. MongoDB exports as JSON / JSON Lines. A CSV opened in a spreadsheet may read a cell starting with `=` as a formula.
 - **Edit** changes cells of a Postgres / MySQL / SQLite table and writes `UPDATE … WHERE <primary key>` after you confirm.
 
+## Import CSV
+
+Right-click a table in the **DB** tab and pick **Import CSV…**. Postgres, MySQL / MariaDB and SQLite.
+
+- Siesta finds the delimiter and matches the columns by name, without a header by position. Change any of them in the dialog, or skip a column.
+- Empty cells become `NULL`, in a `NOT NULL` column an empty text. Table columns you don't fill keep their defaults.
+- **All rows or none.** If a row fails, the message names its line in the file and nothing is imported. **Stop** undoes everything too.
+- In an open transaction, or with [Manual commit](#transactions), the rows wait for **Commit**.
+- A `protected` connection asks first, a `read_only` one refuses.
+- The file must be UTF-8. The table must exist.
+- The connection's statement timeout applies. In Postgres it covers the whole import.
+
 ## History
 
 Every run is stored: statement, connection, time, duration, rows or error. Never the data. Runs from the app, the CLI (`cli`) and AI agents (`mcp`) are all there. <kbd>⌘</kbd> <kbd>Y</kbd> opens the list; you can insert or rerun any entry.

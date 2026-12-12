@@ -12,6 +12,7 @@
 mod es;
 mod export;
 pub mod history;
+mod import;
 mod lite;
 pub mod plan;
 mod mongo;
@@ -42,6 +43,7 @@ use sqlx::{AssertSqlSafe, SqlSafeStr as _, Column as _, ConnectOptions as _, Con
 pub use schema::{ColumnInfo, ForeignKey, Index, Schema, is_system_database, SchemaNode, Table, TableKind};
 pub use source::{Source, SourceTable};
 pub use value::Value;
+pub use import::{CsvColumn, CsvImport, CsvPreview, csv_mapping, csv_preview};
 pub use export::{ExportError, ExportFormat, PartFile, Writer, csv_field};
 pub use wrap::{Cond, Op, Page, parse_filter, quote_ident, strip, wrap};
 

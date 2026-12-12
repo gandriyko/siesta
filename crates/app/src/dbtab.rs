@@ -310,6 +310,7 @@ impl Siesta {
             DbRow::Table { schema, name, view, open, columns } => {
                 let (s, n, view_model) = (schema.clone(), name.clone(), cx.entity().downgrade());
                 let (ds, dn) = (schema.clone(), name.clone());
+                let import = !*view && self.doc().is_some_and(|d| d.dialect.is_sql());
                 base.child(chevron(*open, muted))
                     .child(if *view { Icon::new(IconName::Eye).size_3p5().flex_none().text_color(muted) } else { svg(include_bytes!("../assets/table.svg")) })
                     .child(div().flex_1().truncate().child(name.clone()))
@@ -324,6 +325,12 @@ impl Siesta {
                         .item(PopupMenuItem::new("Insert name").on_click(move |_, window, cx| {
                             v2.update(cx, |this, cx| this.insert_name(&c, &d, window, cx)).ok();
                         }))
+                        .when(import, |menu| {
+                            let (s, t, v) = (ds.clone(), dn.clone(), view_model.clone());
+                            menu.separator().item(PopupMenuItem::new("Import CSV…").on_click(move |_, window, cx| {
+                                v.update(cx, |this, cx| this.pick_csv(&s, &t, window, cx)).ok();
+                            }))
+                        })
                     })
                     .into_any_element()
             }

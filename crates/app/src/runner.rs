@@ -98,6 +98,16 @@ impl Handles {
     pub(crate) fn valid(&self, token: u64) -> bool {
         self.token() == token
     }
+
+    /// Cancels the running job and the queued ones.
+    pub(crate) fn stop(&self) {
+        self.invalidate();
+        if let Some(c) = self.cancel.lock().unwrap().clone() {
+            RT.spawn(async move {
+                let _ = c.cancel().await;
+            });
+        }
+    }
 }
 
 impl Slot {
@@ -471,12 +481,7 @@ impl Siesta {
                 continue;
             }
             // Queued runs of the file die with it; the cancel handle hits the one that executes.
-            slot.handles.invalidate();
-            if let Some(c) = slot.handles.cancel.lock().unwrap().clone() {
-                RT.spawn(async move {
-                    let _ = c.cancel().await;
-                });
-            }
+            slot.handles.stop();
         }
         cx.notify();
     }

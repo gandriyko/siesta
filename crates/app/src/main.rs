@@ -8,6 +8,7 @@ mod complete;
 mod conn_form;
 mod history_page;
 mod connections_page;
+mod csv_import;
 mod dbtab;
 mod doc;
 mod edit;
@@ -3645,6 +3646,90 @@ mod tests {
         cx.simulate_prompt_answer("Commit");
         wait(&mut cx, "closed tab", &|this| this.docs.is_empty());
         assert_eq!(saved(), "1,1");
+    }
+
+    /// Import CSV on a real SQLite file: the mapping found by name, a failure that stays in the
+    /// dialog, then the rows in the table and the dialog gone.
+    #[gpui::test]
+    fn csv_import_dialog(tcx: &mut TestAppContext) {
+        use gpui_component::WindowExt as _;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let db = ws.path().join("i.db");
+        std::fs::write(&db, "").unwrap();
+        for (name, flags) in [("i", serde_json::json!({})), ("iro", serde_json::json!({"read_only": true})), ("iprot", serde_json::json!({"protected": true}))] {
+            let mut json = serde_json::json!({ "driver": "sqlite", "database": db });
+            json.as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+            std::fs::write(ws.path().join(format!("connections/{name}.json")), json.to_string()).unwrap();
+        }
+        let conn = db_conn::Connections::load(ws.path()).connections["i"].clone();
+        let sql = |sql: &str, kind| {
+            crate::runner::RT.block_on(async {
+                let mut s = db_exec::Session::open(&conn).await.unwrap();
+                let o = s.run(sql, kind, &db_exec::Page { size: 10, ..Default::default() }).await.unwrap();
+                s.close().await;
+                o.rows.iter().map(|r| r.iter().map(|v| v.display()).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join(",")
+            })
+        };
+        sql("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", sql_split::Kind::Other);
+        let a = ws.path().join("collections/i.sql");
+        std::fs::write(&a, "-- @connection i\nSELECT 1;\n").unwrap();
+        let (app, mut cx) = open_app(tcx, ws.path(), base.path(), Some(a.clone()));
+        let wait = |cx: &mut VisualTestContext, what: &str, ok: &dyn Fn(&gpui::App) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|_, cx| ok(cx)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no {what}");
+        };
+        let target = |cx: &mut VisualTestContext| cx.update(|_, cx| app.read(cx).import_target("main", "t"));
+        wait(&mut cx, "schema", &|cx| app.read(cx).import_target("main", "t").is_ok());
+        let file = ws.path().join("rows.csv");
+        let open = |cx: &mut VisualTestContext, csv: &str| {
+            std::fs::write(&file, csv).unwrap();
+            let t = target(cx).ok().unwrap();
+            let form = cx.update(|window, cx| app.update(cx, |this, cx| this.open_csv(t, &file, window, cx))).unwrap();
+            cx.run_until_parked();
+            form
+        };
+        let form = open(&mut cx, "Name;junk;ID\nann;x;1\nbob;y;1\n");
+        assert_eq!(cx.update(|_, cx| form.read(cx).map.clone()), [Some(1), None, Some(0)]);
+        cx.update(|window, cx| form.update(cx, |f, cx| f.import(window, cx)));
+        wait(&mut cx, "error", &|cx| form.read(cx).error.is_some());
+        assert!(cx.update(|_, cx| form.read(cx).error.clone()).unwrap().starts_with("line 3 of the file"));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(sql("SELECT * FROM t", sql_split::Kind::Query), "");
+        cx.update(|window, cx| window.close_dialog(cx));
+        // No header: the columns go by position.
+        let form = open(&mut cx, "1,ann\n2,\n");
+        assert_eq!(cx.update(|_, cx| form.read(cx).map.clone()), [Some(0), Some(1)]);
+        cx.update(|window, cx| form.update(cx, |f, cx| f.import(window, cx)));
+        let dialog_gone = |cx: &mut VisualTestContext| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if !cx.update(|window, cx| window.has_active_dialog(cx)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the dialog stays: {:?}", cx.update(|_, cx| form.read(cx).error.clone()));
+        };
+        dialog_gone(&mut cx);
+        assert_eq!(sql("SELECT * FROM t ORDER BY id", sql_split::Kind::Query), "1|ann,2|NULL");
+        // Read-only: refused before a file is asked for. Protected: a question first.
+        let pick = |cx: &mut VisualTestContext, name: &str| cx.update(|window, cx| app.update(cx, |this, cx| this.select_connection(Some(name.into()), window, cx)));
+        pick(&mut cx, "iro");
+        assert!(target(&mut cx).err().unwrap().contains("read-only"));
+        pick(&mut cx, "iprot");
+        wait(&mut cx, "schema", &|cx| app.read(cx).import_target("main", "t").is_ok());
+        let form = open(&mut cx, "id\n3\n");
+        cx.update(|window, cx| form.update(cx, |f, cx| f.import(window, cx)));
+        assert!(cx.pending_prompt().unwrap().0.contains("PROTECTED"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(sql("SELECT count(*) FROM t", sql_split::Kind::Query), "2");
     }
 
     #[gpui::test]

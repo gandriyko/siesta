@@ -12,6 +12,7 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres", "mys
 futures-util = { version = "0.3", default-features = false }
 # History timestamps; the version sqlx already brings in.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+csv = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: Elasticsearch documents keep their field order as columns.
 serde_json = { version = "1", features = ["preserve_order"] }
