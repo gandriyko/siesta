@@ -692,6 +692,16 @@ pub fn opens_other_file(text: &str) -> bool {
     })
 }
 
+/// Postgres: some statement of `text` is a `COPY` with anything but `STDIN` / `STDOUT`: `PROGRAM`
+/// runs a shell command on the server, a file name reads or writes a file there.
+pub fn copies_outside(text: &str) -> bool {
+    split_words(text, Dialect::Postgres, true).1.iter().any(|w| {
+        // The first top-level TO / FROM (both reserved) names the other end; a quoted name is no word.
+        w.first().is_some_and(|(_, f)| is(f, &["copy"]))
+            && w.iter().position(|(d, w)| *d == 0 && is(w, &["to", "from"])).is_some_and(|i| !w.get(i + 1).is_some_and(|(_, t)| is(t, &["stdin", "stdout"])))
+    })
+}
+
 /// Why a `read_only` connection must not run `text` (`None`: allowed). Client-side check by
 /// statement text: reads (`Query` / `Read`) and harmless session / transaction statements pass,
 /// everything else (including `SELECT … INTO`, `FOR UPDATE`, data-modifying `WITH`,
@@ -1088,6 +1098,23 @@ mod tests {
         ];
         for (src, want) in cases {
             assert_eq!(split(src, PG).statements[0].kind, *want, "{src}");
+        }
+    }
+
+    #[test]
+    fn copy_outside_the_connection() {
+        for sql in [
+            "COPY (SELECT 1) TO PROGRAM 'id'",
+            "copy t from /* x */ program 'curl x'",
+            "COPY t (a, b) FROM '/etc/passwd'",
+            "COPY (SELECT a FROM stdin) TO E'/tmp/x' WITH (FORMAT csv)",
+            "COPY stdin TO $$/tmp/x$$",
+            "SELECT 1; COPY t TO PROGRAM 'id'",
+        ] {
+            assert!(copies_outside(sql), "{sql}");
+        }
+        for sql in ["COPY t TO STDOUT", "COPY t (a) FROM stdin WITH (FORMAT csv)", "COPY (SELECT a FROM t) TO STDOUT", "SELECT 'COPY t TO PROGRAM'", "SELECT copy FROM program"] {
+            assert!(!copies_outside(sql), "{sql}");
         }
     }
 

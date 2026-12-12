@@ -128,6 +128,7 @@ before anything runs — ask the user to run these:
   Reads run in a read-only session, so a function that writes inside a `SELECT` fails with SQLSTATE
   `25006`; MySQL `/*! … */` comments are refused. Prepare an `UPDATE` and give it to the user;
 - SQLite `ATTACH` and `VACUUM INTO` on any connection (`agent_refused`): an agent's session opens no file but the connection's own;
+- Postgres `COPY … TO / FROM PROGRAM` and `COPY` with a server file name on any connection (`agent_refused`); `STDIN` / `STDOUT` are not refused;
 - statements that need confirmation (`confirmation_required`: `-- @confirm`, and destructive ones
   under `run.confirm_destructive = always`, see Safety). Relative paths resolve against the
 directory the client starts the server in. Register it, for example in Claude Code (`siesta` must be on `PATH`: `cargo install --path crates/app`):

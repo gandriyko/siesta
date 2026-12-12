@@ -1627,14 +1627,20 @@ pub fn read_only_check(sql: &str, d: Dialect) -> Result<(), DbError> {
     Err(DbError { message, refused: true, ..Default::default() })
 }
 
-/// Refuses an agent's SQLite `ATTACH` and `VACUUM … INTO`, which open or create any file the user
-/// can (another connection's `protected` database too). The clear reason before anything runs;
-/// SQLite enforces it ([`Session::restrict_files`]).
-pub fn other_file_check(sql: &str, d: Dialect) -> Result<(), DbError> {
-    if d != Dialect::Sqlite || !sql_split::opens_other_file(sql) {
-        return Ok(());
-    }
-    Err(DbError { message: "An agent can't open or create other database files (ATTACH, VACUUM INTO); ask the user to run it".into(), refused: true, ..Default::default() })
+/// Refuses what takes an agent out of its connection, on any connection, before anything runs:
+/// - SQLite `ATTACH` and `VACUUM … INTO`, which open or create any file the user can (another
+///   connection's `protected` database too); SQLite enforces it ([`Session::restrict_files`]);
+/// - Postgres `COPY` with `PROGRAM` or a server file, which a superuser (the usual local setup)
+///   can use to run any command as the server's OS user.
+// ponytail: text only for `COPY`: a `DO` block or a function can still run one; only a role
+// without superuser (`pg_execute_server_program`, `pg_write_server_files`) stops that.
+pub fn agent_check(sql: &str, d: Dialect) -> Result<(), DbError> {
+    let message = match d {
+        Dialect::Sqlite if sql_split::opens_other_file(sql) => "An agent can't open or create other database files (ATTACH, VACUUM INTO); ask the user to run it",
+        Dialect::Postgres if sql_split::copies_outside(sql) => "An agent can't run programs or use files on the server (COPY … PROGRAM, COPY with a file name); ask the user to run it, or read with SELECT",
+        _ => return Ok(()),
+    };
+    Err(DbError { message: message.into(), refused: true, ..Default::default() })
 }
 
 /// Refuses a statement of an agent on `protected` that changes the statement timeout:

@@ -240,3 +240,21 @@ fn agents_stay_out_of_other_files() {
     assert_eq!((untouched, person), ((0, None), (0, None)));
     assert!(!std::path::Path::new(&at("copy.db")).exists());
 }
+
+/// Refused before connecting (the server here is dead), so nothing of the batch runs.
+#[test]
+fn agents_run_no_programs_through_copy() {
+    let e = Env::new(&[("dead", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u"}"#)]);
+    let exec = |sql: &str| e.go(&["exec", "-c", "dead", sql, "--yes", "--output", "json"]).1["error"]["code"].as_str().map(String::from);
+    let before = std::env::var_os("CLAUDECODE");
+    unsafe { std::env::set_var("CLAUDECODE", "1") };
+    let program = exec("SELECT 1; COPY (SELECT 1) TO PROGRAM 'id'");
+    let stdout = exec("COPY (SELECT 1) TO STDOUT");
+    unsafe { std::env::remove_var("CLAUDECODE") };
+    let person = exec("COPY (SELECT 1) TO PROGRAM 'id'");
+    if let Some(v) = before {
+        unsafe { std::env::set_var("CLAUDECODE", v) };
+    }
+    assert_eq!(program.as_deref(), Some("agent_refused"));
+    assert_eq!((stdout.as_deref(), person.as_deref()), (Some("connection_failed"), Some("connection_failed")));
+}

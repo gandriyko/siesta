@@ -373,7 +373,7 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
     // On a read-only connection `read_only_check` below refuses these with its own code.
     if agent() && !conn.read_only {
         for j in jobs {
-            db_exec::other_file_check(&j.text, dialect_of(conn.driver)).map_err(|e| at(CliError::new("agent_refused", e.message, 4), j.line))?;
+            db_exec::agent_check(&j.text, dialect_of(conn.driver)).map_err(|e| at(CliError::new("agent_refused", e.message, 4), j.line))?;
         }
     }
     // The same refusal as the session's, before anything runs.

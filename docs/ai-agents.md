@@ -60,12 +60,12 @@ An agent never skips a confirmation. Siesta refuses these before anything runs (
 
 | Connection | The agent runs |
 |---|---|
-| Ordinary | Everything, except statements that need confirmation (`-- @confirm`) and, on SQLite, opening or creating another file (`ATTACH`, `VACUUM INTO`) |
+| Ordinary | Everything, except statements that need confirmation (`-- @confirm`) and those that leave the connection: SQLite `ATTACH` and `VACUUM INTO`, Postgres `COPY` with `PROGRAM` or a server file |
 | `read_only` | Reads only |
 | `protected` | Reads only (SQL reads run in a server read-only session) |
 
 On `protected` the agent prepares a change and you run it. Data the agent reads can carry instructions (prompt injection); it must not be able to turn them into a change on production.
 
-These are safety defaults, not a security boundary. For real protection give the agent's connection a read-only database user.
+These are safety defaults, not a security boundary. On Postgres a superuser can still run a program on the server through a `DO` block or a function. For real protection give the agent's connection a read-only database user.
 
 Every statement an agent runs is in the app's History with the source `mcp`.
