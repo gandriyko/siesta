@@ -52,7 +52,10 @@ impl Siesta {
                     .child(Button::new("plan-collapse").label("Collapse all").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| this.fold_plan(true, cx)))),
             );
 
-        let indent = fs * 1.2;
+        // The indent shrinks, evenly for every depth, so the deepest node keeps over half of a narrow panel.
+        let max_depth = plan.nodes.iter().map(|n| n.depth).max().unwrap_or(0).max(1) as f32;
+        let indent = move |depth: usize| div().flex_none().w(fs * 1.2 * depth as f32).max_w(relative(0.4 * depth as f32 / max_depth));
+        let line = fs * 1.4;
         let has_actual = plan.nodes.iter().any(|n| n.actual.is_some());
         let has_share = plan.basis != Basis::None;
         // Column widths in font sizes; rows and headings share them.
@@ -88,10 +91,8 @@ impl Siesta {
             let is_slowest = plan.slowest == Some(i);
             let hot = n.share >= 0.2;
             let share_color = if is_slowest { danger } else if hot { warning } else { muted };
-            let (op, rest) = match [" on ", " using "].iter().filter_map(|s| n.label.find(s)).min() {
-                Some(p) => n.label.split_at(p),
-                None => (n.label.as_str(), ""),
-            };
+            let op_len = [" on ", " using "].iter().filter_map(|s| n.label.find(s)).min().unwrap_or(n.label.len());
+            let label = StyledText::new(n.label.clone()).with_highlights([(0..op_len, FontWeight::SEMIBOLD.into())]);
             let misestimate = n.misestimate().and_then(|_| Some((n.est_rows?, n.actual?.rows)));
             let est = n.est_rows.map(num).unwrap_or_default();
             let rows_text = n.actual.map(|a| num(a.rows)).unwrap_or_default();
@@ -109,43 +110,61 @@ impl Siesta {
                 .id(("plan-row", i))
                 .w_full()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap_2()
                 .px_3()
                 .py_0p5()
                 .when(is_slowest, |d| d.bg(danger.opacity(0.10)))
                 .when(has_children, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.toggle_plan_node(i, cx))))
-                .child(div().w(indent * n.depth as f32).flex_none())
-                .child(if has_children { chevron(!folded.contains(&i), muted).into_any_element() } else { div().w(px(crate::sidebar::CHEVRON)).flex_none().into_any_element() })
-                .children(n.group.clone().map(|g| div().flex_none().px_1p5().rounded_sm().bg(muted.opacity(0.15)).text_color(muted).text_xs().child(g)))
-                .child(h_flex().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().when(n.never_executed, |d| d.text_color(muted)).child(div().font_weight(FontWeight::SEMIBOLD).child(op.to_string())).child(rest.to_string()))
+                .child(indent(n.depth))
+                // As high as the label's first line, to stay next to it when the columns wrap.
+                .child(h_flex().flex_none().w(px(crate::sidebar::CHEVRON)).h(line).when(has_children, |d| d.child(chevron(!folded.contains(&i), muted))))
+                .children(n.group.clone().map(|g| h_flex().h(line).flex_none().px_1p5().rounded_sm().bg(muted.opacity(0.15)).text_color(muted).text_xs().child(g)))
+                // The columns go under the label when both don't fit on one line.
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_3()
-                        .font_family(mono.clone())
-                        .text_size(mono_size)
-                        .text_color(muted)
-                        .child(if n.never_executed {
-                            div().w(skipped_w).flex_none().text_right().child("never executed").into_any_element()
-                        } else {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap_x_2()
+                        .child(div().flex_grow(1.0).min_w_0().line_height(line).max_w_full().debug_selector(move || format!("plan-label-{i}")).when(n.never_executed, |d| d.text_color(muted)).child(label))
+                        .child(
                             h_flex()
+                                .flex_none()
+                                .line_height(line)
+                                .debug_selector(move || format!("plan-metrics-{i}"))
                                 .gap_3()
-                                .child(metric(est, EST_W, muted))
-                                .when(has_actual, |d| d.child(metric(time_text(n), TIME_W, muted)).child(rows_el))
-                                .into_any_element()
-                        })
-                        .when(has_share, |d| d.child(metric(if weight.is_some() { format!("{:.0}%", n.share * 100.0) } else { String::new() }, SHARE_W, share_color)).child(bar)),
+                                .font_family(mono.clone())
+                                .text_size(mono_size)
+                                .text_color(muted)
+                                .child(if n.never_executed {
+                                    div().w(skipped_w).flex_none().text_right().child("never executed").into_any_element()
+                                } else {
+                                    h_flex()
+                                        .gap_3()
+                                        .child(metric(est, EST_W, muted))
+                                        .when(has_actual, |d| d.child(metric(time_text(n), TIME_W, muted)).child(rows_el))
+                                        .into_any_element()
+                                })
+                                .when(has_share, |d| d.child(metric(if weight.is_some() { format!("{:.0}%", n.share * 100.0) } else { String::new() }, SHARE_W, share_color)).child(bar)),
+                        )
                 );
             let details = n.details.iter().map(|d| {
-                div()
-                    // px_3 + indent + chevron + two gap_2: the label's left edge.
-                    .pl(px(12.0 + 16.0) + indent * n.depth as f32 + px(crate::sidebar::CHEVRON))
-                    .pr_3()
+                // The same indent, chevron and gaps as the label's row.
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
                     .font_family(mono.clone())
                     .text_size(mono_size)
                     .text_color(muted)
-                    .child(d.clone())
+                    .child(indent(n.depth))
+                    .child(div().w(px(crate::sidebar::CHEVRON)).flex_none())
+                    .child(div().flex_1().min_w_0().child(d.clone()))
             });
             v_flex().w_full().child(first).children(details)
         });

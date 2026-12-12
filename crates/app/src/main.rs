@@ -2152,6 +2152,52 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// A deep plan in a narrow panel: every label stays visible, the columns wrap under it.
+    #[gpui::test]
+    fn plan_labels_fit_a_narrow_panel(cx: &mut TestAppContext) {
+        use gpui::{px, size};
+        use crate::results::Tab;
+        use db_exec::Value::Text;
+        let (ws, base) = (workspace(), tempfile::tempdir().unwrap());
+        let a = ws.path().join("collections/a.sql");
+        let (app, mut cx) = open_app(cx, ws.path(), base.path(), Some(a.clone()));
+        const DEPTH: usize = 16;
+        let rows = (0..DEPTH)
+            .map(|i| {
+                let (pad, arrow) = if i == 0 { (0, "") } else { (i * 6 - 4, "->  ") };
+                vec![Text(format!("{}{arrow}Seq Scan on realty r  (cost=0.00..9.00 rows=1 width=4) (actual time=0.010..1.200 rows=1 loops=1)", " ".repeat(pad)).into())]
+            })
+            .collect();
+        let mut d = done("EXPLAIN ANALYZE SELECT 1", &[("QUERY PLAN", "text")], rows, false);
+        let plan = db_exec::plan::parse(&d.text, sql_split::Dialect::Postgres, d.outcome().unwrap()).expect("plan");
+        assert_eq!(plan.nodes.last().unwrap().depth, DEPTH - 1);
+        d.plan = Some(std::sync::Arc::new(plan));
+        d.text = "SELECT 1".into();
+        let key = (a.clone(), "SELECT 1".to_string());
+        cx.update(|_, cx| {
+            app.update(cx, |this, _| {
+                this.store.put(key.clone(), d);
+                this.store.entries.get_mut(&key).unwrap().tab = Tab::Plan;
+            })
+        });
+        assert_eq!(shown_at(&app, &mut cx, 0).as_deref(), Some("SELECT 1"));
+        let mut wrapped = Vec::new();
+        for w in [900., 2400.] {
+            cx.simulate_resize(size(px(w), px(1600.)));
+            cx.run_until_parked();
+            let mut under = 0;
+            for i in 0..DEPTH {
+                let label = cx.debug_bounds(Box::leak(format!("plan-label-{i}").into_boxed_str())).unwrap();
+                let metrics = cx.debug_bounds(Box::leak(format!("plan-metrics-{i}").into_boxed_str())).unwrap();
+                assert!(label.size.width >= px(60.), "{w}: label {i} is {:?}", label.size);
+                assert!(label.right() <= metrics.left() || label.bottom() <= metrics.top(), "{w}: {i} overlaps: {label:?} {metrics:?}");
+                under += usize::from(label.bottom() <= metrics.top());
+            }
+            wrapped.push(under);
+        }
+        assert!(wrapped[0] > 0 && wrapped[1] == 0, "{wrapped:?}");
+    }
+
     #[gpui::test]
     fn plan_tab_folds_and_renders(cx: &mut TestAppContext) {
         use crate::results::Tab;
