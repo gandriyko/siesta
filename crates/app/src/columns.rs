@@ -74,8 +74,27 @@ impl Layout {
         true
     }
 
+    /// `1 pinned · 2 hidden`; `None`: the result as it came.
+    pub fn summary(&self, ids: &[ColId]) -> Option<String> {
+        let (cols, pinned) = self.apply(ids);
+        let hidden = ids.len() - cols.len();
+        let parts: Vec<String> = [(pinned, "pinned"), (hidden, "hidden")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     pub fn show_all(&mut self) {
         self.hidden.clear();
+    }
+
+    /// Hides `these` but the pinned ones. One column always stays: the first of them when nothing
+    /// else is shown.
+    pub fn hide_all(&mut self, these: &[ColId], ids: &[ColId]) {
+        self.hidden.extend(these.iter().filter(|i| !self.pinned.contains(i)).cloned());
+        if ids.iter().all(|i| self.hidden.contains(i))
+            && let Some(first) = these.first()
+        {
+            self.hidden.remove(first);
+        }
     }
 }
 
@@ -92,6 +111,16 @@ impl Render for ColumnsForm {
         let (columns, layout) = self.app.upgrade().and_then(|a| a.read(cx).shown_layout(cx)).unwrap_or_default();
         let ids = ids(&columns);
         let hidden = ids.iter().filter(|i| layout.is_hidden(i)).count();
+        // Both buttons act on what the search lists.
+        let listed: Vec<ColId> = ids.iter().filter(|i| i.0.to_lowercase().contains(&query)).cloned().collect();
+        let can_show = listed.iter().any(|i| layout.is_hidden(i));
+        let can_hide = {
+            let mut after = layout.clone();
+            after.hide_all(&listed, &ids);
+            after != layout
+        };
+        let (to_show, to_hide) = (listed.clone(), listed);
+        let found = !query.is_empty();
         let rows = columns.iter().zip(&ids).enumerate().filter(|(_, (c, _))| c.name.to_lowercase().contains(&query)).map(|(i, (c, id))| {
             let pinned = layout.is_pinned(id);
             let (show, pin) = (id.clone(), id.clone());
@@ -120,8 +149,12 @@ impl Render for ColumnsForm {
                 .gap_2()
                 .items_center()
                 .child(div().flex_1().text_sm().text_color(muted).child(if hidden == 0 { format!("{} columns", ids.len()) } else { format!("{hidden} of {} hidden", ids.len()) }))
-                .child(Button::new("columns-all").label("Show all").disabled(hidden == 0).on_click(cx.listener(|this, _, window, cx| {
-                    this.app.update(cx, |app, cx| app.show_all_columns(window, cx)).ok();
+                .child(Button::new("columns-none").label(if found { "Hide found" } else { "Hide all" }).disabled(!can_hide).tooltip("Pinned columns stay; so does one column at least").on_click(cx.listener(move |this, _, window, cx| {
+                    this.app.update(cx, |app, cx| app.hide_columns(&to_hide, window, cx)).ok();
+                    cx.notify();
+                })))
+                .child(Button::new("columns-all").label(if found { "Show found" } else { "Show all" }).disabled(!can_show).on_click(cx.listener(move |this, _, window, cx| {
+                    this.app.update(cx, |app, cx| app.show_columns(&to_show, window, cx)).ok();
                     cx.notify();
                 })))
                 .child(Button::new("columns-done").label("Done").primary().on_click(|_, window, cx| window.close_dialog(cx))),
@@ -188,6 +221,18 @@ impl Siesta {
         });
     }
 
+    /// "Hide all" / "Show all" of the dialog, for the columns it lists.
+    pub(crate) fn hide_columns(&mut self, these: &[ColId], window: &mut Window, cx: &mut Context<Self>) {
+        self.change_layout(window, cx, |l, ids| {
+            l.hide_all(these, ids);
+            true
+        });
+    }
+
+    fn show_columns(&mut self, these: &[ColId], window: &mut Window, cx: &mut Context<Self>) {
+        self.change_layout(window, cx, |l, ids| these.iter().all(|i| l.hide(i, false, ids)));
+    }
+
     /// "Columns…": the result header's button, the Run menu, the palette.
     pub(crate) fn open_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown_layout(cx).is_none_or(|(c, _)| c.is_empty()) {
@@ -215,11 +260,13 @@ mod tests {
         let ids = ids(&cols);
         let mut l = Layout::default();
         assert_eq!(l.apply(&ids), (vec![0, 1, 2, 3], 0));
+        assert_eq!(l.summary(&ids), None);
         l.pin(&ids[3], true);
         l.pin(&ids[2], true); // the second `id`, not the first
         assert_eq!(l.apply(&ids), (vec![3, 2, 0, 1], 2));
         assert!(l.hide(&ids[3], true, &ids) && l.hide(&ids[0], true, &ids));
         assert_eq!(l.apply(&ids), (vec![2, 1], 1));
+        assert_eq!(l.summary(&ids).as_deref(), Some("1 pinned · 2 hidden"));
         // Shown again it is still pinned; unpinned it goes back to its place.
         l.hide(&ids[3], false, &ids);
         l.pin(&ids[2], false);
@@ -230,5 +277,13 @@ mod tests {
         assert_eq!(l.apply(&ids[..1]), (vec![0], 0));
         l.show_all();
         assert_eq!(l.apply(&ids), (vec![3, 0, 1, 2], 1));
+        // Hide all: the pinned one stays, without any the first does; a search hides only its finds.
+        l.hide_all(&ids, &ids);
+        assert_eq!(l.apply(&ids), (vec![3], 1));
+        let mut l = Layout::default();
+        l.hide_all(&ids[1..2], &ids);
+        assert_eq!(l.apply(&ids), (vec![0, 2, 3], 0));
+        l.hide_all(&ids, &ids);
+        assert_eq!(l.apply(&ids), (vec![0], 0));
     }
 }

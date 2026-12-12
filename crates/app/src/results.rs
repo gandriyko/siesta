@@ -258,6 +258,9 @@ impl Store {
     }
 }
 
+/// What the pin takes in the heading of a pinned column.
+const PIN_W: Pixels = px(18.);
+
 /// The table's data and look.
 pub struct Grid {
     view: WeakEntity<Siesta>,
@@ -348,12 +351,21 @@ impl Grid {
     }
 
     pub(crate) fn lay_out(&mut self, cols: Vec<usize>, pinned: usize, widths: &[(usize, Pixels)]) {
-        (self.cols, self.pinned) = (cols, pinned);
         for &(c, w) in widths {
             if let Some(old) = self.widths.get_mut(c) {
                 *old = w;
             }
         }
+        // Room for the pin in the heading, given once and taken back when the column is unpinned.
+        let before = self.cols[..self.pinned].to_vec();
+        for (c, w) in self.widths.iter_mut().enumerate() {
+            match (before.contains(&c), cols[..pinned].contains(&c)) {
+                (false, true) => *w += PIN_W,
+                (true, false) => *w -= PIN_W,
+                _ => {}
+            }
+        }
+        (self.cols, self.pinned) = (cols, pinned);
     }
 
     /// Where the table shows the result's column `col`; `None`: hidden.
@@ -461,6 +473,22 @@ impl TableDelegate for Grid {
                 h_flex()
                     .gap_1()
                     .items_baseline()
+                    .when(pinned, |d| {
+                        let (view, id) = (self.view.clone(), id.clone());
+                        d.child(
+                            div()
+                                .id(("th-pin", ix))
+                                .flex_none()
+                                .self_center()
+                                .child(Icon::default().data(include_bytes!("../assets/pin.svg")).size(t.font_size * 0.85).text_color(t.primary))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Pinned: click to unpin").build(window, cx))
+                                // Not the heading's click: that one sorts.
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    view.update(cx, |this, cx| this.pin_column(&id, false, window, cx)).ok();
+                                }),
+                        )
+                    })
                     .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(col.name.clone()))
                     .children(mark.map(|m| div().flex_none().text_color(t.primary).child(if local { format!("{m} local") } else { m }))),
             )
@@ -1252,11 +1280,13 @@ impl Siesta {
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_filters(window, cx))),
                 )
                 .child({
-                    let hidden = self.shown_layout(cx).map_or(0, |(c, l)| crate::columns::ids(&c).iter().filter(|i| l.is_hidden(i)).count());
+                    // Said here and in colour, or the missing columns would look like the query's doing.
+                    let changed = self.shown_layout(cx).and_then(|(c, l)| l.summary(&crate::columns::ids(&c)));
+                    let svg = icon(include_bytes!("../assets/columns.svg"));
+                    let primary = cx.theme().primary;
                     Button::new("columns")
-                        .icon(icon(include_bytes!("../assets/columns.svg")))
-                        // Said here, or the missing columns would look like the query's doing.
-                        .when(hidden > 0, |b| b.label(format!("{hidden} hidden")))
+                        .icon(if changed.is_some() { svg.text_color(primary) } else { svg })
+                        .when_some(changed, |b, text| b.child(div().text_color(primary).font_weight(FontWeight::SEMIBOLD).child(text)))
                         .ghost()
                         .xsmall()
                         .tooltip("Columns: show, hide, pin")
