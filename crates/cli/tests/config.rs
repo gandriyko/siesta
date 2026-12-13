@@ -173,6 +173,32 @@ fn a_failed_check_without_a_password_says_where_the_user_types_it() {
 }
 
 #[test]
+fn mcp_connection_errors_show_only_a_fixed_reason() {
+    let e = Env::new(&[
+        ("dead", r#"{"driver":"mysql","host":"127.0.0.1","port":1,"user":"PRIVATE_USER"}"#),
+        ("init", r#"{"driver":"sqlite","database":":memory:","init_sql":"SELECT 1; SELECT * FROM PRIVATE_TABLE"}"#),
+        ("missing", r#"{"driver":"sqlite","database":"PRIVATE_PATH/missing.sqlite"}"#),
+    ]);
+    let cases = [
+        ("test", "dead", "connection refused"),
+        ("databases", "dead", "connection refused"),
+        ("test", "init", "init_sql failed"),
+        ("test", "missing", "other (check the connection in Siesta)"),
+    ];
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let results = cases.map(|(cmd, name, _)| e.go(&["connections", cmd, name, "--output", "json"]));
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    for ((code, v, text), (_, name, reason)) in results.into_iter().zip(cases) {
+        assert_eq!((code, v["error"]["code"].as_str()), (2, Some("connection_failed")), "{v}");
+        assert_eq!(v["error"]["message"], format!("connection '{name}': {reason}"));
+        assert!(v["error"]["hint"].is_null());
+        assert!(!text.contains("PRIVATE_") && !text.contains("127.0.0.1"), "{text}");
+    }
+    let (_, _, human) = e.go(&["connections", "test", "init", "--output", "json"]);
+    assert!(human.contains("PRIVATE_TABLE"), "{human}");
+}
+
+#[test]
 fn export_refuses_before_connecting() {
     let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "protected": true}"#)]);
     let home = std::env::var_os("HOME");

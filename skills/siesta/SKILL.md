@@ -136,7 +136,9 @@ directory the client starts the server in. Register it, for example in Claude Co
 `claude mcp add -s user siesta -- siesta mcp`, then check `claude mcp get siesta` says Connected. In Codex:
 `codex mcp add siesta -- siesta mcp`. The tools appear in a new session.
 
-MCP omits connection details and CLI stderr. Use only the listed arguments. Omit `statements` for all statements, never send an empty array. Limits are eight concurrent calls, 1 MiB per request line, 8 MiB per query file and 8 MiB per command's captured output. If a result is too large, check History before retrying a write.
+MCP omits connection details and CLI stderr. Connection failures give a fixed reason such as `connection refused` or `init_sql failed`. For `other`, ask the user to test the connection in Siesta. Never ask for a password.
+
+Use only the listed arguments. Omit `statements` for all statements, never send an empty array. Limits are eight concurrent calls, 1 MiB per request line, 8 MiB per query file and 8 MiB per command's captured output. If a result is too large, check History before retrying a write.
 
 ## JSON output
 

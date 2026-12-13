@@ -18,7 +18,9 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 | `list_statements` | Statements of a `.sql` / `.es` / `.mongodb.js` file or folder |
 | `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver; `params` fills `:name` |
 
-Each tool runs a CLI command. MCP omits connection details, invalid configurations, raw connection errors and CLI stderr. Test connection failures in the app for details. Query results and SQL errors can still contain sensitive data.
+Each tool runs a CLI command. MCP omits connection details, invalid configurations, raw connection errors and CLI stderr. Query results and SQL errors can still contain sensitive data.
+
+For a connection failure, MCP reports the connection name and one fixed reason. Possible reasons are `timeout`, `connection refused`, `host not found`, `authentication failed`, `TLS error`, `unknown database`, `init_sql failed` and `other`. Only `other` includes a suggestion to check the connection in Siesta. The app and local CLI keep the full diagnostic.
 
 Use only the arguments in the tool schema. Omit `statements` to run a whole file. A malformed or empty selection is rejected. The server accepts up to eight simultaneous tool calls and 1 MiB per request line. Each query file and each command's captured output are limited to 8 MiB. An output error can occur after execution. Check History before retrying a write. Downloaded exports have a separate 1 GiB limit.
 

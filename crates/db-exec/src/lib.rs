@@ -84,8 +84,72 @@ pub struct Outcome {
     pub raw: Option<serde_json::Value>,
 }
 
+/// Safe to expose to an agent. Driver text, codes, targets and setup SQL stay local.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConnectReason {
+    Timeout,
+    Refused,
+    HostNotFound,
+    Authentication,
+    Tls,
+    UnknownDatabase,
+    InitSql,
+    #[default]
+    Other,
+}
+
+impl ConnectReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Refused => "connection refused",
+            Self::HostNotFound => "host not found",
+            Self::Authentication => "authentication failed",
+            Self::Tls => "TLS error",
+            Self::UnknownDatabase => "unknown database",
+            Self::InitSql => "init_sql failed",
+            Self::Other => "other (check the connection in Siesta)",
+        }
+    }
+
+    fn database(state: &str, mysql_number: Option<u16>) -> Self {
+        match (state, mysql_number) {
+            ("3D000", _) | (_, Some(1049)) => Self::UnknownDatabase,
+            (_, Some(1045)) => Self::Authentication,
+            _ if state.len() == 5 && state.starts_with("28") => Self::Authentication,
+            _ => Self::Other,
+        }
+    }
+
+    fn io(e: &std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => Self::Refused,
+            std::io::ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::network(&e.to_string()),
+        }
+    }
+
+    // Some resolvers and wrapped transport errors expose only a diagnostic.
+    fn network(message: &str) -> Self {
+        let text = message.to_ascii_lowercase();
+        let has = |terms: &[&str]| terms.iter().any(|t| text.contains(t));
+        if has(&["connection refused"]) {
+            Self::Refused
+        } else if has(&["failed to lookup address", "name or service not known", "nodename nor servname", "dns error", "could not resolve host"]) {
+            Self::HostNotFound
+        } else if has(&["invalid peer certificate", "certificate verify failed", "tls handshake", "tls error", "handshakefailure"]) {
+            Self::Tls
+        } else if has(&["timed out", "connection timeout"]) {
+            Self::Timeout
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DbError {
+    pub connect_reason: ConnectReason,
     /// SQLSTATE (Postgres and MySQL); SQLite's extended result code.
     pub code: Option<String>,
     pub message: String,
@@ -120,7 +184,15 @@ impl DbError {
     fn from_sqlx(e: sqlx::Error, prefix: usize, len: usize) -> Self {
         let mut out = DbError::msg(e.to_string());
         match &e {
-            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::WorkerCrashed => out.connection_lost = true,
+            sqlx::Error::Io(e) => {
+                out.connection_lost = true;
+                out.connect_reason = ConnectReason::io(e);
+            }
+            sqlx::Error::Tls(_) => {
+                out.connection_lost = true;
+                out.connect_reason = ConnectReason::Tls;
+            }
+            sqlx::Error::WorkerCrashed => out.connection_lost = true,
             sqlx::Error::Database(d) => {
                 out.message = d.message().to_string();
                 out.code = d.code().map(|c| c.into_owned());
@@ -134,6 +206,8 @@ impl DbError {
                     };
                 }
                 let code = out.code.as_deref().unwrap_or("");
+                let mysql = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>().map(|e| e.number());
+                out.connect_reason = ConnectReason::database(code, mysql);
                 out.connection_lost = matches!(code, "57P01" | "57P02" | "57P03") || code.starts_with("08");
             }
             _ => {}
@@ -264,6 +338,7 @@ fn connect_timeout_error(target: Option<&str>, timeout: Duration) -> DbError {
     let ms = timeout.as_millis();
     let secs = if ms.is_multiple_of(1000) { (ms / 1000).to_string() } else { format!("{:.1}", ms as f64 / 1000.0) };
     DbError {
+        connect_reason: ConnectReason::Timeout,
         message: format!(
             "No response from {} within {secs} s. Check the driver and port (Postgres usually listens on 5432, MySQL / MariaDB on 3306, Elasticsearch on 9200, MongoDB on 27017).",
             target.unwrap_or("the server")
@@ -661,7 +736,14 @@ impl Session {
                 connect_timeout,
                 max_rows: MAX_ROWS,
             };
-            s.init().await.map_err(e)?;
+            s.init_defaults().await.map_err(e)?;
+            if s.dialect().is_sql() && let Some(init) = &c.init_sql {
+                for st in sql_split::split(init, s.dialect()).statements {
+                    s.simple(st.text(init)).await.map_err(|err| DbError { connect_reason: ConnectReason::InitSql, ..e(err) })?;
+                }
+            }
+            // After `init_sql`: it may set `application_name`.
+            s.read_target().await.map_err(e)?;
             Ok(s)
         })
         .await
@@ -767,7 +849,7 @@ impl Session {
         Ok(())
     }
 
-    async fn init(&mut self) -> SqlxResult<()> {
+    async fn init_defaults(&mut self) -> SqlxResult<()> {
         match &mut self.conn {
             Conn::Pg(c) => {
                 if let Some(s) = &self.spec.schema {
@@ -793,14 +875,7 @@ impl Session {
             // No session state on the server: `read_only` is the client check, `init_sql` is SQL.
             Conn::Es(_) | Conn::Mongo(_) => return Ok(()),
         }
-        if let Some(init) = self.spec.init_sql.clone() {
-            // One statement at a time: works the same on both servers.
-            for st in sql_split::split(&init, self.dialect()).statements {
-                self.simple(st.text(&init)).await?;
-            }
-        }
-        // After `init_sql`: it may set `application_name`.
-        self.read_target().await
+        Ok(())
     }
 
     /// Reads this connection's [`Target`] (shared with the cancel handles).
@@ -2102,11 +2177,35 @@ mod tests {
     fn connect_timeout_message() {
         let e = connect_timeout_error(Some("localhost:25432"), Duration::from_millis(10_000));
         assert!(e.connection_lost);
+        assert_eq!(e.connect_reason.label(), "timeout");
         assert_eq!(
             e.message,
             "No response from localhost:25432 within 10 s. Check the driver and port (Postgres usually listens on 5432, MySQL / MariaDB on 3306, Elasticsearch on 9200, MongoDB on 27017)."
         );
         assert!(connect_timeout_error(None, Duration::from_millis(1500)).message.starts_with("No response from the server within 1.5 s."));
+    }
+
+    #[test]
+    fn connection_reasons_never_include_driver_text() {
+        use std::io::{Error, ErrorKind};
+        for (kind, message, label) in [
+            (ErrorKind::ConnectionRefused, "private address", "connection refused"),
+            (ErrorKind::TimedOut, "private address", "timeout"),
+            (ErrorKind::Other, "failed to lookup address information: private host", "host not found"),
+            (ErrorKind::Other, "invalid peer certificate: private name", "TLS error"),
+            (ErrorKind::Other, "private message", "other (check the connection in Siesta)"),
+        ] {
+            let e = DbError::from_sqlx(sqlx::Error::Io(Error::new(kind, message)), 0, 0);
+            assert_eq!(e.connect_reason.label(), label);
+            assert!(e.message.contains(message));
+        }
+        let tls = DbError::from_sqlx(sqlx::Error::Tls("private TLS detail".into()), 0, 0);
+        assert_eq!(tls.connect_reason.label(), "TLS error");
+        assert_eq!(ConnectReason::database("28P01", None).label(), "authentication failed");
+        assert_eq!(ConnectReason::database("28000", Some(1045)).label(), "authentication failed");
+        assert_eq!(ConnectReason::database("3D000", None).label(), "unknown database");
+        assert_eq!(ConnectReason::database("42000", Some(1049)).label(), "unknown database");
+        assert_eq!(ConnectReason::database("42000", Some(1044)), ConnectReason::Other);
     }
 
     #[test]

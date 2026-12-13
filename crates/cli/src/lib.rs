@@ -186,6 +186,9 @@ fn password_advice(name: &str) -> String {
 /// Adds [`password_advice`] to a failed connect when a password may be the reason: none is stored,
 /// or the server's message is about authentication.
 fn with_password_advice(e: CliError, conn: &db_conn::Connection) -> CliError {
+    if run::agent_on_mcp() {
+        return e;
+    }
     let m = e.message.to_lowercase();
     let auth = ["password", "authenticat", "access denied", "unauthorized", "401"].iter().any(|w| m.contains(w));
     if e.code == "connection_failed" && (auth || !conn.has_password()) { e.hint(password_advice(&conn.name)) } else { e }
@@ -305,7 +308,7 @@ pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::C
 
 fn connection_error(conn: &db_conn::Connection, e: DbError) -> CliError {
     // Driver diagnostics may quote the URL, local paths or the user's init_sql.
-    let reason = if run::agent_on_mcp() { "check the connection in Siesta".into() } else { e.to_string() };
+    let reason = if run::agent_on_mcp() { e.connect_reason.label().into() } else { e.to_string() };
     CliError::new("connection_failed", format!("connection '{}': {reason}", conn.name), 2)
 }
 
@@ -411,7 +414,9 @@ fn test_connection(name: &str, format: Format, out: &mut dyn Write) -> Result<u8
         db_conn::Driver::Postgres | db_conn::Driver::MySql => ("SELECT version()", Kind::Query),
         db_conn::Driver::Sqlite => ("SELECT 'SQLite ' || sqlite_version()", Kind::Query),
     };
-    let o = rt.block_on(s.run(query, kind, &Page::default())).map_err(|e| db_error(&e))?;
+    let o = rt.block_on(s.run(query, kind, &Page::default())).map_err(|e| {
+        if run::agent_on_mcp() { connection_error(&conn, e) } else { db_error(&e) }
+    })?;
     let first = o.rows.first().and_then(|r| r.first());
     let version = match (conn.driver, first) {
         // `GET /` answers with the cluster's JSON.
