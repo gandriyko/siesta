@@ -284,6 +284,28 @@ async fn session_state_and_transactions() {
 
 #[tokio::test]
 #[ignore = "needs docker: scripts/test-db.sh"]
+async fn read_only_human_session_commands_use_text_protocol() {
+    let mut c = connection(MY);
+    c.read_only = true;
+    let mut s = Session::open(&c).await.unwrap();
+    // MySQL 5.7 cannot prepare these commands. A person still owns the transaction.
+    for sql in [
+        "USE siesta",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+        "SAVEPOINT before_read",
+        "ROLLBACK TO SAVEPOINT before_read",
+        "RELEASE SAVEPOINT before_read",
+        "SHOW WARNINGS",
+        "ROLLBACK",
+    ] {
+        run(&mut s, sql).await;
+    }
+    assert_eq!(ints(&run(&mut s, "SELECT 1").await), [1]);
+    assert!(try_run(&mut s, "UPDATE t SET a = 1").await.unwrap_err().refused);
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
 async fn read_only_agent_prepares_one_read_at_a_time() {
     let mut c = connection(MY);
     c.read_only = true;

@@ -1079,14 +1079,15 @@ impl Session {
                 .await
             }
             Conn::My(c) => {
+                let agent_read = self.agent && self.spec.read_only;
                 let mut tx;
-                let c = if self.agent && self.spec.read_only {
+                let c = if agent_read {
                     tx = c.begin_with("START TRANSACTION READ ONLY").await.map_err(db)?;
                     &mut *tx
                 } else {
                     &mut *c
                 };
-                let mut s = if q.params.is_empty() && !self.spec.read_only {
+                let mut s = if q.params.is_empty() && !agent_read {
                     sqlx::raw_sql(AssertSqlSafe(q.sql.clone())).fetch_many(&mut *c)
                 } else {
                     q.params.iter().fold(sqlx::query(AssertSqlSafe(q.sql.clone())), |s, p| s.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
@@ -1348,20 +1349,18 @@ impl Session {
                 Ok(Raw { columns, rows, affected, truncated, extra_sets })
             }
             Conn::My(c) => {
-                // Prepared protocol even with zero parameters: the server accepts only
-                // one statement. No script fallback. Dropping the agent transaction
-                // schedules ROLLBACK on success, error or cancellation.
+                // Force the single-statement protocol only for read-only agent calls.
+                // MySQL 5.7 needs the text protocol for manual session commands.
+                // Dropping the agent transaction schedules ROLLBACK on every exit.
+                let agent_read = self.agent && self.spec.read_only;
                 let mut tx;
-                let c = if self.agent && self.spec.read_only {
+                let c = if agent_read {
                     tx = c.begin_with("START TRANSACTION READ ONLY").await?;
                     &mut *tx
                 } else {
                     &mut *c
                 };
-                // MySQL cannot prepare START TRANSACTION. Only a person's exact
-                // transaction commands take this path on a read-only connection.
-                let control = !self.agent && self.spec.read_only && mysql_transaction_control(sql);
-                let stream = if params.is_empty() && (!self.spec.read_only || control) {
+                let stream = if params.is_empty() && !agent_read {
                     sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_many(&mut *c)
                 } else {
                     params.iter().fold(sqlx::query(AssertSqlSafe(sql.to_string())), |q, p| q.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
@@ -1765,12 +1764,6 @@ fn mysql_ambiguous(sql: &str, sql_mode: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn mysql_transaction_control(sql: &str) -> bool {
-    let s = strip(sql);
-    ["BEGIN", "BEGIN WORK", "START TRANSACTION", "START TRANSACTION READ ONLY", "COMMIT", "ROLLBACK"]
-        .iter().any(|command| s.eq_ignore_ascii_case(command))
 }
 
 #[cfg(test)]
