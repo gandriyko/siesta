@@ -168,7 +168,10 @@ impl PartFile {
         // Short enough for a name already near the file system's limit.
         let stem: String = name.chars().take(40).collect();
         let part = target.with_file_name(format!(".{stem}.{}-{nanos:x}.part", std::process::id()));
-        let file = OpenOptions::new().write(true).create_new(true).open(&part)?;
+        let mut opts = OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.write(true).create_new(true).open(&part)?;
         Ok(PartFile { part, target: target.to_path_buf(), out: Some(BufWriter::new(file)), left: max_bytes })
     }
 
@@ -267,6 +270,8 @@ mod tests {
         let mut p = PartFile::create(&target, 100).unwrap();
         p.write_all(b"one").unwrap();
         p.publish(false).unwrap();
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&target.metadata().unwrap().permissions()) & 0o777, 0o600);
         assert_eq!((std::fs::read_to_string(&target).unwrap().as_str(), names()), ("one", 1));
         // Without overwrite neither a file nor a link (dangling or not) is replaced.
         let mut p = PartFile::create(&target, 100).unwrap();

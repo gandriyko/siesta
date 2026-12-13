@@ -73,6 +73,14 @@ pub struct Store {
     pub total: usize,
 }
 
+// Both running and completed entries can contain sensitive SQL. Publish a complete
+// owner-only file and never replace another process's entry.
+fn save_entry(path: &Path, entry: &Entry) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer_pretty(&mut tmp, entry)?;
+    tmp.persist_noclobber(path).map(|_| ()).map_err(|e| e.error)
+}
+
 impl Store {
     /// `base` is `~/.siesta`.
     pub fn open(base: &Path) -> io::Result<Self> {
@@ -90,13 +98,15 @@ impl Store {
         let now = chrono::Utc::now();
         // Nanoseconds keep ids (= file names) in execution order when sorted.
         let mut id = now.format("%Y-%m-%dT%H-%M-%S%.9fZ").to_string();
-        while self.dir.join(format!("{id}.json")).exists() {
-            id.push('_');
-        }
-        entry.id = id.clone();
         entry.time = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         entry.file = file.to_string_lossy().into_owned();
-        std::fs::write(self.dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&entry).map_err(io::Error::other)?)?;
+        loop {
+            entry.id = id.clone();
+            match save_entry(&self.dir.join(format!("{id}.json")), &entry) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => id.push('_'),
+                result => break result?,
+            }
+        }
         // Prune by file name: no entry needs reading.
         for old in self.ids().into_iter().skip(self.total.max(1)) {
             std::fs::remove_file(self.dir.join(format!("{old}.json")))?;
@@ -114,7 +124,7 @@ impl Store {
         entry.time = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         entry.file = file.to_string_lossy().into_owned();
         let path = dir.join(format!("{}.json", entry.id));
-        std::fs::write(&path, serde_json::to_vec(&entry).map_err(io::Error::other)?)?;
+        save_entry(&path, &entry)?;
         Ok(Running(path))
     }
 
@@ -195,6 +205,12 @@ mod tests {
         // An executing marker is listed apart from the history and gone on drop.
         let running = s.begin(file, Entry { source: "mcp".into(), sql: "SELECT pg_sleep(5)".into(), ..Default::default() }).unwrap();
         let r = s.running();
+        #[cfg(unix)]
+        for path in [&running.0, &s.dir.join(format!("{}.json", list[0].id))] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(save_entry(path, &Entry::default()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
         assert_eq!((r.len(), r[0].sql.as_str(), r[0].running, r[0].file.as_str()), (1, "SELECT pg_sleep(5)", true, "/w1/q/reports.sql"));
         assert_eq!(s.list().len(), 3);
         drop(running);
