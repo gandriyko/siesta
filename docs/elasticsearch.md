@@ -28,7 +28,9 @@ POST /_sql?format=json
 { "driver": "elasticsearch", "url": "https://es.internal:9200", "user": "elastic" }
 ```
 
-- `https://` or any `ssl.mode` but `disable` uses TLS. `require` skips the certificate check.
+- HTTPS with certificate and hostname verification is the default, including on localhost. An explicit `ssl.mode` overrides the URL scheme. Both `require` and `prefer` skip certificate verification.
+- For local development, set `"url": "http://127.0.0.1:9200"` or set `"ssl": {"mode": "disable"}` with a loopback host. HTTP authentication is limited to direct connections to `localhost`, `127.0.0.0/8` or `::1`.
+- Remote and SSH connections require HTTPS for Basic auth and API keys. Explicit HTTP still allows anonymous requests. Redirects are disabled. HTTP and SSH connections bypass system proxies.
 - `user` with a password is basic auth. A password without `user` is an API key.
 - No database, socket, schema or init SQL.
 

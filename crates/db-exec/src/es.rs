@@ -45,13 +45,19 @@ pub(crate) struct Es {
 }
 
 /// `http(s)://host:port` of the connection: the fields over the url, port 9200 by default,
-/// `https` with an SSL mode other than `disable` (or an `https://` url).
+/// HTTPS by default. Check the original destination before any SSH tunnel rewrite.
 pub(crate) fn base_url(c: &Connection) -> Result<String, DbError> {
     let parsed = c.url.as_deref().map(db_conn::parse_url).transpose().map_err(|e| DbError::msg(format!("invalid url: {e}")))?.unwrap_or_default();
     let host = c.host.clone().unwrap_or(if parsed.host.is_empty() { "localhost".into() } else { parsed.host });
+    let tls = c.ssl.mode.or(parsed.ssl_mode) != Some(SslMode::Disable);
+    if !tls {
+        let local = c.ssh.is_none() && (host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+        if !local && !matches!(auth(c), Auth::None) {
+            return Err(DbError::msg("Remote Elasticsearch authentication requires HTTPS. Use https:// or ssl.mode = verify-full."));
+        }
+    }
     let host = if host.contains(':') { format!("[{host}]") } else { host };
     let port = c.port.or(parsed.port).unwrap_or(9200);
-    let tls = !matches!(c.ssl.mode.or(parsed.ssl_mode), None | Some(SslMode::Disable));
     Ok(format!("{}://{host}:{port}", if tls { "https" } else { "http" }))
 }
 
@@ -100,9 +106,14 @@ fn auth(c: &Connection) -> Auth {
     }
 }
 
-fn client(c: &Connection, resolve: Option<&(String, SocketAddr)>) -> Result<reqwest::Client, DbError> {
+fn client(c: &Connection, base: &str, resolve: Option<&(String, SocketAddr)>) -> Result<reqwest::Client, DbError> {
     let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| DbError::msg(format!("{}: {e}", p.display())));
     let mut b = reqwest::Client::builder().danger_accept_invalid_certs(c.ssl.mode == Some(SslMode::Require) || c.ssl.mode == Some(SslMode::Prefer));
+    // Keep credentials on the configured endpoint and local HTTP off system proxies.
+    b = b.redirect(reqwest::redirect::Policy::none());
+    if base.starts_with("http://") || c.ssh.is_some() {
+        b = b.no_proxy();
+    }
     if let Some((host, to)) = resolve {
         b = b.resolve(host, *to);
     }
@@ -144,7 +155,7 @@ impl Es {
             }
             None => (base_url(c)?, None, None),
         };
-        let es = Es { client: client(c, resolve.as_ref())?, base, host, auth: auth(c), abort: Arc::default(), timeout: None };
+        let es = Es { client: client(c, &base, resolve.as_ref())?, base, host, auth: auth(c), abort: Arc::default(), timeout: None };
         let (status, text) = es.send("GET", "/", "").await?;
         if status == 401 && !c.has_password() {
             let mut e = http_error(status, &text);
@@ -751,7 +762,7 @@ mod tests {
     #[test]
     fn base_url_and_auth() {
         let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: None, socket: None, port: None, ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false };
-        assert_eq!(base_url(&c).unwrap(), "http://localhost:9200");
+        assert_eq!(base_url(&c).unwrap(), "https://localhost:9200");
         c.url = Some("https://u:p@es.example.com".into());
         assert_eq!(base_url(&c).unwrap(), "https://es.example.com:9200");
         assert!(matches!(auth(&c), Auth::Basic(u, Some(p)) if u == "u" && p == "p"));
@@ -794,6 +805,7 @@ mod tests {
             s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });
         let mut c = Connection { name: "e".into(), driver: db_conn::Driver::Elastic, url: None, host: Some("unreachable.invalid".into()), socket: None, port: Some(9200), ssh: None, database: None, user: None, password: None, password_enc: None, ssl: Default::default(), read_only: false, protected: false, schema: None, init_sql: None, color: None, statement_timeout_ms: None, manual_commit: false };
+        c.ssl.mode = Some(SslMode::Disable);
         c.ssh = Some("bastion".into());
         let es = Es::open(&c, Some(port)).await.unwrap();
         assert_eq!(es.base, format!("http://unreachable.invalid:{port}"));

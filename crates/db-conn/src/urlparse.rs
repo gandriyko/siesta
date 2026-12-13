@@ -77,7 +77,7 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     if driver == Driver::Elastic {
         // `https://` is TLS with the certificate checked; the path (a proxy prefix) is not supported.
         let mut p = parse_url(&format!("postgres://{rest}"))?;
-        (p.driver, p.database, p.ssl_mode) = (Some(driver), String::new(), (scheme == "https").then_some(SslMode::VerifyFull));
+        (p.driver, p.database, p.ssl_mode) = (Some(driver), String::new(), Some(if scheme == "https" { SslMode::VerifyFull } else { SslMode::Disable }));
         p.ignored.clear();
         return Ok(p);
     }
@@ -187,7 +187,7 @@ mod tests {
             ("postgres://u@%2Fvar%2Frun%2Fpostgresql/db", (Some(Postgres), "u", "", "/var/run/postgresql", None, "db", None, none.clone())),
             ("mysql://u@localhost/db?socket=/tmp/mysql.sock", (Some(MySql), "u", "", "/tmp/mysql.sock", None, "db", None, none.clone())),
             ("postgres://h/db?application_name=a&sslmode=require", (Some(Postgres), "", "", "h", None, "db", Some(SslMode::Require), vec!["application_name".into()])),
-            ("http://localhost:9200", (Some(Elastic), "", "", "localhost", Some(9200), "", None, none.clone())),
+            ("http://localhost:9200", (Some(Elastic), "", "", "localhost", Some(9200), "", Some(SslMode::Disable), none.clone())),
             ("https://elastic:pw@es.example.com/?pretty", (Some(Elastic), "elastic", "pw", "es.example.com", None, "", Some(SslMode::VerifyFull), none.clone())),
         ] {
             assert_eq!(ok(url), own(want), "{url}");

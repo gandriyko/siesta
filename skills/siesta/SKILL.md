@@ -314,7 +314,8 @@ on stderr, so JSON on stdout stays clean.
   reporting pragmas; `PRAGMA x = …`, `VACUUM`, `ATTACH` are writes.
 
 - Elasticsearch: `driver` `elasticsearch` (or an `http://` / `https://` url), `host` / `port` (9200);
-  `https` when `ssl.mode` is set and not `disable` (`require` skips the certificate check, `ssl.ca` adds a CA).
+  verified HTTPS by default (`require` and `prefer` skip certificate checks, `ssl.ca` adds a CA).
+  Explicit HTTP (`http://` or `ssl.mode=disable`) permits authentication only on direct loopback connections.
   `user` + password is basic auth; a password without `user` is an API key. No `database`, `socket`,
   `schema` or `init_sql`.
 - Keys: `driver` (`postgres` | `mysql` | `sqlite` | `elasticsearch` | `mongodb`; MariaDB is `mysql`), or `url`, or `host` / `socket` / `port` / `database`
