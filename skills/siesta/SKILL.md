@@ -127,6 +127,7 @@ before anything runs — ask the user to run these:
 - writes on a `protected` connection (`protected_refused`): an agent only reads there, as on `read_only`.
   Reads run in a read-only session, so a function that writes inside a `SELECT` fails with SQLSTATE
   `25006`; MySQL `/*! … */` comments are refused. Prepare an `UPDATE` and give it to the user;
+- MySQL / MariaDB file operations and executable comments on all connections. On `read_only` and `protected`, only send reads. Siesta owns the read-only transaction and prepares each read separately. String parameters for agent reads use native bindings. MySQL MCP exports always use a read-only session.
 - SQLite `ATTACH` and `VACUUM INTO` on any connection (`agent_refused`): an agent's session opens no file but the connection's own;
 - Postgres `COPY … TO / FROM PROGRAM` and `COPY` with a server file name on any connection (`agent_refused`); `STDIN` / `STDOUT` are not refused;
 - statements that need confirmation (`confirmation_required`: `-- @confirm`, also when you send the same
@@ -134,6 +135,8 @@ before anything runs — ask the user to run these:
 directory the client starts the server in. Register it, for example in Claude Code (`siesta` must be on `PATH`: `cargo install --path crates/app`):
 `claude mcp add -s user siesta -- siesta mcp`, then check `claude mcp get siesta` says Connected. In Codex:
 `codex mcp add siesta -- siesta mcp`. The tools appear in a new session.
+
+MCP omits connection details and CLI stderr. Use only the listed arguments. Omit `statements` for all statements, never send an empty array. Limits are eight concurrent calls, 1 MiB per request line, 8 MiB per query file and 8 MiB per command's captured output. If a result is too large, check History before retrying a write.
 
 ## JSON output
 

@@ -142,10 +142,15 @@ impl Env {
         for e in &loaded.errors {
             eprintln!("{} {e}", paint("warning:", YELLOW, true));
         }
-        if let (Some(config), Some(keys)) = (config, siesta_settings::data_dir()) {
+        if !agent_on_mcp() && let (Some(config), Some(keys)) = (config, siesta_settings::data_dir()) {
             Self::migrate_names(config, &keys);
         }
-        let conns = config.map(Connections::load).unwrap_or_default();
+        let mut conns = config.map(Connections::load).unwrap_or_default();
+        if agent_on_mcp() {
+            // Config diagnostics can quote raw values, including expanded environment variables.
+            conns.errors.clear();
+            conns.warnings.clear();
+        }
         for w in &conns.warnings {
             eprintln!("{} {w}", paint("warning:", YELLOW, true));
         }
@@ -204,6 +209,8 @@ pub(crate) struct Job {
     pub text: String,
     pub confirm: bool,
     pub bound: Bound,
+    /// Values for MySQL's prepared statement, in placeholder order.
+    pub mysql_args: Vec<String>,
     /// Parameter values as history keeps them.
     pub params: BTreeMap<String, String>,
 }
@@ -337,7 +344,7 @@ fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes:
 }
 
 /// Whether this process was started by `siesta mcp` (an agent, not a person at a shell).
-fn agent_on_mcp() -> bool {
+pub(crate) fn agent_on_mcp() -> bool {
     std::env::var_os(crate::mcp::AGENT_ENV).is_some()
 }
 
@@ -394,7 +401,8 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
     if conn.read_only {
         // Before any confirmation and before anything runs: a refusal never leaves a half-run batch.
         for j in jobs {
-            if let Err(e) = db_exec::read_only_check(&j.text, dialect_of(conn.driver)) {
+            let dialect = dialect_of(conn.driver);
+            if let Err(e) = db_exec::read_only_check(&j.text, dialect) {
                 let err = if refused == "protected_refused" {
                     let m = e.message.replacen("Read-only connection", "Protected connection (an agent only reads)", 1);
                     CliError::new(refused, m, 4).hint("ask the user to run it")
@@ -405,6 +413,10 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
                     Some(p) => err.at(p, Some(j.line)),
                     None => err.at_line(j.line),
                 });
+            }
+            // A person can manage a read-only transaction. An agent only sends reads.
+            if agent() && dialect == Dialect::MySql && j.kind == Kind::Other {
+                return Err(at(CliError::new(refused, "An agent on this connection can only run reads, not session or transaction commands", 4), j.line));
             }
         }
     }
@@ -496,7 +508,7 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.bound.template.clone(), params: j.params.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
-        let result = rt.block_on(cancellable(session.run(&j.text, j.kind, &page), &cancel, &mut signals, &mut stopped, None));
+        let result = rt.block_on(cancellable(session.run_with_args(&j.text, j.kind, &page, &j.mysql_args), &cancel, &mut signals, &mut stopped, None));
         // An error position counts in the text that ran: give it in the text as written.
         let result = result.map_err(|mut e| {
             e.position = e.position.map(|p| j.bound.position(p));
@@ -564,7 +576,7 @@ async fn stop_signal(s: &mut Option<(tokio::signal::unix::Signal, tokio::signal:
 /// `siesta run`.
 pub(crate) fn run(a: RunArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let format = Format::resolve(a.opts.output);
-    let src = std::fs::read_to_string(&a.file).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(&a.file, None))?;
+    let src = crate::read_query(&a.file)?;
     let env = Env::load();
     // The directive is the same in both SQL dialects; the real dialect needs the connection.
     let top = sql_split::split(&src, siesta_workspace::file_dialect(&a.file));
@@ -627,9 +639,13 @@ fn jobs(src: &str, file: &SqlFile, picked: &[usize], dialect: Dialect, o: &ExecO
     statements
         .into_iter()
         .map(|st| {
-            let bound = sql_split::bind(src, st, dialect, &values).map_err(|e| at(CliError::new("param_rejected", e.to_string(), 3), st.line))?;
+            let (bound, mysql_args) = if agent() && dialect == Dialect::MySql && st.kind != Kind::Other {
+                sql_split::bind_mysql_read(src, st, &values)
+            } else {
+                sql_split::bind(src, st, dialect, &values).map(|b| (b, Vec::new()))
+            }.map_err(|e| at(CliError::new("param_rejected", e.to_string(), 3), st.line))?;
             let params = sql_split::shown_params(&st.params, &values);
-            Ok(Job { name: st.name.clone(), line: st.line, kind: st.kind, text: bound.text.clone(), confirm: st.confirm, bound, params })
+            Ok(Job { name: st.name.clone(), line: st.line, kind: st.kind, text: bound.text.clone(), confirm: st.confirm, bound, mysql_args, params })
         })
         .collect()
 }
@@ -697,7 +713,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     let env = Env::load();
     let path = a.file.as_deref();
     let src = match (path, a.sql.as_deref()) {
-        (Some(f), _) => std::fs::read_to_string(f).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(f, None))?,
+        (Some(f), _) => crate::read_query(f)?,
         (None, Some("-")) => {
             let mut s = String::new();
             std::io::stdin().read_to_string(&mut s).map_err(|e| CliError::new("io_error", e.to_string(), 3))?;
@@ -727,7 +743,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     if job.kind == Kind::Other {
         return Err(CliError::new("not_a_read", "only reads can be exported: this statement would run again", 3).at_line(job.line));
     }
-    authorize(&env, &mut conn, &jobs, path, a.read_only, a.yes)?;
+    authorize(&env, &mut conn, &jobs, path, a.read_only || (agent_on_mcp() && dialect == Dialect::MySql), a.yes)?;
 
     let mut part = download.as_ref().map(|(target, _)| {
         std::fs::create_dir_all(target.parent().unwrap_or(Path::new("."))).and_then(|()| PartFile::create(target, MAX_DOWNLOAD)).map_err(|e| file_error(target, e))
@@ -750,7 +766,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     let mut writer = Writer::new(sink, format);
     let progress = std::sync::atomic::AtomicU64::new(0);
     let page = Page::default();
-    let result = rt.block_on(cancellable(session.export(&job.text, job.kind, &page, &mut writer, &progress), &cancel, &mut signals, &mut false, part_path.as_deref()));
+    let result = rt.block_on(cancellable(session.export_with_args(&job.text, job.kind, &page, &job.mysql_args, &mut writer, &progress), &cancel, &mut signals, &mut false, part_path.as_deref()));
     let result = result.and_then(|()| writer.finish().map(|(sink, rows)| { drop(sink); rows }).map_err(ExportError::from));
     // The reader went away (`| head`): not a failure.
     if download.is_none()
@@ -845,7 +861,7 @@ mod tests {
     fn job_of(sql: &str, confirm: bool) -> Job {
         let file = sql_split::split(sql, PG);
         let bound = sql_split::bind(sql, &file.statements[0], PG, &BTreeMap::new()).unwrap();
-        Job { name: None, line: 1, kind: Kind::Other, text: sql.into(), confirm, bound, params: BTreeMap::new() }
+        Job { name: None, line: 1, kind: Kind::Other, text: sql.into(), confirm, bound, mysql_args: Vec::new(), params: BTreeMap::new() }
     }
 
     #[test]

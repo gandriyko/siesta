@@ -10,7 +10,7 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 
 | Tool | What it does |
 |---|---|
-| `connections` | Connections, secrets masked |
+| `connections` | Connection name, driver, `read_only`, `protected` and configured statement timeout |
 | `test_connection` | Opens a connection, reports the server version |
 | `databases` | Databases the credentials can access |
 | `export` | Every row of one read into a new file in `~/Downloads`; only the path and row count come back |
@@ -18,7 +18,9 @@ Siesta gives coding agents two ways in: an MCP server (recommended) and a skill 
 | `list_statements` | Statements of a `.sql` / `.es` / `.mongodb.js` file or folder |
 | `run_sql` | SQL, Elasticsearch requests or MongoDB calls, by the connection's driver; `params` fills `:name` |
 
-Each tool runs the CLI command with JSON output, so the results, masking and exit codes are the same. Nothing opens on screen.
+Each tool runs a CLI command. MCP omits connection details, invalid configurations, raw connection errors and CLI stderr. Test connection failures in the app for details. Query results and SQL errors can still contain sensitive data.
+
+Use only the arguments in the tool schema. Omit `statements` to run a whole file. A malformed or empty selection is rejected. The server accepts up to eight simultaneous tool calls and 1 MiB per request line. Each query file and each command's captured output are limited to 8 MiB. An output error can occur after execution. Check History before retrying a write. Downloaded exports have a separate 1 GiB limit.
 
 Install the binary first:
 
@@ -60,7 +62,7 @@ An agent never skips a confirmation. Siesta refuses these before anything runs (
 
 | Connection | The agent runs |
 |---|---|
-| Ordinary | Everything, except statements that need confirmation (`-- @confirm`) and those that leave the connection: SQLite `ATTACH` and `VACUUM INTO`, Postgres `COPY` with `PROGRAM` or a server file |
+| Ordinary | Reads and writes unless confirmation is required. Siesta also refuses SQLite `ATTACH` and `VACUUM INTO`, Postgres `COPY` with `PROGRAM` or a server file, and MySQL file operations and executable comments. |
 | `read_only` | Reads only |
 | `protected` | Reads only (SQL reads run in a server read-only session) |
 
@@ -74,3 +76,11 @@ On `protected` the agent prepares a change and you run it. Data the agent reads 
 These are safety defaults, not a security boundary. On Postgres a superuser can still run a program on the server through a `DO` block or a function. For real protection give the agent's connection a read-only database user.
 
 Every statement an agent runs is in the app's History with the source `mcp`.
+
+### MySQL and MariaDB
+
+Use a dedicated account with `SELECT` on the required objects only. Check inherited privileges too. Keep the global [`FILE` privilege](https://dev.mysql.com/doc/refman/8.4/en/privileges-provided.html#priv_file), administrative rights and access to routines with side effects off this account. A [read-only transaction](https://dev.mysql.com/doc/refman/8.4/en/commit.html) restricts changes to shared tables. It does not isolate the server filesystem.
+
+On `read_only` and `protected` connections the agent cannot issue session or transaction commands. Each read runs as one prepared statement in its own read-only transaction, which Siesta rolls back. A batch of reads still works. A statement the server cannot prepare fails without a retry as a script. MySQL MCP exports also use this mode on ordinary connections.
+
+Direct file operations (`INFILE`, `OUTFILE`, `DUMPFILE`, `LOAD_FILE`) and executable comments are refused for agents even on ordinary connections. This is a conservative text check. Quote identifiers that match these words. The connection configuration, including `init_sql`, is trusted. For deployments, point `SIESTA_CONFIG_DIR` at a dedicated configuration containing only the connections the agent may use and limit filesystem access to the service account.

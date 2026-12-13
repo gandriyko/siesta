@@ -284,6 +284,22 @@ async fn session_state_and_transactions() {
 
 #[tokio::test]
 #[ignore = "needs docker: scripts/test-db.sh"]
+async fn read_only_agent_prepares_one_read_at_a_time() {
+    let mut c = connection(MY);
+    c.read_only = true;
+    let mut s = Session::open(&c).await.unwrap();
+    s.restrict_agent().await.unwrap();
+    // Even two harmless reads are not one prepared statement. A prepare error
+    // must not retry the SQL as a script. A subsequent read still works.
+    let e = s.run("SELECT 1; SELECT 2", Kind::Read, &Page::default()).await.unwrap_err();
+    assert!(e.code.is_some() && !e.connection_lost, "{e:?}");
+    assert_eq!(ints(&run(&mut s, "SELECT 3").await), [3]);
+    let o = s.run_with_args("SELECT ? AS label", Kind::Query, &Page::default(), &["O'Brien; 🐬".into()]).await.unwrap();
+    assert_eq!(texts(&o), ["O'Brien; 🐬"]);
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
 async fn read_only_and_init_sql() {
     let mut s = open_my().await;
     run(&mut s, "DROP TABLE IF EXISTS siesta_ro_test").await;

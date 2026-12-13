@@ -362,6 +362,46 @@ fn signal_cancels_the_statement() {
 
 #[test]
 #[ignore = "needs docker: scripts/test-db.sh"]
+fn mysql_agent_read_only() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let exec = |conn: &str, sql: &str| f.json(&["exec", "-c", conn, "--output", "json", sql]);
+    let table = format!("siesta_read_test_{}", std::process::id());
+    let update = format!("UPDATE {table} SET n = 2 WHERE n = 1");
+    let select = format!("SELECT n FROM {table}");
+    assert_eq!(exec("c", &format!("CREATE TABLE {table}(n INT)")).0, 0);
+    assert_eq!(exec("c", &format!("INSERT INTO {table} VALUES (1)")).0, 0);
+    let file = f.file("report.sql", &format!("-- @connection ro\n{update};"));
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let read = exec("ro", &format!("{select}; {select}"));
+    let param = f.json(&["exec", "-c", "ro", "--output", "json", "--param", "label=O'Brien; 🐬", "SELECT :label AS label"]);
+    let refused = [
+        exec("ro", &update),
+        exec("ro", &format!("{select}; {update}")),
+        exec("ro", "START TRANSACTION"),
+        f.json(&["run", &file, "--output", "json"]),
+    ];
+    let protected = exec("prod-c", &update);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    // Separate sessions, same DB credentials. First check the row, then prove a write
+    // is possible on the ordinary connection, independently of the refusal messages.
+    let after = exec("c", &select);
+    let control = exec("c", &update);
+    let changed = exec("c", &select);
+    assert_eq!(exec("c", &format!("DROP TABLE {table}")).0, 0);
+    assert_eq!(read.0, 0, "{read:?}");
+    assert_eq!(read.1[1]["rows"], json!([[1]]));
+    assert_eq!(param.1["rows"], json!([["O'Brien; 🐬"]]), "{param:?}");
+    for (code, result) in refused {
+        assert_eq!((code, &result["error"]["code"]), (4, &json!("read_only_refused")), "{result}");
+    }
+    assert_eq!((protected.0, &protected.1["error"]["code"]), (4, &json!("protected_refused")));
+    assert_eq!(after.1["rows"], json!([[1]]));
+    assert_eq!(control.0, 0);
+    assert_eq!(changed.1["rows"], json!([[2]]));
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
 fn mysql() {
     let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
     scenario(&f, "42S02");

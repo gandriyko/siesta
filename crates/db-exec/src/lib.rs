@@ -373,8 +373,8 @@ pub struct Session {
     /// An agent on a `protected` connection: the statement timeout is re-applied before every
     /// statement and the agent's own attempts to change it are refused. Set by the caller.
     pub lock_timeout: bool,
-    /// An agent's session ([`Session::restrict_files`]): no other SQLite file can be opened.
-    files_restricted: bool,
+    /// An agent's session ([`Session::restrict_agent`]).
+    agent: bool,
     /// The first change opens a transaction, which stays open until it is ended
     /// ([`Session::end_transaction`], or a written `COMMIT` / `ROLLBACK`).
     pub manual_commit: bool,
@@ -655,7 +655,7 @@ impl Session {
                 timeout_ms: None,
                 timeout_applied: None,
                 lock_timeout: false,
-                files_restricted: false,
+                agent: false,
                 manual_commit: false,
                 pg_types: HashMap::new(),
                 connect_timeout,
@@ -677,12 +677,16 @@ impl Session {
 
     /// For an agent, after `init_sql` (which is the user's and may `ATTACH`): from now on SQLite
     /// itself refuses `ATTACH` and `VACUUM INTO`, so the connection reaches no file but its own.
-    /// Nothing to do on the other drivers.
-    pub async fn restrict_files(&mut self) -> Result<(), DbError> {
+    /// On MySQL each agent read on a read-only session gets a separate read-only transaction.
+    pub async fn restrict_agent(&mut self) -> Result<(), DbError> {
         if let Conn::Lite(c) = &mut self.conn {
             lite::deny_attach(c).await?;
         }
-        self.files_restricted = true;
+        if self.spec.read_only && let Conn::My(c) = &mut self.conn {
+            // Never let START TRANSACTION implicitly commit pending setup work.
+            c.execute("ROLLBACK").await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
+        }
+        self.agent = true;
         Ok(())
     }
 
@@ -858,8 +862,8 @@ impl Session {
         let mut new = Session::open_with(&self.spec.clone(), self.connect_timeout).await?;
         new.max_rows = self.max_rows;
         new.lock_timeout = self.lock_timeout;
-        if self.files_restricted {
-            new.restrict_files().await?;
+        if self.agent {
+            new.restrict_agent().await?;
         }
         new.manual_commit = self.manual_commit;
         new.timeout_ms = self.timeout_ms;
@@ -885,6 +889,14 @@ impl Session {
     /// Runs one statement (or, for unwrapped kinds, a script). If the connection turned out to be
     /// dead it is reopened once and the statement rerun, with a notice that session state was lost.
     pub async fn run(&mut self, sql: &str, kind: Kind, page: &Page) -> Result<Outcome, DbError> {
+        self.run_with_args(sql, kind, page, &[]).await
+    }
+
+    /// As [`Session::run`], with positional values for a MySQL read.
+    pub async fn run_with_args(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String]) -> Result<Outcome, DbError> {
+        if !args.is_empty() && (self.dialect() != Dialect::MySql || kind == Kind::Other) {
+            return Err(DbError::msg("Positional arguments require a MySQL read"));
+        }
         if self.lock_timeout {
             timeout_change_check(sql, self.dialect())?;
         }
@@ -918,7 +930,7 @@ impl Session {
         if failed {
             notes.push("An earlier statement had failed, so Postgres rolled the transaction back: nothing was saved.".into());
         }
-        match self.run_once(sql, kind, page).await {
+        match self.run_once(sql, kind, page, args).await {
             Ok(mut o) => {
                 o.notices.splice(0..0, notes);
                 // The Postgres tag is `application_name`: follow a statement that may change it.
@@ -946,7 +958,7 @@ impl Session {
                         ..Default::default()
                     });
                 }
-                let mut out = self.run_once(sql, kind, page).await?;
+                let mut out = self.run_once(sql, kind, page, args).await?;
                 out.notices.insert(0, "Connection was lost and reopened; session state (variables, temporary tables, open transaction) was reset.".into());
                 Ok(out)
             }
@@ -1006,6 +1018,14 @@ impl Session {
     /// Cancel with [`CancelHandle`]. Never retried on a lost connection: rows are already out.
     /// The caller calls `w.finish()` on success.
     pub async fn export<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        self.export_with_args(sql, kind, page, &[], w, progress).await
+    }
+
+    /// As [`Session::export`], with positional values for a MySQL read.
+    pub async fn export_with_args<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        if !args.is_empty() && self.dialect() != Dialect::MySql {
+            return Err(DbError::msg("Positional arguments require a MySQL read").into());
+        }
         if kind == Kind::Other {
             return Err(DbError::msg("Only reads can be exported: this statement would run again").into());
         }
@@ -1018,7 +1038,7 @@ impl Session {
         let r = match &self.conn {
             Conn::Es(es) => es.export(sql, kind, page, w, progress).await,
             Conn::Mongo(m) => m.export(sql, kind, page, w, progress, &self.spec).await,
-            Conn::Pg(_) | Conn::My(_) | Conn::Lite(_) => self.export_sql(sql, page, w, progress).await,
+            Conn::Pg(_) | Conn::My(_) | Conn::Lite(_) => self.export_sql(sql, page, args, w, progress).await,
         };
         r.map_err(|e| match e {
             ExportError::Db(mut e) if timed_out(&e) => {
@@ -1029,7 +1049,7 @@ impl Session {
         })
     }
 
-    async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+    async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         self.guard(sql).await?;
         let d = self.dialect();
         let shaped = wrap::has_filters(page) || !page.sort.is_empty();
@@ -1038,7 +1058,8 @@ impl Session {
         if let Some(c) = wrap::duplicate_column(&cols, d).filter(|_| shaped) {
             return Err(DbError::msg(format!("Cannot export with sort or filters: the column name `{c}` repeats; alias the columns of the statement")).into());
         }
-        let q = wrap::build_export(sql, d, page, &cols);
+        let mut q = wrap::build_export(sql, d, page, &cols);
+        q.params.splice(..0, args.iter().cloned());
         let (prefix, len) = (q.prefix_chars, q.inner_chars);
         let db = move |e| ExportError::Db(DbError::from_sqlx(e, prefix, len));
         let result = match &mut self.conn {
@@ -1058,7 +1079,14 @@ impl Session {
                 .await
             }
             Conn::My(c) => {
-                let mut s = if q.params.is_empty() {
+                let mut tx;
+                let c = if self.agent && self.spec.read_only {
+                    tx = c.begin_with("START TRANSACTION READ ONLY").await.map_err(db)?;
+                    &mut *tx
+                } else {
+                    &mut *c
+                };
+                let mut s = if q.params.is_empty() && !self.spec.read_only {
                     sqlx::raw_sql(AssertSqlSafe(q.sql.clone())).fetch_many(&mut *c)
                 } else {
                     q.params.iter().fold(sqlx::query(AssertSqlSafe(q.sql.clone())), |s, p| s.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
@@ -1124,6 +1152,10 @@ impl Session {
 
     /// `SELECT count(*)` over the same statement and filters (no paging).
     pub async fn count(&mut self, sql: &str, filters: &[(String, String)]) -> Result<u64, DbError> {
+        if self.spec.read_only && self.dialect() == Dialect::MySql {
+            read_only_check(sql, self.dialect())?;
+            self.guard(sql).await?;
+        }
         if let Conn::Es(es) = &self.conn {
             return es.count(sql, filters).await;
         }
@@ -1149,7 +1181,7 @@ impl Session {
         }
     }
 
-    async fn run_once(&mut self, sql: &str, kind: Kind, page: &Page) -> Result<Outcome, DbError> {
+    async fn run_once(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String]) -> Result<Outcome, DbError> {
         if let Conn::Es(es) = &self.conn {
             return es.run(sql, kind, page, self.max_rows).await;
         }
@@ -1162,7 +1194,7 @@ impl Session {
         let d = self.dialect();
         let mut notices = Vec::new();
         let mut wrapped = kind == Kind::Query;
-        let (exec_sql, params, prefix, len, known, limit) = if wrapped {
+        let (exec_sql, mut params, prefix, len, known, limit) = if wrapped {
             let appends = wrap::appends(sql, d, page);
             let refused = if appends { None } else { wrap::unwrappable(sql, d) };
             // Columns are needed for filters, and (MySQL) to see repeated names before wrapping.
@@ -1187,6 +1219,8 @@ impl Session {
         } else {
             (sql.to_string(), Vec::new(), 0, usize::MAX - 1, None, self.max_rows)
         };
+        // The inner query's placeholders precede the wrapper's filters.
+        params.splice(..0, args.iter().cloned());
         let types: Option<Vec<String>> = (d == Dialect::Postgres && !params.is_empty()).then(|| known.iter().flatten().map(|c| c.type_name.clone()).collect());
         let describe_empty = kind != Kind::Other || sql.to_lowercase().contains("returning");
         let raw = self.fetch(&exec_sql, &params, types.as_deref(), known.as_deref(), limit, describe_empty).await;
@@ -1314,7 +1348,20 @@ impl Session {
                 Ok(Raw { columns, rows, affected, truncated, extra_sets })
             }
             Conn::My(c) => {
-                let stream = if params.is_empty() {
+                // Prepared protocol even with zero parameters: the server accepts only
+                // one statement. No script fallback. Dropping the agent transaction
+                // schedules ROLLBACK on success, error or cancellation.
+                let mut tx;
+                let c = if self.agent && self.spec.read_only {
+                    tx = c.begin_with("START TRANSACTION READ ONLY").await?;
+                    &mut *tx
+                } else {
+                    &mut *c
+                };
+                // MySQL cannot prepare START TRANSACTION. Only a person's exact
+                // transaction commands take this path on a read-only connection.
+                let control = !self.agent && self.spec.read_only && mysql_transaction_control(sql);
+                let stream = if params.is_empty() && (!self.spec.read_only || control) {
                     sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_many(&mut *c)
                 } else {
                     params.iter().fold(sqlx::query(AssertSqlSafe(sql.to_string())), |q, p| q.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
@@ -1629,13 +1676,18 @@ pub fn read_only_check(sql: &str, d: Dialect) -> Result<(), DbError> {
 
 /// Refuses what takes an agent out of its connection, on any connection, before anything runs:
 /// - SQLite `ATTACH` and `VACUUM … INTO`, which open or create any file the user can (another
-///   connection's `protected` database too); SQLite enforces it ([`Session::restrict_files`]);
+///   connection's `protected` database too); SQLite enforces it ([`Session::restrict_agent`]);
 /// - Postgres `COPY` with `PROGRAM` or a server file, which a superuser (the usual local setup)
 ///   can use to run any command as the server's OS user.
+/// - MySQL / MariaDB file operations and executable comments.
 // ponytail: text only for `COPY`: a `DO` block or a function can still run one; only a role
 // without superuser (`pg_execute_server_program`, `pg_write_server_files`) stops that.
 pub fn agent_check(sql: &str, d: Dialect) -> Result<(), DbError> {
     let message = match d {
+        Dialect::MySql => match sql_split::mysql_agent_violation(sql) {
+            Some(reason) => reason,
+            None => return Ok(()),
+        },
         Dialect::Sqlite if sql_split::opens_other_file(sql) => "An agent can't open or create other database files (ATTACH, VACUUM INTO); ask the user to run it",
         Dialect::Postgres if sql_split::copies_outside(sql) => "An agent can't run programs or use files on the server (COPY … PROGRAM, COPY with a file name); ask the user to run it, or read with SELECT",
         _ => return Ok(()),
@@ -1713,6 +1765,12 @@ fn mysql_ambiguous(sql: &str, sql_mode: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn mysql_transaction_control(sql: &str) -> bool {
+    let s = strip(sql);
+    ["BEGIN", "BEGIN WORK", "START TRANSACTION", "START TRANSACTION READ ONLY", "COMMIT", "ROLLBACK"]
+        .iter().any(|command| s.eq_ignore_ascii_case(command))
 }
 
 #[cfg(test)]
@@ -1877,6 +1935,7 @@ mod tests {
         let mut c = base(Driver::Elastic);
         c.host = Some("127.0.0.1".into());
         c.port = Some(stub_es().await);
+        c.ssl.mode = Some(SslMode::Disable); // The loopback stub speaks plain HTTP.
         let mut s = Session::open_with(&c, Duration::from_secs(5)).await.unwrap();
         let handle = s.cancel_handle();
         let before = handle.opts.lock().unwrap().clone();

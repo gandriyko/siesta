@@ -101,8 +101,8 @@ impl Cli {
             Cmd::Run(a) => a.opts.output,
             Cmd::Exec(a) => a.opts.output,
             Cmd::Schema(a) => a.output,
-            // stdout carries only data: errors go to stderr as text.
-            Cmd::Export(_) => Some(Format::Table),
+            // An MCP download returns JSON even on failure. Plain CLI exports reserve stdout for data.
+            Cmd::Export(_) => Some(if run::agent_on_mcp() { Format::Json } else { Format::Table }),
             Cmd::Mcp => None,
         })
     }
@@ -290,7 +290,7 @@ fn open_session(env: &Env, name: &str, database: Option<&str>) -> Result<(tokio:
 
 /// A session on `conn` with its statement timeout ([`db_conn::effective_timeout`]).
 pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::Connection) -> Result<Session, CliError> {
-    let err = |e: db_exec::DbError| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2);
+    let err = |e: db_exec::DbError| connection_error(conn, e);
     let mut s = rt.block_on(Session::open_with(conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(err)?;
     let timeout = db_conn::effective_timeout(&env.settings.run, conn);
     rt.block_on(s.set_statement_timeout(timeout)).map_err(err)?;
@@ -298,9 +298,15 @@ pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::C
     // before each statement and its attempts to change it are refused.
     s.lock_timeout = conn.protected && run::agent();
     if run::agent() {
-        rt.block_on(s.restrict_files()).map_err(err)?;
+        rt.block_on(s.restrict_agent()).map_err(err)?;
     }
     Ok(s)
+}
+
+fn connection_error(conn: &db_conn::Connection, e: DbError) -> CliError {
+    // Driver diagnostics may quote the URL, local paths or the user's init_sql.
+    let reason = if run::agent_on_mcp() { "check the connection in Siesta".into() } else { e.to_string() };
+    CliError::new("connection_failed", format!("connection '{}': {reason}", conn.name), 2)
 }
 
 /// Query files under `path` (respects .gitignore; a link named `.sql` to another kind of file is
@@ -314,6 +320,34 @@ fn sql_files(path: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Recheck in the process that opens the file. Only read regular query files
+/// and do not follow a link swapped in after resolving the target.
+fn read_query(path: &Path) -> Result<String, CliError> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let io = |e: std::io::Error| CliError::new("file_not_found", e.to_string(), 3).at(path, None);
+    if !run::agent_on_mcp() {
+        return std::fs::read_to_string(path).map_err(io);
+    }
+    let denied = || CliError::new("agent_refused", "expected a regular query file of at most 8 MiB", 4).at(path, None);
+    let target = path.canonicalize().map_err(io)?;
+    if !siesta_workspace::is_sql(path) || !siesta_workspace::is_sql(&target) {
+        return Err(denied());
+    }
+    let fd = open(&target, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| io(e.into()))?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(denied());
+    }
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut src = String::new();
+    if file.take(LIMIT + 1).read_to_string(&mut src).map_err(io)? as u64 > LIMIT {
+        return Err(denied());
+    }
+    Ok(src)
+}
+
 fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
     if !path.exists() {
         return Err(CliError::new("file_not_found", "no such file or directory", 3).at(path, None));
@@ -321,7 +355,7 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
     let env = Env::load();
     let mut rows = vec![];
     for f in sql_files(path) {
-        let src = std::fs::read_to_string(&f).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(&f, None))?;
+        let src = read_query(&f)?;
         // `.es` / `.mongodb.js` keep their own; a `.sql` file's dialect comes from its `-- @connection`, else Postgres.
         let dialect = match siesta_workspace::file_dialect(&f) {
             d if !d.is_sql() => d,
@@ -350,6 +384,11 @@ fn connections(format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
         .connections
         .values()
         .map(|c| {
+            // Only the fields an agent needs. Even a masked URL can carry secret options.
+            if run::agent_on_mcp() {
+                return json!({"name": c.name, "driver": c.driver.name(), "read_only": c.read_only,
+                              "protected": c.protected, "statement_timeout_ms": c.statement_timeout_ms});
+            }
             let mut v = db_conn::masked(c);
             v["password"] = json!(if c.has_password() { "set" } else { "none" });
             v
@@ -395,7 +434,7 @@ fn databases(name: &str, format: Format, out: &mut dyn Write) -> Result<u8, CliE
     let env = Env::load();
     let conn = env.pick(name)?;
     let rt = runtime();
-    let names = rt.block_on(db_exec::list_databases(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| with_password_advice(CliError::new("connection_failed", format!("connection '{name}': {e}"), 2), &conn))?;
+    let names = rt.block_on(db_exec::list_databases(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| with_password_advice(connection_error(&conn, e), &conn))?;
     let rows: Vec<Value> = names.into_iter().map(|n| json!({ "name": n })).collect();
     emit_objects(out, format, &["name"], &rows);
     Ok(0)

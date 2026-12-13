@@ -55,7 +55,7 @@ SELECT * FROM orders WHERE status = :'status' AND total > :min LIMIT :n;
 siesta run shop.sql orders --param status=new --param min=100 --param n=20
 ```
 
-The syntax is psql's, so `psql -v status=new -v min=100 -v n=20 -f shop.sql` runs the same file (the `mysql` client has no such variables). Siesta puts each value in as a literal that can't add code. In a terminal a missing value is asked for.
+The syntax is psql's, so `psql -v status=new -v min=100 -v n=20 -f shop.sql` runs the same file (the `mysql` client has no such variables). Siesta uses validated literals. For MySQL and MariaDB reads by an agent, it binds string values separately in the prepared statement. In a terminal a missing value is asked for.
 
 JSON follows the `siesta.run/v1` shape; JSON / JSONB values stay nested.
 

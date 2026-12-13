@@ -59,6 +59,22 @@ fn errors_map_to_exit_codes_and_json() {
 }
 
 #[test]
+fn mysql_agent_file_operations_are_refused_before_connecting() {
+    let e = Env::new(&[
+        ("ordinary", r#"{"driver":"mysql","host":"127.0.0.1","port":1}"#),
+        ("ro", r#"{"driver":"mysql","host":"127.0.0.1","port":1,"read_only":true}"#),
+        ("prod", r#"{"driver":"mysql","host":"127.0.0.1","port":1,"protected":true}"#),
+    ]);
+    let sql = "(SELECT 'x' INTO OUTFILE '/tmp/f')"; // Same fixture as sql-split. No DB.
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let results = ["ordinary", "ro", "prod"].map(|name| e.go(&["exec", "-c", name, "--output", "json", sql]));
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    for ((code, v, _), reason) in results.into_iter().zip(["agent_refused", "read_only_refused", "protected_refused"]) {
+        assert_eq!((code, v["error"]["code"].as_str()), (4, Some(reason)), "{v}");
+    }
+}
+
+#[test]
 fn agent_on_protected_runs_only_reads() {
     let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "protected": true}"#)]);
     unsafe { std::env::set_var("SIESTA_MCP", "1") };

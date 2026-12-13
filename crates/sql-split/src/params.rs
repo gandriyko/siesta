@@ -171,12 +171,27 @@ fn literal(value: &str, quoted: bool, dialect: Dialect) -> (String, &'static [&'
 /// Statement `st` of `src` with `values` in place of its parameters. A statement without
 /// parameters comes back as written.
 pub fn bind(src: &str, st: &Statement, dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
-    let params: Vec<Param> = st.params.iter().map(|p| Param { range: p.range.start - st.range.start..p.range.end - st.range.start, ..p.clone() }).collect();
-    bind_text(st.text(src), &params, dialect, values)
+    bind_text(st.text(src), &relative_params(st), dialect, values)
+}
+
+fn relative_params(st: &Statement) -> Vec<Param> {
+    st.params.iter().map(|p| Param { range: p.range.start - st.range.start..p.range.end - st.range.start, ..p.clone() }).collect()
+}
+
+/// MySQL agent reads: string values travel separately through the prepared protocol.
+/// Keep validated unsigned numeric literals for numeric types and LIMIT.
+pub fn bind_mysql_read(src: &str, st: &Statement, values: &BTreeMap<String, String>) -> Result<(Bound, Vec<String>), BindError> {
+    let mut args = Vec::new();
+    let bound = render(st.text(src), &relative_params(st), Dialect::MySql, values, Some(&mut args))?;
+    Ok((bound, args))
 }
 
 /// [`bind`] for one statement's text with the ranges of its `params` relative to it.
 pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<String, String>) -> Result<Bound, BindError> {
+    render(template, params, dialect, values, None)
+}
+
+fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<String, String>, mut mysql: Option<&mut Vec<String>>) -> Result<Bound, BindError> {
     if params.is_empty() {
         return Ok(Bound { text: template.into(), template: template.into(), map: vec![], secrets: vec![] });
     }
@@ -193,7 +208,13 @@ pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BT
     for p in params {
         let t = p.range.clone();
         text.push_str(&template[from..t.start]);
-        let (lit, words) = literal(&values[&p.name], p.quoted, dialect);
+        let value = &values[&p.name];
+        let (lit, words) = if let Some(args) = &mut mysql && (p.quoted || !number(value)) {
+            args.push(value.clone());
+            ("?".to_string(), &[][..])
+        } else {
+            literal(value, p.quoted, dialect)
+        };
         let at = text.len()..text.len() + lit.len();
         text.push_str(&lit);
         from = t.end;
@@ -233,6 +254,18 @@ mod tests {
 
     fn found(src: &str, d: Dialect) -> Vec<(String, bool)> {
         split(src, d).statements.iter().flat_map(|s| &s.params).map(|p| (p.name.clone(), p.quoted)).collect()
+    }
+
+    #[test]
+    fn mysql_strings_are_positional_data() {
+        let src = "SELECT 1; SELECT :s, :'n', :s LIMIT :n";
+        let st = &split(src, MY).statements[1];
+        let value = "O'Brien; 🐬 \\";
+        let values = BTreeMap::from([("s".into(), value.into()), ("n".into(), "3".into())]);
+        let (bound, args) = bind_mysql_read(src, st, &values).unwrap();
+        assert_eq!(bound.text, "SELECT ?, ?, ? LIMIT 3");
+        assert_eq!(args, [value, "3", value]);
+        assert_eq!(bound.template, st.text(src));
     }
 
     #[test]

@@ -190,7 +190,7 @@ async fn restricted_session_opens_no_other_file() {
     let mut s = Session::open(&c).await.unwrap();
     s.run(&attach, Kind::Other, &Page::default()).await.unwrap();
     s.run("DETACH o", Kind::Other, &Page::default()).await.unwrap();
-    s.restrict_files().await.unwrap();
+    s.restrict_agent().await.unwrap();
     let expr = format!("ATTACH '{}' || '' AS o", other.display());
     let hidden = format!("SELECT 1; {attach}");
     let vacuum = format!("VACUUM INTO '{}'", new.display());
