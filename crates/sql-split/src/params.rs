@@ -145,7 +145,7 @@ impl Bound {
                 if token.eq_ignore_ascii_case("select") { start = Some(i + 1) }
                 continue;
             };
-            if token == "*" { break }
+            if token == "*" && (first == i || tokens[i - 1] == ".") { break }
             if first == i && crate::is(token, &["distinct", "distinctrow", "all"]) {
                 start = Some(i + 1);
                 continue;
@@ -164,7 +164,8 @@ impl Bound {
         let begin = offset(projection.first()?);
         let last = projection.last()?;
         let end = offset(last) + last.len();
-        let (t, b) = self.map.iter().find(|(_, b)| (begin..end).contains(&b.start))?;
+        let (t, b) = self.map.get(self.map.partition_point(|(_, b)| b.start < begin))?;
+        if b.start >= end { return None }
         let original = if b.start == begin && b.end == end {
             self.template[t.clone()].trim_start_matches(':').trim_matches('\'')
         } else {
@@ -191,17 +192,9 @@ impl Bound {
     /// The byte offset in the template that matches offset `at` of `text`; inside a value: its
     /// placeholder.
     pub fn to_template(&self, at: usize) -> usize {
-        let mut shifted = at;
-        for (t, b) in &self.map {
-            if at < b.start {
-                break;
-            }
-            if at < b.end {
-                return t.start;
-            }
-            shifted = at - b.end + t.end;
-        }
-        shifted
+        let n = self.map.partition_point(|(_, b)| b.start <= at);
+        let Some((t, b)) = self.map[..n].last() else { return at };
+        if at < b.end { t.start } else { at - b.end + t.end }
     }
 }
 
@@ -281,6 +274,140 @@ pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BT
     render(template, params, dialect, values, None)
 }
 
+// MySQL checks derived table column names at prepare time. Give a bare
+// parameter its name and leave explicit aliases and other columns alone.
+fn inner_aliases(tokens: &[&str], markers: &[Option<&Param>]) -> BTreeMap<usize, String> {
+    #[derive(Default)]
+    struct List<'a> {
+        first: usize,
+        bare: Vec<(usize, &'a str)>,
+        // MySQL compares column names case-insensitively. Keep a suffix
+        // counter per name to avoid rescanning earlier duplicate aliases.
+        used: BTreeMap<String, usize>,
+    }
+    let mut aliases = BTreeMap::new();
+    let mut lists = Vec::<Option<List>>::new();
+    for (i, &token) in tokens.iter().enumerate() {
+        if token == "(" {
+            lists.push(None);
+            continue;
+        }
+        let Some(list) = lists.last_mut() else { continue };
+        if token.eq_ignore_ascii_case("select") {
+            *list = Some(List { first: i + 1, ..Default::default() });
+        } else if let Some(cols) = list {
+            let first = cols.first;
+            if i == first && crate::is(token, &["distinct", "distinctrow", "all"]) {
+                cols.first += 1;
+            } else if crate::is(token, &[",", ")", "from", "where", "group", "having", "order", "limit", "union", "into"]) {
+                if i == first + 1 && let Some(p) = markers[first] {
+                    cols.bare.push((first, &p.name));
+                } else if i > first {
+                    let name = tokens[i - 1].trim_matches(['`', '\'', '"']);
+                    cols.used.insert(name.to_ascii_lowercase(), 1);
+                }
+                if token == "," {
+                    cols.first = i + 1;
+                } else {
+                    for &(at, name) in &cols.bare {
+                        // Only lexer-validated ASCII parameter names go into SQL.
+                        let key = name.to_ascii_lowercase();
+                        let mut suffix = cols.used.get(&key).copied().unwrap_or(0) + 1;
+                        let mut alias = name.to_owned();
+                        if suffix > 1 {
+                            while cols.used.contains_key(&format!("{key}_{suffix}")) { suffix += 1 }
+                            alias = format!("{name}_{suffix}");
+                            cols.used.insert(alias.to_ascii_lowercase(), 1);
+                        }
+                        cols.used.insert(key, suffix);
+                        aliases.insert(at, alias);
+                    }
+                    *list = None;
+                }
+            }
+        }
+        if token == ")" { lists.pop(); }
+    }
+    aliases
+}
+
+// Preserve grammar that requires a literal, including the server's validation
+// of typed dates and the case sensitivity of SHOW ... LIKE.
+fn mysql_literal_only(template: &str, tokens: &[&str], i: usize) -> bool {
+    if i == 0 { return false }
+    let prev = tokens[i - 1];
+    if crate::is(prev, &["date", "time", "timestamp", "separator"]) { return true }
+    if prev == ">" {
+        let end = prev.as_ptr() as usize - template.as_ptr() as usize + 1;
+        return template[..end].ends_with("->") || template[..end].ends_with("->>");
+    }
+    i + 1 == tokens.len() && tokens[0].eq_ignore_ascii_case("show") && prev.eq_ignore_ascii_case("like")
+        && !tokens[..i].iter().any(|w| w.eq_ignore_ascii_case("where"))
+}
+
+type InsertedWords = &'static [&'static str];
+
+fn mysql_replacements(
+    template: &str, tokens: &[&str], params: &[Param], values: &BTreeMap<String, String>,
+    args: &mut Vec<String>, mut replace: impl FnMut(Range<usize>, &str, InsertedWords),
+) -> Result<(), BindError> {
+    let offset = |s: &str| s.as_ptr() as usize - template.as_ptr() as usize;
+    let mut params = params.iter().peekable();
+    let markers: Vec<_> = tokens.iter().map(|&token| {
+        params.next_if(|p| std::ptr::eq(token, &template[p.range.clone()]))
+    }).collect();
+    if params.next().is_some() { return Err(BindError::Structure) }
+    let aliases = inner_aliases(tokens, &markers);
+    let string = |i: usize| match markers[i] {
+        Some(p) => p.quoted || !number(&values[&p.name]),
+        None => tokens[i].starts_with(['\'', '"']),
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let first = i;
+        i += 1;
+        // In MySQL a string adjacent to another literal is concatenated.
+        // Next to a function it would instead become an alias. Keep all
+        // ordinary string values bound, including quotes and backslashes.
+        if string(first) {
+            while i < tokens.len() && string(i) { i += 1 }
+        }
+        if !markers[first..i].iter().any(Option::is_some) { continue }
+        let literal_only = mysql_literal_only(template, tokens, first);
+        let concat = i > first + 1 && !literal_only;
+        if concat {
+            let at = offset(tokens[first]);
+            replace(at..at, "CONCAT(", &["CONCAT"]);
+        }
+        for j in first..i {
+            if concat && j != first {
+                let at = offset(tokens[j]);
+                replace(at..at, ",", &[]);
+            }
+            let Some(p) = markers[j] else { continue };
+            let value = &values[&p.name];
+            if literal_only || !string(j) {
+                let (sql, words) = literal(value, p.quoted, Dialect::MySql);
+                replace(p.range.clone(), &sql, words);
+            } else {
+                // LEFT preserves a literal's width and coercibility. A bare
+                // marker can become BIGINT or VARBINARY inside IFNULL or CASE.
+                let width = value.chars().count().max(1);
+                args.push(value.clone());
+                replace(p.range.clone(), &format!("LEFT(?, {width})"), &["LEFT"]);
+            }
+            if let Some(alias) = aliases.get(&j) {
+                replace(p.range.end..p.range.end, &format!(" AS `{alias}`"), &["AS"]);
+            }
+        }
+        if concat {
+            let at = offset(tokens[i - 1]) + tokens[i - 1].len();
+            replace(at..at, ")", &[]);
+        }
+    }
+    Ok(())
+}
+
 fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<String, String>, mut mysql: Option<&mut Vec<String>>) -> Result<Bound, BindError> {
     if params.is_empty() {
         return Ok(Bound { text: template.into(), template: template.into(), map: vec![], secrets: vec![], mysql_labels: MysqlLabels::default() });
@@ -295,44 +422,22 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
         return Err(BindError::Missing(missing));
     }
     let (before_file, before, tokens) = crate::lex(template, dialect, true);
-    // SHOW ... LIKE requires a literal. Rewriting it as WHERE changes collation
-    // and case sensitivity. A LIKE in an actual WHERE is still an expression.
-    let show_like = match tokens.as_slice() {
-        [show, body @ .., like, pattern] if show.eq_ignore_ascii_case("show") && like.eq_ignore_ascii_case("like")
-            && !body.iter().any(|w| w.eq_ignore_ascii_case("where")) => Some(*pattern),
-        _ => None,
-    };
-    let mut pairs = tokens.windows(2);
     let (mut text, mut map, mut inserted, mut from) = (String::new(), vec![], vec![], 0);
-    for p in params {
-        let t = p.range.clone();
+    let mut replace = |t: Range<usize>, sql: &str, words: InsertedWords| {
         text.push_str(&template[from..t.start]);
-        let value = &values[&p.name];
-        let (lit, words) = if let Some(args) = &mut mysql && (p.quoted || !number(value)) {
-            // Match the exact parameter token, ignoring comments and quoted text.
-            // Native temporal literals reject invalid input. DATE(?) can return NULL.
-            let token = &template[t.clone()];
-            let temporal = pairs.find(|pair| std::ptr::eq(pair[1], token))
-                .is_some_and(|pair| crate::is(pair[0], &["date", "time", "timestamp"]));
-            if temporal || show_like.is_some_and(|pattern| std::ptr::eq(pattern, token)) {
-                literal(value, true, dialect)
-            } else {
-                // MySQL 8 can infer BIGINT or VARBINARY for a bare marker in
-                // IFNULL or CASE. LEFT gives it string type, a bounded width for
-                // derived tables and the coercibility of a literal. CAST would
-                // compete with the column's collation. Keep the entire string.
-                let width = value.chars().count().max(1);
-                args.push(value.clone());
-                (format!("LEFT(?, {width})"), &["LEFT"][..])
-            }
-        } else {
-            literal(value, p.quoted, dialect)
-        };
-        let at = text.len()..text.len() + lit.len();
-        text.push_str(&lit);
+        let at = text.len()..text.len() + sql.len();
+        text.push_str(sql);
         from = t.end;
         inserted.push((at.clone(), words));
         map.push((t, at));
+    };
+    if let Some(args) = &mut mysql {
+        mysql_replacements(template, &tokens, params, values, args, replace)?;
+    } else {
+        for p in params {
+            let (lit, words) = literal(&values[&p.name], p.quoted, dialect);
+            replace(p.range.clone(), &lit, words);
+        }
     }
     text.push_str(&template[from..]);
 
@@ -349,15 +454,24 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
     }
     // Words are slices of `text`: their offsets come from the pointers.
     let off = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
-    let (mut outside, mut within) = (vec![], vec![vec![]; inserted.len()]);
-    for &(depth, w) in after.iter().flatten() {
-        match inserted.iter().position(|(r, _)| r.contains(&off(w))) {
-            Some(i) => within[i].push(w),
-            None => outside.push((depth, w)),
+    // Both sequences are in source order. Consume each word once, even for
+    // very large IN lists. Outside replacements the depth must also match.
+    let mut original = before.iter().flatten();
+    let mut actual = after.iter().flatten().peekable();
+    for (range, expected) in &inserted {
+        while let Some(word) = actual.next_if(|(_, w)| off(w) < range.start) {
+            if original.next() != Some(word) { return Err(BindError::Structure) }
+        }
+        for &want in *expected {
+            if actual.next_if(|(_, w)| off(w) < range.end).map(|(_, w)| *w) != Some(want) {
+                return Err(BindError::Structure);
+            }
+        }
+        if actual.peek().is_some_and(|(_, w)| off(w) < range.end) {
+            return Err(BindError::Structure);
         }
     }
-    let same = outside == before.concat() && within.iter().zip(&inserted).all(|(found, (_, want))| found.as_slice() == *want);
-    if !same { return Err(BindError::Structure) }
+    if !actual.eq(original) { return Err(BindError::Structure) }
     if mysql.is_some() {
         bound.mysql_labels = bound.select_labels(&rendered);
     }
@@ -416,6 +530,54 @@ mod tests {
         assert_eq!(labels("SHOW TABLES LIKE :token").name(0, "Tables_in_db (two)"), "Tables_in_db");
         assert_eq!(l.name(1, "unrelated"), "unrelated");
         assert_eq!(labels("SELECT *, :x FROM t").name(1, "LEFT(?, 3)"), "LEFT(?, 3)");
+        assert!(!labels("SELECT db.t.*, :x FROM t").string_parameter(1));
+        let arithmetic = labels("SELECT price * qty AS total, :x FROM t");
+        assert_eq!(arithmetic.name(1, "LEFT(?, 3)"), "x");
+        assert!(arithmetic.string_parameter(1));
+    }
+
+    #[test]
+    fn mysql_concatenation_keeps_bindings_and_source_positions() {
+        let sql = "SELECT 'a' /* gap */ :x :'y' 'd' AS v, :x 'tail', :n 'alias', :x AS explicit_name";
+        let values = BTreeMap::from([("x".into(), "O'Brien\\".into()), ("y".into(), "42".into()), ("n".into(), "1".into())]);
+        let (b, args) = bind_mysql_read(sql, &split(sql, MY).statements[0], &values).unwrap();
+        assert_eq!(args, ["O'Brien\\", "42", "O'Brien\\", "O'Brien\\"]);
+        assert!(!b.text.contains("Brien"));
+        assert_eq!(b.text.matches("CONCAT(").count(), 2);
+        assert!(b.text.contains("1 'alias'"));
+        assert_eq!(b.to_template(b.text.find("AS v").unwrap()), sql.find("AS v").unwrap());
+        assert_eq!(b.to_template(b.text.rfind('?').unwrap()), sql.rfind(":x").unwrap());
+        assert_eq!(b.to_template(b.text.len()), sql.len());
+    }
+
+    #[test]
+    fn mysql_inner_names_do_not_change_arguments_or_explicit_aliases() {
+        let sql = "SELECT * FROM (SELECT DISTINCT :x, :'y', UPPER(:x) AS z, :y AS alias_name FROM t WHERE col IN (:x,:y)) r";
+        let values = BTreeMap::from([("x".into(), "foo".into()), ("y".into(), "bar".into())]);
+        let (b, args) = bind_mysql_read(sql, &split(sql, MY).statements[0], &values).unwrap();
+        assert_eq!(args, ["foo","bar","foo","bar","foo","bar"]);
+        assert_eq!(b.text, "SELECT * FROM (SELECT DISTINCT LEFT(?, 3) AS `x`, LEFT(?, 3) AS `y`, UPPER(LEFT(?, 3)) AS z, LEFT(?, 3) AS alias_name FROM t WHERE col IN (LEFT(?, 3),LEFT(?, 3))) r");
+    }
+
+    #[test]
+    fn mysql_literal_slots_match_only_the_operator_and_clause() {
+        let sql = "SELECT doc->:path, doc->> /* path */ :path, GROUP_CONCAT(v SEPARATOR :s), v > :s, JSON_EXTRACT(doc, :path) FROM t";
+        let values = BTreeMap::from([("path".into(), "$.a".into()), ("s".into(), "'".into())]);
+        let (b, args) = bind_mysql_read(sql, &split(sql, MY).statements[0], &values).unwrap();
+        assert_eq!(args, ["'", "$.a"]);
+        assert_eq!(b.text, "SELECT doc->'$.a', doc->> /* path */ '$.a', GROUP_CONCAT(v SEPARATOR ''''), v > LEFT(?, 1), JSON_EXTRACT(doc, LEFT(?, 3)) FROM t");
+    }
+
+    #[test]
+    fn mysql_large_in_list_preserves_order_and_the_last_source_offset() {
+        let sql = format!("SELECT id FROM t WHERE id IN ({}:last) ORDER BY id", ":x,".repeat(32_000));
+        let values = BTreeMap::from([("x".into(), "foo".into()), ("last".into(), "bar".into())]);
+        let (b, args) = bind_mysql_read(&sql, &split(&sql, MY).statements[0], &values).unwrap();
+        assert_eq!(args.len(), 32_001);
+        assert!(args[..32_000].iter().all(|v| v == "foo"));
+        assert_eq!(args[32_000], "bar");
+        assert_eq!(b.to_template(b.text.rfind('?').unwrap()), sql.find(":last").unwrap());
+        assert!(b.text.ends_with(") ORDER BY id"));
     }
 
     #[test]

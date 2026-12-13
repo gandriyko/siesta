@@ -136,11 +136,11 @@ directory the client starts the server in. Register it, for example in Claude Co
 `claude mcp add -s user siesta -- siesta mcp`, then check `claude mcp get siesta` says Connected. In Codex:
 `codex mcp add siesta -- siesta mcp`. The tools appear in a new session.
 
-MCP omits connection details and CLI stderr. Connection failures give a fixed reason such as `connection refused` or `init_sql failed`, including after a failed reconnect. For `other`, ask the user to test the connection in Siesta. Never ask for a password. Check the outcome of a write before retrying after a disconnect.
+MCP omits connection details and CLI stderr. Connection failures give a fixed reason such as `connection refused` or `init_sql failed`, including after a failed reconnect. For `other`, ask the user to test the connection in Siesta. Never ask for a password. Check the outcome of a write before retrying after a disconnect. An Elasticsearch statement timeout during a read or export returns `sql_error` (exit `5`).
 
-SQLite `run_sql` results have `database` set to `null` to keep the file path local. For `schema`, `ddl: true` requires a table and an empty `filter` selects all names. A file that cannot be parsed reports its location in `list_statements`.
+SQLite `run_sql` results have `database` set to `null` to keep the file path local. For `schema`, `ddl: true` requires a table and an empty `filter` selects all names. In a directory, `list_statements` returns an error entry for each oversized file or parse failure and continues listing the other files.
 
-MySQL and MariaDB bind string expressions separately. Typed `DATE`, `TIME` and `TIMESTAMP` literals and `SHOW … LIKE :pattern` use checked SQL literals to keep the server's validation and matching rules. Zero dates stay distinct from SQL NULL. Use explicit `AS` aliases for stable export keys. A simple `SELECT :x, :y` on an agent connection uses `x` and `y` as column names.
+For MySQL and MariaDB use `:name` or `:'name'`. A bare `?` in SQL code rejects the entire selected batch. Siesta binds string expressions separately and preserves adjacent string concatenation. Typed dates and times, `SHOW … LIKE :pattern`, `GROUP_CONCAT(… SEPARATOR :sep)` and MySQL JSON paths after `->` or `->>` use checked literals. Zero dates stay distinct from SQL NULL. Use explicit `AS` aliases for stable export keys. A simple `SELECT :x, :y` on an agent connection uses `x` and `y` as column names.
 
 Use only the listed arguments. Omit `statements` for all statements, never send an empty array. Limits are eight concurrent calls, 1 MiB per request line, 8 MiB per query file and 8 MiB per command's captured output. If a result is too large, check History before retrying a write.
 

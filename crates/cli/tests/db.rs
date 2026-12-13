@@ -334,7 +334,9 @@ fn wrong_driver_fails_fast_with_exit_2() {
     let (code, v) = f.json(&["connections", "test", "c", "--output", "json"]);
     assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
     assert_eq!(code, 2, "{v}");
-    assert!(v.to_string().contains("No response from 127.0.0.1:25432 within 1.5 s"), "{v}");
+    let pg = db_conn::parse_url(&std::env::var("SIESTA_TEST_PG_URL").unwrap()).unwrap();
+    let expected = format!("No response from {}:{} within 1.5 s", pg.host, pg.port.unwrap_or(5432));
+    assert!(v.to_string().contains(&expected), "{v}");
 }
 
 /// SIGINT (sent to this test process, where the CLI runs) cancels the statement on the server

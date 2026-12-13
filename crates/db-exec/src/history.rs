@@ -2,7 +2,7 @@
 //! executed statement — its file, text, connection, database, time, duration, row count or error.
 //! Result data is never stored (it can be large and sensitive).
 
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -77,8 +77,14 @@ pub struct Store {
 // owner-only file and never replace another process's entry.
 fn save_entry(path: &Path, entry: &Entry) -> io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer_pretty(&mut tmp, entry)?;
+    write_entry(&mut tmp, entry)?;
     tmp.persist_noclobber(path).map(|_| ()).map_err(|e| e.error)
+}
+
+fn write_entry(out: impl Write, entry: &Entry) -> io::Result<()> {
+    let mut out = BufWriter::new(out);
+    serde_json::to_writer_pretty(&mut out, entry)?;
+    out.flush()
 }
 
 impl Store {
@@ -183,6 +189,29 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_buffers_large_entries_and_propagates_flush_errors() {
+        #[derive(Default)]
+        struct Sink { bytes: Vec<u8>, writes: usize, fail: bool }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail { Err(io::Error::other("flush failed")) } else { Ok(()) }
+            }
+        }
+        let entry = Entry { sql: "SELECT 'some data';\n".repeat(10_000), ..Default::default() };
+        let mut sink = Sink::default();
+        write_entry(&mut sink, &entry).unwrap();
+        assert_eq!(serde_json::from_slice::<Entry>(&sink.bytes).unwrap(), entry);
+        assert!(sink.writes < 100, "{} writes", sink.writes);
+        sink.fail = true;
+        assert_eq!(write_entry(&mut sink, &entry).unwrap_err().to_string(), "flush failed");
+    }
 
     #[test]
     fn one_history_record_list_prune() {

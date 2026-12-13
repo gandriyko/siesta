@@ -40,6 +40,111 @@ fn query(f: &Fixture, conn: &str, sql: &str, params: &[&str]) -> Value {
     v
 }
 
+fn check_read_and_export(f: &Fixture, sql: &str, params: &[&str], expected: Value) {
+    let result = query(f, "ro", sql, params);
+    let columns = result["columns"].as_array().unwrap();
+    let values = result["rows"][0].as_array().unwrap();
+    assert_eq!(
+        columns.len(),
+        expected.as_object().unwrap().len(),
+        "{result}"
+    );
+    for (column, value) in columns.iter().zip(values) {
+        assert_eq!(
+            Some(value),
+            expected.get(column["name"].as_str().unwrap()),
+            "{result}"
+        );
+    }
+    let mut args = vec!["export", "-c", "ro", "--format", "json", "--sql", sql];
+    for p in params {
+        args.extend(["--param", p]);
+    }
+    let (code, rows) = f.json(&args);
+    assert_eq!(code, 0, "{rows}");
+    assert_eq!(rows, json!([expected]));
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn use_changes_the_database_for_identical_prepared_reads() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let _agent = Agent::new(&f);
+    let read = "SELECT DATABASE() AS db, :x AS v";
+    let sql = format!("{read}; USE information_schema; {read}; USE siesta; {read}");
+    let batch = query(&f, "c", &sql, &["x=foo"]);
+    assert_eq!(batch[0]["rows"], json!([["siesta", "foo"]]));
+    assert_eq!(batch[2]["rows"], json!([["information_schema", "foo"]]));
+    assert_eq!(batch[4]["rows"], batch[0]["rows"]);
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn adjacent_strings_are_concatenated_before_aliasing() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let _agent = Agent::new(&f);
+    let simple = query(&f, "ro", "SELECT :x 'tail'", &["x=foo"]);
+    assert_eq!(simple["rows"], json!([["footail"]]));
+    check_read_and_export(
+        &f,
+        "SELECT :x 'tail' AS a, 'head' /* gap */ :x AS b, :x :'y' AS c, 'a' :x 'z' AS d",
+        &["x=foo", "y=012"],
+        json!({"a":"footail","b":"headfoo","c":"foo012","d":"afooz"}),
+    );
+    check_read_and_export(
+        &f,
+        "SELECT :x '🐬' AS label",
+        &["x=O'Brien\\"],
+        json!({"label":"O'Brien\\🐬"}),
+    );
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn literal_only_separator_and_json_paths() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let _agent = Agent::new(&f);
+    let sql = "SELECT GROUP_CONCAT(v ORDER BY v SEPARATOR /* gap */ :sep) AS names FROM (SELECT 'a' AS v UNION ALL SELECT 'b') t";
+    check_read_and_export(&f, sql, &["sep=|"], json!({"names":"a|b"}));
+    check_read_and_export(&f, sql, &["sep='"], json!({"names":"a'b"}));
+    let version = query(&f, "ro", "SELECT VERSION()", &[]);
+    if !version["rows"][0][0].as_str().unwrap().contains("MariaDB") {
+        let json = "SELECT doc->>:path AS label, JSON_UNQUOTE(doc-> /* gap */ :'path') AS again FROM (SELECT JSON_OBJECT('a','one') AS doc) t";
+        check_read_and_export(
+            &f,
+            json,
+            &["path=$.a"],
+            json!({"label":"one","again":"one"}),
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn derived_parameters_and_arithmetic_have_stable_names() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let _agent = Agent::new(&f);
+    check_read_and_export(
+        &f,
+        "SELECT * FROM (SELECT :x, :'y', :token AS label) AS r",
+        &["x=foo", "y=bar", "token=abc"],
+        json!({"x":"foo","y":"bar","label":"abc"}),
+    );
+    check_read_and_export(
+        &f,
+        "SELECT * FROM (SELECT :x, :X, :x, 'named' AS x, 'taken' AS `x_2`) AS r",
+        &["x=foo", "X=bar"],
+        json!({"x_3":"foo","X_4":"bar","x_5":"foo","x":"named","x_2":"taken"}),
+    );
+    let sql = "SELECT price * qty AS total, :x FROM (SELECT 2 AS price, 3 AS qty) t";
+    check_read_and_export(&f, sql, &["x=abc"], json!({"total":6,"x":"abc"}));
+    let (code, csv) = f.go(&[
+        "export", "-c", "ro", "--format", "csv", "--sql", sql, "--param", "x=longer",
+    ]);
+    assert_eq!(code, 0, "{csv}");
+    assert_eq!(csv.lines().collect::<Vec<_>>(), ["total,x", "6,longer"]);
+}
+
 #[test]
 #[ignore = "needs docker: scripts/test-db.sh"]
 fn strings_keep_their_type_in_expressions_and_exports() {

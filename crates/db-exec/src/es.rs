@@ -260,7 +260,7 @@ impl Es {
         let result = tokio::select! {
             r = self.export_pages(&r, kind, page, w, progress, &mut close) => r,
             _ = self.abort.notified() => Err(DbError::msg("Cancelled (the request was dropped; Elasticsearch may still finish it)").into()),
-            _ = timeout => Err(DbError::msg("Not finished within the statement timeout").into()),
+            _ = timeout => Err(statement_timeout().into()),
         };
         if let Some((method, path, body)) = close {
             // Best effort: the server drops it by itself after a while.
@@ -498,9 +498,19 @@ fn cat_as_json(path: &str) -> String {
     format!("{path}{}format=json", if path.contains('?') { "&" } else { "?" })
 }
 
+fn statement_timeout() -> DbError {
+    DbError::msg("No answer within the statement timeout (run.statement_timeout_ms)")
+}
+
 fn request_error(e: reqwest::Error) -> DbError {
     if e.is_timeout() {
-        return DbError { connect_reason: Some(ConnectReason::Timeout), ..DbError::msg("No answer within the statement timeout (run.statement_timeout_ms)") };
+        // reqwest's deadline also covers reading the response body. A slow
+        // query gets the same error as the whole-export timer, without a retry.
+        return if e.is_connect() {
+            DbError { connect_reason: Some(ConnectReason::Timeout), ..DbError::msg("Connection timed out") }
+        } else {
+            statement_timeout()
+        };
     }
     let message = chain(&e);
     DbError { connect_reason: Some(ConnectReason::network(&message)), message, connection_lost: e.is_connect(), ..Default::default() }

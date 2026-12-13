@@ -22,9 +22,11 @@ Each tool runs a CLI command. MCP omits connection details, invalid configuratio
 
 For a connection failure, MCP reports the connection name and one fixed reason. Possible reasons are `timeout`, `connection refused`, `host not found`, `authentication failed`, `TLS error`, `unknown database`, `init_sql failed` and `other`. Only `other` includes a suggestion to check the connection in Siesta. This also applies if a query loses its connection and Siesta cannot reconnect. Check the outcome of a write before retrying. The app and local CLI keep the full diagnostic.
 
+If Elasticsearch accepts a request but takes too long to answer, reads and exports return `sql_error` (exit `5`). A connection timeout returns a connection error (exit `2`).
+
 For SQLite, `run_sql` returns `null` in the `database` field on success and on error. The local CLI and History retain the database path.
 
-Use only the arguments in the tool schema. Omit `statements` to run a whole file. A malformed or empty selection is rejected. The server accepts up to eight simultaneous tool calls and 1 MiB per request line. Each query file and each command's captured output are limited to 8 MiB. An output error can occur after execution. Check History before retrying a write. Downloaded exports have a separate 1 GiB limit.
+Use only the arguments in the tool schema. Omit `statements` to run a whole file. A malformed or empty selection is rejected. The server accepts up to eight simultaneous tool calls and 1 MiB per request line. Each query file and each command's captured output are limited to 8 MiB. When listing a directory, `list_statements` reports an oversized file as an `agent_refused` entry and continues with the other files. An output error can occur after execution. Check History before retrying a write. Downloaded exports have a separate 1 GiB limit.
 
 Install the binary first:
 
@@ -87,9 +89,11 @@ Use a dedicated account with `SELECT` on the required objects only. Check inheri
 
 On `read_only` and `protected` connections the agent cannot issue session or transaction commands. Each read runs as one prepared statement in its own read-only transaction, which Siesta rolls back. A batch of reads still works. A statement the server cannot prepare fails without a retry as a script. MySQL MCP exports also use this mode on ordinary connections.
 
-Siesta binds string expressions separately and gives them a string type even inside `IFNULL`, `CASE` and `COALESCE`. MySQL requires literal syntax for `DATE :'day'`, `TIME :'time'`, `TIMESTAMP :'ts'` and `SHOW … LIKE :pattern`. In these positions Siesta uses its SQL literal encoder and checks the resulting statement again. This preserves the server's date validation and pattern matching. A zero date is shown as `0000-00-00` and stays distinct from SQL NULL.
+Use `:name` or `:'name'` for parameters. A bare `?` outside quotes and comments rejects the selected batch before execution. On ordinary connections, reads after `USE` resolve tables in the newly selected database.
 
-Give report columns explicit names with `AS` to keep the same CSV headers and JSON keys across drivers. For simple MySQL agent reads, `SELECT :x, :y` uses `x` and `y` as column names. Unaliased expressions can use the original template, such as `UPPER(:x)`. When a wildcard makes the position ambiguous, Siesta keeps the server's label.
+Siesta binds string expressions separately and gives them a string type even inside `IFNULL`, `CASE` and `COALESCE`. Adjacent string literals and parameters concatenate, so `SELECT :x 'tail'` with `x=foo` returns `footail`. Siesta uses checked SQL literals for typed dates and times, `SHOW … LIKE :pattern`, `GROUP_CONCAT(… SEPARATOR :sep)` and MySQL JSON paths after `->` or `->>`. A zero date is shown as `0000-00-00` and stays distinct from SQL NULL.
+
+Give report columns explicit names with `AS` to keep the same CSV headers and JSON keys across drivers. For simple MySQL agent reads, `SELECT :x, :y` uses `x` and `y` as column names. In a derived table, Siesta adds aliases for bare parameters and adds numeric suffixes for duplicate names. Unaliased expressions can use the original template, such as `UPPER(:x)`. When a wildcard makes the position ambiguous, Siesta keeps the server's label.
 
 On MySQL 5.7 and 8.4 the server refuses to prepare `SHOW WARNINGS` and `SHOW ERRORS`. Use the manual SQL editor for these diagnostics.
 

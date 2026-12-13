@@ -374,8 +374,16 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
     }
     let env = Env::load();
     let mut rows = vec![];
+    let listing = run::agent_on_mcp() && path.is_dir();
     'files: for f in sql_files(path) {
-        let src = read_query(&f)?;
+        let src = match read_query(&f) {
+            Ok(src) => src,
+            Err(error) if listing && error.code == "agent_refused" => {
+                rows.push(error.json());
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         // `.es` / `.mongodb.js` keep their own; a `.sql` file's dialect comes from its `-- @connection`, else Postgres.
         let dialect = match siesta_workspace::file_dialect(&f) {
             d if !d.is_sql() => d,
@@ -387,7 +395,7 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
             if run::agent_on_mcp() {
                 let error = CliError::new("parse_error", "Cannot list statements. Check the syntax at this line.", 3)
                     .at(&f, Some(line_of(&src, d.range.start)));
-                if path.is_dir() {
+                if listing {
                     rows.push(error.json());
                     continue 'files;
                 }

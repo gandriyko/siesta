@@ -390,7 +390,7 @@ fn tools() -> Value {
         tool("connections", "Configured connections: name, driver, read_only, protected, statement_timeout_ms (null uses settings, 0 disables the timeout).", json!({}), &[], true),
         tool("test_connection", "Open a connection and report the server version.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
-        tool("list_statements", "List statements with file, line, name, first line and kind for a .sql / .es / .mongodb.js file or directory. A directory listing includes an error entry for each file that fails to parse.",
+        tool("list_statements", "List statements with file, line, name, first line and kind for a .sql / .es / .mongodb.js file or directory. A directory listing includes an error entry for each refused or malformed file.",
             json!({"path": s("File or directory (default: current directory)")}), &[], true),
         tool("schema", "Structure of a connection. Without `table`: only the names of tables and views (Elasticsearch: indices; MongoDB: collections); narrow them with `filter`. \
             With `table`: its columns, indexes and foreign keys (Elasticsearch: mapping fields; MongoDB: fields seen in sample documents). `detail` gives columns of every listed table at once (use with `filter`). \

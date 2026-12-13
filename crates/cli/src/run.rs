@@ -658,7 +658,11 @@ fn jobs(src: &str, file: &SqlFile, picked: &[usize], dialect: Dialect, o: &ExecO
     statements
         .into_iter()
         .map(|st| {
-            let (bound, mysql_args) = if agent() && dialect == Dialect::MySql && st.kind != Kind::Other {
+            let mysql_agent = agent() && dialect == Dialect::MySql;
+            if mysql_agent && sql_split::mysql_marker_count(st.text(src)) != 0 {
+                return Err(at(CliError::new("param_rejected", "Unbound MySQL marker '?'. Use a :name parameter.", 3), st.line));
+            }
+            let (bound, mysql_args) = if mysql_agent && st.kind != Kind::Other {
                 sql_split::bind_mysql_read(src, st, &values)
             } else {
                 sql_split::bind(src, st, dialect, &values).map(|b| (b, Vec::new()))

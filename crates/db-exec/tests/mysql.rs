@@ -306,6 +306,23 @@ async fn read_only_human_session_commands_use_text_protocol() {
 
 #[tokio::test]
 #[ignore = "needs docker: scripts/test-db.sh"]
+async fn agent_prepared_reads_follow_use_even_with_identical_table_names() {
+    let mut s = open_my().await;
+    for (database, value) in [("siesta", "first"), ("siesta_b", "second")] {
+        run(&mut s, &format!("CREATE TEMPORARY TABLE {database}.db_switch (k VARCHAR(10), v VARCHAR(10))")).await;
+        run(&mut s, &format!("INSERT INTO {database}.db_switch VALUES ('foo', '{value}')")).await;
+    }
+    s.restrict_agent().await.unwrap();
+    let sql = "SELECT v FROM db_switch WHERE k = ?";
+    for (database, value) in [("siesta", "first"), ("siesta_b", "second"), ("siesta", "first")] {
+        run(&mut s, &format!("USE {database}")).await;
+        let outcome = s.run_with_args(sql, Kind::Query, &Page::default(), &["foo".into()]).await.unwrap();
+        assert_eq!(texts(&outcome), [value]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
 async fn read_only_agent_prepares_one_read_at_a_time() {
     let mut c = connection(MY);
     c.read_only = true;
@@ -318,6 +335,10 @@ async fn read_only_agent_prepares_one_read_at_a_time() {
     assert_eq!(ints(&run(&mut s, "SELECT 3").await), [3]);
     let o = s.run_with_args("SELECT ? AS label", Kind::Query, &Page::default(), &["O'Brien; 🐬".into()]).await.unwrap();
     assert_eq!(texts(&o), ["O'Brien; 🐬"]);
+    let err = s.run("SELECT ?", Kind::Query, &Page::default()).await.unwrap_err();
+    assert!(err.message.contains("parameter count"));
+    let next = tokio::time::timeout(Duration::from_secs(5), run(&mut s, "SELECT 4")).await.unwrap();
+    assert_eq!(ints(&next), [4]);
 }
 
 #[tokio::test]

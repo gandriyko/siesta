@@ -123,6 +123,47 @@ fn params_are_put_in_before_every_check() {
 }
 
 #[test]
+fn mysql_agent_rejects_a_positional_marker_before_connecting() {
+    let e = Env::new(&[
+        ("ro", r#"{"driver":"mysql","host":"127.0.0.1","port":1,"read_only":true}"#),
+        ("prod", r#"{"driver":"mysql","host":"127.0.0.1","port":1,"protected":true}"#),
+    ]);
+    std::fs::write(e.dir.path().join("config/settings.json"), r#"{"run":{"stop_on_error":false}}"#).unwrap();
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let results = [
+        e.go(&["exec", "-c", "ro", "--output", "json", "SELECT ?; SELECT 1"]),
+        e.go(&["exec", "-c", "prod", "--output", "json", "--param=x=foo", "SELECT 1; SELECT :x, ?"]),
+        e.go(&["export", "-c", "ro", "--sql", "SELECT ?"]),
+    ];
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    for (code, v, text) in results {
+        assert_eq!(code, 3, "{text}");
+        assert_eq!(v["error"]["code"], "param_rejected");
+        assert!(v["error"]["message"].as_str().unwrap().contains(":name"));
+    }
+}
+
+#[test]
+fn mcp_list_keeps_other_files_when_a_query_exceeds_the_limit() {
+    let e = Env::new(&[]);
+    let path = e.dir.path();
+    std::fs::write(path.join("a.sql"), "SELECT 1").unwrap();
+    let big = path.join("b.sql");
+    std::fs::File::create(&big).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    std::fs::write(path.join("c.sql"), "SELECT 3").unwrap();
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let (code, rows, text) = e.go(&["list", path.to_str().unwrap(), "--output", "json"]);
+    let (direct, err, _) = e.go(&["list", big.to_str().unwrap(), "--output", "json"]);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!(direct, 4);
+    assert_eq!(err["error"]["code"], "agent_refused");
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(rows[0]["statement"], "SELECT 1");
+    assert_eq!(rows[1], err);
+    assert_eq!(rows[2]["statement"], "SELECT 3");
+}
+
+#[test]
 fn mcp_list_reports_the_parse_location_without_file_contents() {
     let e = Env::new(&[]);
     let file = e.dir.path().join("broken.sql");
@@ -241,16 +282,20 @@ fn mcp_sqlite_results_do_not_include_the_database_path() {
     assert_eq!(exec("SELECT 1").1["database"], db.to_str().unwrap());
 }
 
-/// A local HTTP service that answers the connection check and then goes offline,
-/// either before accepting the query or halfway through its response.
-fn interrupted_request(during_response: bool) -> (u8, Value, String) {
+enum HttpFailure { Offline, Truncated, Slow }
+
+/// A local HTTP service that answers the connection check, then fails or stalls a query.
+fn interrupted_request(failure: HttpFailure, export: bool) -> (u8, Value, String) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
     let port = server.local_addr().unwrap().port();
-    let cfg = serde_json::json!({"driver":"elasticsearch","host":"127.0.0.1","port":port,"ssl":{"mode":"disable"}});
+    let mut cfg = serde_json::json!({"driver":"elasticsearch","host":"127.0.0.1","port":port,"ssl":{"mode":"disable"}});
+    if matches!(failure, HttpFailure::Slow) {
+        cfg["statement_timeout_ms"] = Value::from(150);
+    }
     let e = Env::new(&[("search", &cfg.to_string())]);
     unsafe { std::env::set_var("SIESTA_MCP", "1") };
     let stub = std::thread::spawn(move || {
@@ -272,16 +317,27 @@ fn interrupted_request(during_response: bool) -> (u8, Value, String) {
         };
         let mut check = accept();
         let ok = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
-        if during_response {
-            check.write_all(ok).unwrap();
-            drop(check);
-            accept().write_all(&ok[..ok.len() - 1]).unwrap();
-        } else {
-            drop(server);
-            check.write_all(ok).unwrap();
+        match failure {
+            HttpFailure::Offline => {
+                drop(server);
+                check.write_all(ok).unwrap();
+            }
+            HttpFailure::Truncated | HttpFailure::Slow => {
+                check.write_all(ok).unwrap();
+                drop(check);
+                let mut query = accept();
+                query.write_all(&ok[..ok.len() - 1]).unwrap();
+                if matches!(failure, HttpFailure::Slow) {
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+            }
         }
     });
-    let result = e.go(&["exec", "-c", "search", "--output", "json", "GET /"]);
+    let result = if export {
+        e.go(&["export", "-c", "search", "--format", "json", "--sql", "GET /"])
+    } else {
+        e.go(&["exec", "-c", "search", "--output", "json", "GET /"])
+    };
     unsafe { std::env::remove_var("SIESTA_MCP") };
     stub.join().unwrap();
     assert!(!result.2.contains("127.0.0.1") && !result.2.contains(&port.to_string()), "{}", result.2);
@@ -293,16 +349,25 @@ fn interrupted_request(during_response: bool) -> (u8, Value, String) {
 
 #[test]
 fn mcp_reconnect_errors_hide_driver_diagnostics() {
-    let (code, v, text) = interrupted_request(false);
+    let (code, v, text) = interrupted_request(HttpFailure::Offline, false);
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("connection_lost")), "{text}");
     assert_eq!(v["error"]["message"], "connection refused");
 }
 
 #[test]
 fn mcp_truncated_response_hides_driver_diagnostics() {
-    let (code, v, text) = interrupted_request(true);
+    let (code, v, text) = interrupted_request(HttpFailure::Truncated, false);
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("connection_lost")), "{text}");
     assert_eq!(v["error"]["message"], "other (check the connection in Siesta)");
+}
+
+#[test]
+fn mcp_elasticsearch_statement_deadlines_are_query_errors() {
+    for export in [false, true] {
+        let (code, v, text) = interrupted_request(HttpFailure::Slow, export);
+        assert_eq!((code, v["error"]["code"].as_str()), (5, Some("sql_error")), "{text}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("statement timeout"), "{text}");
+    }
 }
 
 #[test]

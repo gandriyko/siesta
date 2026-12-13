@@ -24,7 +24,7 @@ scripts/test-db.sh --down       # stop the containers
 
 `scripts/test-db.sh` also starts an sshd for the tunnel tests. `SIESTA_SSH_CONFIG=<file>` makes Siesta run `ssh -F <file>`, so tests use their own SSH config instead of `~/.ssh/config`.
 
-For the agent parameter and export checks alone, run this against a disposable database. The suite creates test tables. It compares results with native SQL on the same server and checks values, errors and file contents independently.
+For the agent parameter and export checks alone, run this against a disposable database. The suite creates test tables. It compares results with native SQL on the same server and checks values, errors and file contents independently. It also switches databases with `USE`, repeats a prepared read and checks string concatenation, literal-only positions and column names in queries and exports. The JSON arrow operator checks run on MySQL.
 
 ```sh
 docker compose up -d --wait mysql84

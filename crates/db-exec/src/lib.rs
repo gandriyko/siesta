@@ -795,6 +795,12 @@ impl Session {
     /// the next statement's guard undoes whatever that transaction set.
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
         if !self.spec.read_only {
+            // A mutable agent session can switch databases with USE. MySQL
+            // remembers the database at prepare time, while sqlx keys both
+            // execution and column metadata only by SQL. Isolate each job.
+            if self.agent && let Conn::My(c) = &mut self.conn {
+                c.clear_cached_statements().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
+            }
             return Ok(());
         }
         let file = sql_split::split(sql, self.dialect());
@@ -980,11 +986,23 @@ impl Session {
         self.run_with_args(sql, kind, page, &[]).await
     }
 
-    /// As [`Session::run`], with positional values for a MySQL read.
-    pub async fn run_with_args(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String]) -> Result<Outcome, DbError> {
+    // Reject mismatches before sqlx starts waiting for an EXECUTE response.
+    // Direct Session callers can supply markers, unlike the CLI template.
+    fn check_args(&self, sql: &str, kind: Kind, args: &[String]) -> Result<(), DbError> {
         if !args.is_empty() && (self.dialect() != Dialect::MySql || kind == Kind::Other) {
             return Err(DbError::msg("Positional arguments require a MySQL read"));
         }
+        if self.dialect() == Dialect::MySql && (!args.is_empty() || (self.agent && self.spec.read_only))
+            && sql_split::mysql_marker_count(sql) != args.len()
+        {
+            return Err(DbError::msg("MySQL parameter count does not match the supplied values"));
+        }
+        Ok(())
+    }
+
+    /// As [`Session::run`], with positional values for a MySQL read.
+    pub async fn run_with_args(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String]) -> Result<Outcome, DbError> {
+        self.check_args(sql, kind, args)?;
         if self.lock_timeout {
             timeout_change_check(sql, self.dialect())?;
         }
@@ -1111,9 +1129,7 @@ impl Session {
 
     /// As [`Session::export`], with positional values for a MySQL read.
     pub async fn export_with_args<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
-        if !args.is_empty() && self.dialect() != Dialect::MySql {
-            return Err(DbError::msg("Positional arguments require a MySQL read").into());
-        }
+        self.check_args(sql, kind, args)?;
         if kind == Kind::Other {
             return Err(DbError::msg("Only reads can be exported: this statement would run again").into());
         }

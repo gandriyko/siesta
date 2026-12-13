@@ -208,6 +208,13 @@ pub fn split(src: &str, dialect: Dialect) -> SqlFile {
 
 type Words<'a> = Vec<(u32, &'a str)>;
 
+/// Positional markers in SQL code. Quoted strings, identifiers and comments
+/// may contain question marks without consuming an argument.
+pub fn mysql_marker_count(sql: &str) -> usize {
+    if !sql.contains('?') { return 0 }
+    lex(sql, Dialect::MySql, true).2.iter().filter(|&&token| token == "?").count()
+}
+
 /// `split`, plus (with `keep`) the unquoted words with their parenthesis depth of every statement.
 fn split_words(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'_>>) {
     let (file, words, _) = lex(src, dialect, keep);
@@ -1056,6 +1063,13 @@ mod tests {
 
     fn texts(src: &str, d: Dialect) -> Vec<&str> {
         split(src, d).statements.iter().map(|s| s.text(src)).collect()
+    }
+
+    #[test]
+    fn mysql_positional_markers_are_code_tokens() {
+        assert_eq!(mysql_marker_count("SELECT ?, '?', `?`, \"?\", 'O''?Brien', :name, ? /* ? */ -- ?\n# ?"), 2);
+        assert_eq!(mysql_marker_count("SELECT 'what?', 1 AS `?` /* why? */"), 0);
+        assert_eq!(mysql_marker_count("SELECT 1, :p"), 0);
     }
 
     #[test]
