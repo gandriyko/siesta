@@ -18,11 +18,19 @@
 
 ```sh
 cargo test --workspace          # unit and GUI tests, SQLite integration tests (a temp file, no Docker)
-scripts/test-db.sh              # integration tests on Postgres, MariaDB, MySQL 5.7, Elasticsearch and MongoDB in Docker
+scripts/test-db.sh              # integration tests on Postgres, MariaDB, MySQL 5.7 and 8.4, Elasticsearch and MongoDB in Docker
 scripts/test-db.sh --down       # stop the containers
 ```
 
 `scripts/test-db.sh` also starts an sshd for the tunnel tests. `SIESTA_SSH_CONFIG=<file>` makes Siesta run `ssh -F <file>`, so tests use their own SSH config instead of `~/.ssh/config`.
+
+For the agent parameter and export checks alone, run this against a disposable database. The suite creates test tables. It compares results with native SQL on the same server and checks values, errors and file contents independently.
+
+```sh
+docker compose up -d --wait mysql84
+SIESTA_TEST_MYSQL_URL='mysql://siesta:siesta@127.0.0.1:23384/siesta?ssl-mode=REQUIRED' \
+  cargo test -p siesta-cli --test db -- --ignored mysql_compat:: --test-threads=1
+```
 
 ## Build
 

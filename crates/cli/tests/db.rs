@@ -2,6 +2,9 @@
 
 use serde_json::{Value, json};
 
+#[path = "db/mysql_compat.rs"]
+mod mysql_compat;
+
 /// Tests share the process environment (`SIESTA_CONFIG_DIR`, `SIESTA_DATA_DIR`), so a fixture holds this for its lifetime.
 static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

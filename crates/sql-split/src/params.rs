@@ -2,12 +2,12 @@
 //! and their substitution as SQL literals.
 //!
 //! Normally values become literals that don't depend on session settings. MySQL agent reads
-//! bind strings separately. The result is split again to prove a value added no code.
+//! bind string expressions separately. The result is split again to prove a value added no code.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::{Dialect, Severity, Statement, split_words};
+use crate::{Dialect, Severity, Statement};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
@@ -83,9 +83,100 @@ pub struct Bound {
     map: Vec<(Range<usize>, Range<usize>)>,
     /// The values of secret-named parameters.
     secrets: Vec<String>,
+    /// Output only. Never interpolate display labels into SQL.
+    pub mysql_labels: MysqlLabels,
+}
+
+/// MySQL names an unaliased expression after the text sent to the server.
+/// A prepared marker loses the original parameter name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MysqlLabels {
+    columns: Vec<Option<MysqlLabel>>,
+    hide_pattern: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MysqlLabel {
+    expression: String,
+    original: String,
+    string_parameter: bool,
+}
+
+impl MysqlLabels {
+    /// Require both ordinal and exact server expression. Leave explicit aliases alone.
+    pub fn name<'a>(&'a self, i: usize, server: &'a str) -> &'a str {
+        if self.hide_pattern && i == 0 {
+            return server.split_once(" (").map_or(server, |(name, _)| name);
+        }
+        match self.columns.get(i) {
+            Some(Some(label)) if label.expression == server => &label.original,
+            _ => server,
+        }
+    }
+
+    /// True only for a projected string parameter on its own, with an optional alias.
+    pub fn string_parameter(&self, i: usize) -> bool {
+        matches!(self.columns.get(i), Some(Some(label)) if label.string_parameter)
+    }
 }
 
 impl Bound {
+    // Translate the outer SELECT list back to template ranges. Stop at a wildcard
+    // because it can expand to an unknown number of result columns.
+    fn select_labels(&self, tokens: &[&str]) -> MysqlLabels {
+        let mut labels = MysqlLabels::default();
+        if tokens.first().is_some_and(|w| w.eq_ignore_ascii_case("show")) {
+            // SHOW TABLES LIKE names its result after the pattern.
+            labels.hide_pattern = !self.secrets.is_empty();
+            return labels;
+        }
+        let union = tokens.iter().any(|t| crate::is(t, &["union", "intersect", "except"]));
+        let mut depth = 0u32;
+        let mut start = None;
+        // The final comma closes the last expression of a SELECT without FROM.
+        for (i, &token) in tokens.iter().chain([&","]).enumerate() {
+            match token {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth != 0 { continue }
+            let Some(first) = start else {
+                if token.eq_ignore_ascii_case("select") { start = Some(i + 1) }
+                continue;
+            };
+            if token == "*" { break }
+            if first == i && crate::is(token, &["distinct", "distinctrow", "all"]) {
+                start = Some(i + 1);
+                continue;
+            }
+            if crate::is(token, &[",", "from", "where", "group", "having", "order", "limit", "union", "into"]) {
+                labels.columns.push(self.projection_label(&tokens[first..i], union));
+                if token != "," { break }
+                start = Some(i + 1);
+            }
+        }
+        labels
+    }
+
+    fn projection_label(&self, projection: &[&str], union: bool) -> Option<MysqlLabel> {
+        let offset = |token: &str| token.as_ptr() as usize - self.text.as_ptr() as usize;
+        let begin = offset(projection.first()?);
+        let last = projection.last()?;
+        let end = offset(last) + last.len();
+        let (t, b) = self.map.iter().find(|(_, b)| (begin..end).contains(&b.start))?;
+        let original = if b.start == begin && b.end == end {
+            self.template[t.clone()].trim_start_matches(':').trim_matches('\'')
+        } else {
+            &self.template[self.to_template(begin)..self.to_template(end)]
+        };
+        let tail = &projection[projection.partition_point(|w| offset(w) < b.end)..];
+        let only_alias = tail.len() <= 1 || (tail.len() == 2 && tail[0].eq_ignore_ascii_case("as"));
+        // A set operation can derive its result type from another SELECT.
+        let string_parameter = !union && only_alias && b.start == begin && self.text[b.clone()].starts_with("LEFT(");
+        Some(MysqlLabel { expression: self.text[begin..end].to_owned(), original: original.to_owned(), string_parameter })
+    }
+
     /// `text` (a server error that may quote a value) with the secret values as `••••`.
     pub fn scrub(&self, text: &str) -> String {
         self.secrets.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), "••••"))
@@ -177,8 +268,8 @@ fn relative_params(st: &Statement) -> Vec<Param> {
     st.params.iter().map(|p| Param { range: p.range.start - st.range.start..p.range.end - st.range.start, ..p.clone() }).collect()
 }
 
-/// MySQL agent reads: string values travel separately through the prepared protocol.
-/// Keep validated unsigned numeric literals for numeric types and LIMIT.
+/// MySQL agent reads bind string expressions. Keep validated unsigned numeric
+/// literals for numeric types and LIMIT, and native syntax in literal-only positions.
 pub fn bind_mysql_read(src: &str, st: &Statement, values: &BTreeMap<String, String>) -> Result<(Bound, Vec<String>), BindError> {
     let mut args = Vec::new();
     let bound = render(st.text(src), &relative_params(st), Dialect::MySql, values, Some(&mut args))?;
@@ -192,7 +283,7 @@ pub fn bind_text(template: &str, params: &[Param], dialect: Dialect, values: &BT
 
 fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<String, String>, mut mysql: Option<&mut Vec<String>>) -> Result<Bound, BindError> {
     if params.is_empty() {
-        return Ok(Bound { text: template.into(), template: template.into(), map: vec![], secrets: vec![] });
+        return Ok(Bound { text: template.into(), template: template.into(), map: vec![], secrets: vec![], mysql_labels: MysqlLabels::default() });
     }
     let mut missing: Vec<String> = vec![];
     for p in params {
@@ -204,6 +295,13 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
         return Err(BindError::Missing(missing));
     }
     let (before_file, before, tokens) = crate::lex(template, dialect, true);
+    // SHOW ... LIKE requires a literal. Rewriting it as WHERE changes collation
+    // and case sensitivity. A LIKE in an actual WHERE is still an expression.
+    let show_like = match tokens.as_slice() {
+        [show, body @ .., like, pattern] if show.eq_ignore_ascii_case("show") && like.eq_ignore_ascii_case("like")
+            && !body.iter().any(|w| w.eq_ignore_ascii_case("where")) => Some(*pattern),
+        _ => None,
+    };
     let mut pairs = tokens.windows(2);
     let (mut text, mut map, mut inserted, mut from) = (String::new(), vec![], vec![], 0);
     for p in params {
@@ -211,12 +309,22 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
         text.push_str(&template[from..t.start]);
         let value = &values[&p.name];
         let (lit, words) = if let Some(args) = &mut mysql && (p.quoted || !number(value)) {
-            args.push(value.clone());
-            // DATE '...' requires a literal. DATE(?) accepts the same bound date string.
-            // Match the exact token in the template, ignoring comments and quoted text.
-            let date = pairs.find(|pair| std::ptr::eq(pair[1], &template[t.clone()]))
-                .is_some_and(|pair| pair[0].eq_ignore_ascii_case("date"));
-            (if date { "(?)" } else { "?" }.to_string(), &[][..])
+            // Match the exact parameter token, ignoring comments and quoted text.
+            // Native temporal literals reject invalid input. DATE(?) can return NULL.
+            let token = &template[t.clone()];
+            let temporal = pairs.find(|pair| std::ptr::eq(pair[1], token))
+                .is_some_and(|pair| crate::is(pair[0], &["date", "time", "timestamp"]));
+            if temporal || show_like.is_some_and(|pattern| std::ptr::eq(pattern, token)) {
+                literal(value, true, dialect)
+            } else {
+                // MySQL 8 can infer BIGINT or VARBINARY for a bare marker in
+                // IFNULL or CASE. LEFT gives it string type, a bounded width for
+                // derived tables and the coercibility of a literal. CAST would
+                // compete with the column's collation. Keep the entire string.
+                let width = value.chars().count().max(1);
+                args.push(value.clone());
+                (format!("LEFT(?, {width})"), &["LEFT"][..])
+            }
         } else {
             literal(value, p.quoted, dialect)
         };
@@ -228,7 +336,12 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
     }
     text.push_str(&template[from..]);
 
-    let (file, after) = split_words(&text, dialect, true);
+    let mut secrets: Vec<String> = params.iter().filter(|p| is_secret_param(&p.name)).filter_map(|p| values.get(&p.name)).filter(|v| !v.is_empty()).cloned().collect();
+    // Longest first: one secret may be part of another.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut bound = Bound { template: template.into(), text, map, secrets, mysql_labels: MysqlLabels::default() };
+    let text = &bound.text;
+    let (file, after, rendered) = crate::lex(text, dialect, true);
     let [st_after] = file.statements.as_slice() else { return Err(BindError::Structure) };
     let errors = file.diagnostics.iter().any(|d| d.severity == Severity::Error);
     if errors || st_after.range != (0..text.len()) || !st_after.params.is_empty() || Some(st_after.kind) != before_file.statements.first().map(|s| s.kind) {
@@ -244,10 +357,11 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
         }
     }
     let same = outside == before.concat() && within.iter().zip(&inserted).all(|(found, (_, want))| found.as_slice() == *want);
-    let mut secrets: Vec<String> = params.iter().filter(|p| is_secret_param(&p.name)).filter_map(|p| values.get(&p.name)).filter(|v| !v.is_empty()).cloned().collect();
-    // Longest first: one secret may be part of another.
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    if same { Ok(Bound { template: template.into(), text, map, secrets }) } else { Err(BindError::Structure) }
+    if !same { return Err(BindError::Structure) }
+    if mysql.is_some() {
+        bound.mysql_labels = bound.select_labels(&rendered);
+    }
+    Ok(bound)
 }
 
 #[cfg(test)]
@@ -261,14 +375,14 @@ mod tests {
     }
 
     #[test]
-    fn mysql_date_literals_use_the_bound_date_function() {
+    fn mysql_temporal_literals_keep_server_validation() {
         let src = "SELECT :x, DATE /* day */ :'x', date :x, DATE(:x), 'DATE', /* DATE */ :x";
         let file = split(src, MY);
         let values = BTreeMap::from([("x".into(), "2026-12-13".into())]);
         let (bound, args) = bind_mysql_read(src, &file.statements[0], &values).unwrap();
-        assert_eq!(bound.text, "SELECT ?, DATE /* day */ (?), date (?), DATE(?), 'DATE', /* DATE */ ?");
-        assert_eq!(args, ["2026-12-13"; 5]);
-        assert_eq!(bound.to_template(bound.text.find("(?)").unwrap() + 1), src.find(":'x'").unwrap());
+        assert_eq!(bound.text, "SELECT LEFT(?, 10), DATE /* day */ '2026-12-13', date '2026-12-13', DATE(LEFT(?, 10)), 'DATE', /* DATE */ LEFT(?, 10)");
+        assert_eq!(args, ["2026-12-13"; 3]);
+        assert_eq!(bound.to_template(bound.text.find("2026").unwrap()), src.find(":'x'").unwrap());
         assert!(bind(src, &file.statements[0], MY, &values).unwrap().text.contains("date '2026-12-13'"));
     }
 
@@ -279,9 +393,48 @@ mod tests {
         let value = "O'Brien; 🐬 \\";
         let values = BTreeMap::from([("s".into(), value.into()), ("n".into(), "3".into())]);
         let (bound, args) = bind_mysql_read(src, st, &values).unwrap();
-        assert_eq!(bound.text, "SELECT ?, ?, ? LIMIT 3");
+        assert_eq!(bound.text, format!("SELECT LEFT(?, {0}), LEFT(?, 1), LEFT(?, {0}) LIMIT 3", value.chars().count()));
         assert_eq!(args, [value, "3", value]);
         assert_eq!(bound.template, st.text(src));
+    }
+
+    #[test]
+    fn mysql_output_labels_follow_the_projection_and_preserve_aliases() {
+        let values = BTreeMap::from([("x".into(), "one".into()), ("token".into(), "two".into())]);
+        let labels = |sql: &str| bind_mysql_read(sql, &split(sql, MY).statements[0], &values).unwrap().0.mysql_labels;
+        let l = labels("WITH t AS (SELECT :x) SELECT a, :x, :'token', CONCAT(:x, ',?'), :x AS label FROM t WHERE a = :x");
+        assert_eq!(l.name(0, "a"), "a");
+        assert_eq!(l.name(1, "LEFT(?, 3)"), "x");
+        assert_eq!(l.name(2, "LEFT(?, 3)"), "token");
+        assert_eq!(l.name(3, "CONCAT(LEFT(?, 3), ',?')"), "CONCAT(:x, ',?')");
+        assert_eq!(l.name(4, "label"), "label");
+        assert!(l.string_parameter(1) && l.string_parameter(4));
+        assert!(!l.string_parameter(3));
+        assert!(labels("SELECT DISTINCT :x AS v").string_parameter(0));
+        assert!(!labels("SELECT :x UNION SELECT BINARY :x").string_parameter(0));
+        assert!(!labels("SELECT BINARY :x").string_parameter(0));
+        assert_eq!(labels("SHOW TABLES LIKE :token").name(0, "Tables_in_db (two)"), "Tables_in_db");
+        assert_eq!(l.name(1, "unrelated"), "unrelated");
+        assert_eq!(labels("SELECT *, :x FROM t").name(1, "LEFT(?, 3)"), "LEFT(?, 3)");
+    }
+
+    #[test]
+    fn mysql_show_like_keeps_native_patterns_only_in_literal_positions() {
+        let values = BTreeMap::from([("p".into(), "O'Brien%".into())]);
+        let bind = |src: &str| bind_mysql_read(src, &split(src, MY).statements[0], &values).unwrap();
+        for sql in [
+            "SHOW TABLES LIKE :p", "show full tables from `my db` like :p",
+            "SHOW SESSION VARIABLES /* info */ LIKE /* pattern */ :p", "SHOW COLUMNS FROM t LIKE :p",
+        ] {
+            let (b, args) = bind(sql);
+            assert_eq!(b.text, sql.replace(":p", "'O''Brien%'"));
+            assert!(args.is_empty());
+        }
+        for sql in ["SELECT name LIKE :p", "SHOW TABLES WHERE name LIKE :p", "SHOW TABLES LIKE :p + 1"] {
+            let (b, args) = bind(sql);
+            assert!(!b.text.contains("Brien"));
+            assert_eq!(args, ["O'Brien%"]);
+        }
     }
 
     #[test]

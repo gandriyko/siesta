@@ -123,6 +123,26 @@ fn params_are_put_in_before_every_check() {
 }
 
 #[test]
+fn mcp_list_reports_the_parse_location_without_file_contents() {
+    let e = Env::new(&[]);
+    let file = e.dir.path().join("broken.sql");
+    std::fs::write(&file, "SELECT 1;\nSELECT 'private text").unwrap();
+    std::fs::write(e.dir.path().join("valid.sql"), "SELECT 2").unwrap();
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let (code, v, text) = e.go(&["list", file.to_str().unwrap(), "--output", "json"]);
+    let (listed, items, listing) = e.go(&["list", e.dir.path().to_str().unwrap(), "--output", "json"]);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!(code, 3, "{text}");
+    assert_eq!(v["error"]["code"], "parse_error");
+    assert_eq!(v["error"]["line"], 2, "{text}");
+    assert!(text.contains("broken.sql") && !text.contains("private text"));
+    assert_eq!(listed, 0);
+    assert_eq!(items[0], v);
+    assert_eq!(items[1]["statement"], "SELECT 2");
+    assert!(!listing.contains("private text"));
+}
+
+#[test]
 fn list_prints_statements() {
     let e = Env::new(&[]);
     std::fs::write(e.dir.path().join("a.sql"), "-- @name one\nSELECT 1;\nDELETE FROM t;\n").unwrap();

@@ -213,8 +213,6 @@ impl DbError {
                     };
                 }
                 let code = out.code.as_deref().unwrap_or("");
-                let mysql = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>().map(|e| e.number());
-                out.connect_reason = ConnectReason::database(code, mysql);
                 out.connection_lost = matches!(code, "57P01" | "57P02" | "57P03") || code.starts_with("08");
             }
             _ => {}
@@ -660,8 +658,16 @@ impl Session {
         // The one place the password is decrypted (also on reconnect: `spec` keeps the resolved copy).
         let resolved = c.resolve_password().map_err(DbError::msg)?;
         let c = &resolved;
-        let e = |e| {
-            let mut e = DbError::from_sqlx(e, 0, 0);
+        let e = |error: sqlx::Error| {
+            // A missing database during a query (e.g. SHOW TABLES FROM ...) is a
+            // SQL error on a healthy session. Classify server codes only on open.
+            let mysql = error.as_database_error()
+                .and_then(|d| d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+                .map(|d| d.number());
+            let mut e = DbError::from_sqlx(error, 0, 0);
+            if let Some(code) = &e.code {
+                e.connect_reason = ConnectReason::database(code, mysql);
+            }
             // SQLSTATE class 28: invalid authorization (Postgres 28P01 / 28000, MySQL 28000).
             if c.driver.has_server() && !c.has_password() && e.code.as_deref().is_some_and(|code| code.starts_with("28")) {
                 // In the message, not the hint: connect errors are shown as plain text everywhere.
@@ -1133,8 +1139,6 @@ impl Session {
 
     async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         self.guard(sql).await?;
-        let show = self.bound_show(sql, args).await?;
-        let sql = show.as_deref().unwrap_or(sql);
         let d = self.dialect();
         let shaped = wrap::has_filters(page) || !page.sort.is_empty();
         // Postgres: always, for the header and the types of an empty or text-cast result.
@@ -1275,8 +1279,6 @@ impl Session {
         }
         // Here, not in `run`: the retry after a reconnect needs it too.
         self.guard(sql).await?;
-        let show = self.bound_show(sql, args).await?;
-        let sql = show.as_deref().unwrap_or(sql);
         let started = Instant::now();
         let d = self.dialect();
         let mut notices = Vec::new();
@@ -1346,20 +1348,6 @@ impl Session {
             raw: None,
             duration: started.elapsed(),
         })
-    }
-
-    /// SHOW ... LIKE requires a literal. Its WHERE form accepts a bound pattern.
-    /// Prepare the prefix for its actual first column (e.g. Tables_in_<database>).
-    /// The pattern stays a parameter, even when MySQL rejects preparation.
-    async fn bound_show(&mut self, sql: &str, args: &[String]) -> Result<Option<String>, DbError> {
-        if args.len() != 1 || self.dialect() != Dialect::MySql {
-            return Ok(None);
-        }
-        let Some((prefix, clause)) = sql_split::mysql_show_like(sql) else { return Ok(None) };
-        let cols = self.columns_of(prefix).await?;
-        let first = cols.first().ok_or_else(|| DbError::msg("SHOW did not return a column for its LIKE pattern"))?;
-        let column = quote_ident(Dialect::MySql, &first.name);
-        Ok(Some(format!("{prefix}WHERE {column} {clause}")))
     }
 
     /// Column names and types of a statement, without running it.
@@ -1625,6 +1613,18 @@ fn pg_cell(row: &PgRow, i: usize) -> Option<String> {
 }
 
 fn my_value(row: &MySqlRow, i: usize, ty: &str) -> Value {
+    // sqlx treats the binary zero date (one length byte, 0) as NULL. A real
+    // NULL has no bytes at all. Keep the same sentinel in the text protocol.
+    if matches!(ty, "DATE" | "DATETIME" | "TIMESTAMP")
+        && let Ok(bytes) = row.try_get_unchecked::<&[u8], _>(i)
+    {
+        if bytes == [0] {
+            return Value::DateTime(if ty == "DATE" { "0000-00-00" } else { "0000-00-00 00:00:00" }.into());
+        }
+        if bytes == b"0000-00-00" || bytes.starts_with(b"0000-00-00 ") {
+            return Value::DateTime(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
     match row.try_get_raw(i) {
         Ok(v) if v.is_null() => return Value::Null,
         Err(e) => return Value::Other { type_name: ty.into(), text: format!("<{e}>") },

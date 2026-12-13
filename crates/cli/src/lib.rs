@@ -374,7 +374,7 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
     }
     let env = Env::load();
     let mut rows = vec![];
-    for f in sql_files(path) {
+    'files: for f in sql_files(path) {
         let src = read_query(&f)?;
         // `.es` / `.mongodb.js` keep their own; a `.sql` file's dialect comes from its `-- @connection`, else Postgres.
         let dialect = match siesta_workspace::file_dialect(&f) {
@@ -383,6 +383,16 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
         };
         let file = sql_split::split(&src, dialect);
         for d in file.diagnostics.iter().filter(|d| d.severity == sql_split::Severity::Error) {
+            // MCP deliberately discards stderr. Return a location without echoing file contents.
+            if run::agent_on_mcp() {
+                let error = CliError::new("parse_error", "Cannot list statements. Check the syntax at this line.", 3)
+                    .at(&f, Some(line_of(&src, d.range.start)));
+                if path.is_dir() {
+                    rows.push(error.json());
+                    continue 'files;
+                }
+                return Err(error);
+            }
             eprintln!("{} {}:{}: {}", paint("warning:", output::YELLOW, true), f.display(), line_of(&src, d.range.start), d.message);
         }
         for st in &file.statements {

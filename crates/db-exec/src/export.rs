@@ -66,12 +66,18 @@ pub struct Writer<W: Write> {
     out: W,
     format: ExportFormat,
     names: Vec<String>,
+    labels: sql_split::MysqlLabels,
     rows: u64,
 }
 
 impl<W: Write> Writer<W> {
     pub fn new(out: W, format: ExportFormat) -> Self {
-        Writer { out, format, names: Vec::new(), rows: 0 }
+        Writer { out, format, names: Vec::new(), rows: 0, labels: Default::default() }
+    }
+
+    pub fn with_mysql_labels(mut self, labels: sql_split::MysqlLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     pub fn format(&self) -> ExportFormat {
@@ -84,8 +90,9 @@ impl<W: Write> Writer<W> {
 
     /// The header. A repeated name gets `_2`, `_3` in JSON, where keys must differ.
     pub fn columns(&mut self, columns: &[Column]) -> io::Result<()> {
+        let names = columns.iter().enumerate().map(|(i, c)| self.labels.name(i, &c.name));
         if self.format == ExportFormat::Csv {
-            self.names = columns.iter().map(|c| c.name.clone()).collect();
+            self.names = names.map(str::to_owned).collect();
             if !self.names.is_empty() {
                 let line: Vec<String> = self.names.iter().map(|n| csv_field(n)).collect();
                 self.out.write_all(line.join(",").as_bytes())?;
@@ -94,14 +101,13 @@ impl<W: Write> Writer<W> {
             return Ok(());
         }
         let mut taken = HashSet::new();
-        self.names = columns
-            .iter()
-            .map(|c| {
-                let mut name = c.name.clone();
+        self.names = names
+            .map(|base| {
+                let mut name = base.to_owned();
                 let mut n = 1;
                 while !taken.insert(name.clone()) {
                     n += 1;
-                    name = format!("{}_{n}", c.name);
+                    name = format!("{base}_{n}");
                 }
                 name
             })

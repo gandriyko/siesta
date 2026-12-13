@@ -218,7 +218,7 @@ fn validate(tool: &str, args: &Value) -> Result<(), String> {
     }
     for (key, value) in args {
         let valid = match schema["properties"][key]["type"].as_str() {
-            Some("string") => value.as_str().is_some_and(|s| !s.contains('\0') && !s.trim().is_empty()),
+            Some("string") => value.as_str().is_some_and(|s| !s.contains('\0') && (!s.trim().is_empty() || (key == "filter" && s.is_empty()))),
             Some("boolean") => value.is_boolean(),
             Some("integer") => value.is_u64(),
             Some("object") => value.is_object(), // params() checks keys and values.
@@ -280,6 +280,9 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
             let table = str_of("table");
             conn(&mut v);
             if a.get("ddl").and_then(Value::as_bool) == Some(true) {
+                if table.is_none() {
+                    return Err("'ddl' requires 'table'".into());
+                }
                 v.push("--ddl".into());
             }
             // Without a table an agent gets names only: every column of every table is a lot of context.
@@ -287,7 +290,9 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
                 if a.get("detail").and_then(Value::as_bool) != Some(true) {
                     v.push("--names".into());
                 }
-                opt(&mut v, "filter", "--filter");
+                if a.get("filter").and_then(Value::as_str) != Some("") {
+                    opt(&mut v, "filter", "--filter");
+                }
             }
             v.extend(json);
             // After `--`, so a name starting with `-` stays a name.
@@ -385,7 +390,7 @@ fn tools() -> Value {
         tool("connections", "Configured connections: name, driver, read_only, protected, statement_timeout_ms (null uses settings, 0 disables the timeout).", json!({}), &[], true),
         tool("test_connection", "Open a connection and report the server version.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
-        tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",
+        tool("list_statements", "List statements with file, line, name, first line and kind for a .sql / .es / .mongodb.js file or directory. A directory listing includes an error entry for each file that fails to parse.",
             json!({"path": s("File or directory (default: current directory)")}), &[], true),
         tool("schema", "Structure of a connection. Without `table`: only the names of tables and views (Elasticsearch: indices; MongoDB: collections); narrow them with `filter`. \
             With `table`: its columns, indexes and foreign keys (Elasticsearch: mapping fields; MongoDB: fields seen in sample documents). `detail` gives columns of every listed table at once (use with `filter`). \
@@ -393,7 +398,7 @@ fn tools() -> Value {
             json!({"table": s("`table` or `schema.table`; none = the list of tables and views"), "connection": connection, "database": database,
                    "filter": s("Without `table`: only names containing this text, case ignored (with a `.`: `schema.table`)"),
                    "detail": json!({"type": "boolean", "description": "Without `table`: columns and indexes of every listed table"}),
-                   "ddl": json!({"type": "boolean", "description": "Return the table's CREATE statement"})}), &["connection"], true),
+                   "ddl": json!({"type": "boolean", "description": "Return the table's CREATE statement. Requires table."})}), &["connection"], true),
         tool("run_sql", "Run SQL (or Elasticsearch requests, or MongoDB calls) and return siesta.run/v1 JSON per statement (columns, rows, rows_truncated, rows_affected, duration_ms). \
             Give `sql` (with `connection`) or a `file` (with optional `statements`). On an Elasticsearch connection `sql` holds \
             requests in Kibana console format (`GET /index/_search` then a JSON body); search hits come back as rows (`_id` + `_source` fields), \
@@ -465,6 +470,9 @@ mod tests {
         let schema = |mut a: Value| { a["connection"] = json!("dev"); argv("schema", &a).unwrap().0.join(" ") };
         assert_eq!(schema(json!({"table": "t", "ddl": true, "filter": "x"})), "schema --connection=dev --ddl --output json -- t");
         assert_eq!(schema(json!({})), "schema --connection=dev --names --output json");
+        assert_eq!(schema(json!({"filter": ""})), schema(json!({})));
+        assert_eq!(argv("schema", &json!({"connection":"dev", "ddl":true})).unwrap_err(), "'ddl' requires 'table'");
+        assert!(argv("schema", &json!({"connection":"dev", "filter":"\0"})).is_err());
         assert_eq!(schema(json!({"detail": true, "filter": "--ddl"})), "schema --connection=dev --filter=--ddl --output json");
     }
 

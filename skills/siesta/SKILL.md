@@ -127,7 +127,7 @@ before anything runs — ask the user to run these:
 - writes on a `protected` connection (`protected_refused`): an agent only reads there, as on `read_only`.
   Reads run in a read-only session, so a function that writes inside a `SELECT` fails with SQLSTATE
   `25006`; MySQL `/*! … */` comments are refused. Prepare an `UPDATE` and give it to the user;
-- MySQL / MariaDB file operations and executable comments on all connections. On `read_only` and `protected`, only send reads. Siesta owns the read-only transaction and prepares each read separately. String parameters for agent reads use native bindings. MySQL MCP exports always use a read-only session.
+- MySQL / MariaDB file operations and executable comments on all connections. On `read_only` and `protected`, only send reads. Siesta owns the read-only transaction and prepares each read separately. MySQL MCP exports always use a read-only session.
 - SQLite `ATTACH` and `VACUUM INTO` on any connection (`agent_refused`): an agent's session opens no file but the connection's own;
 - Postgres `COPY … TO / FROM PROGRAM` and `COPY` with a server file name on any connection (`agent_refused`); `STDIN` / `STDOUT` are not refused;
 - statements that need confirmation (`confirmation_required`: `-- @confirm`, also when you send the same
@@ -138,7 +138,9 @@ directory the client starts the server in. Register it, for example in Claude Co
 
 MCP omits connection details and CLI stderr. Connection failures give a fixed reason such as `connection refused` or `init_sql failed`, including after a failed reconnect. For `other`, ask the user to test the connection in Siesta. Never ask for a password. Check the outcome of a write before retrying after a disconnect.
 
-SQLite `run_sql` results have `database` set to `null` to keep the file path local. MySQL and MariaDB accept bound patterns in `SHOW TABLES LIKE :pattern` and `SHOW VARIABLES LIKE :pattern`. The result column for tables omits the pattern suffix.
+SQLite `run_sql` results have `database` set to `null` to keep the file path local. For `schema`, `ddl: true` requires a table and an empty `filter` selects all names. A file that cannot be parsed reports its location in `list_statements`.
+
+MySQL and MariaDB bind string expressions separately. Typed `DATE`, `TIME` and `TIMESTAMP` literals and `SHOW … LIKE :pattern` use checked SQL literals to keep the server's validation and matching rules. Zero dates stay distinct from SQL NULL. Use explicit `AS` aliases for stable export keys. A simple `SELECT :x, :y` on an agent connection uses `x` and `y` as column names.
 
 Use only the listed arguments. Omit `statements` for all statements, never send an empty array. Limits are eight concurrent calls, 1 MiB per request line, 8 MiB per query file and 8 MiB per command's captured output. If a result is too large, check History before retrying a write.
 

@@ -29,6 +29,22 @@ services:
       timeout: 3s
       retries: 30
 
+  # MySQL 8 infers prepared parameter types differently from 5.7 and MariaDB.
+  mysql84:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: siesta
+      MYSQL_DATABASE: siesta
+      MYSQL_USER: siesta
+      MYSQL_PASSWORD: siesta
+    ports:
+      - "127.0.0.1:23384:3306"
+    healthcheck:
+      test: ["CMD", "mysql", "-h127.0.0.1", "-usiesta", "-psiesta", "siesta", "-e", "SELECT 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   # The oldest MySQL and MariaDB the page wrapper is tested on.
   mysql57:
     image: mysql:5.7

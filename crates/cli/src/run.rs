@@ -510,7 +510,20 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.bound.template.clone(), params: j.params.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
-        let result = rt.block_on(cancellable(session.run_with_args(&j.text, j.kind, &page, &j.mysql_args), &cancel, &mut signals, &mut stopped, None));
+        let mut result = rt.block_on(cancellable(session.run_with_args(&j.text, j.kind, &page, &j.mysql_args), &cancel, &mut signals, &mut stopped, None));
+        if let Ok(outcome) = &mut result {
+            for (i, col) in outcome.columns.iter_mut().enumerate() {
+                // With no rows, MySQL 5.7 and MariaDB describe markers before
+                // seeing their bound values. Keep actual binary expressions binary.
+                if outcome.rows.is_empty() && col.type_name == "VARBINARY" && j.bound.mysql_labels.string_parameter(i) {
+                    col.type_name = "VARCHAR".into();
+                }
+                let name = j.bound.mysql_labels.name(i, &col.name);
+                if name != col.name {
+                    col.name = name.to_owned();
+                }
+            }
+        }
         // An error position counts in the text that ran: give it in the text as written.
         let result = result.map_err(|e| {
             let mut e = crate::query_error(e);
@@ -769,7 +782,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
         Some(p) => Box::new(p),
         None => Box::new(std::io::BufWriter::new(&mut *out)),
     };
-    let mut writer = Writer::new(sink, format);
+    let mut writer = Writer::new(sink, format).with_mysql_labels(job.bound.mysql_labels.clone());
     let progress = std::sync::atomic::AtomicU64::new(0);
     let page = Page::default();
     let result = rt.block_on(cancellable(session.export_with_args(&job.text, job.kind, &page, &job.mysql_args, &mut writer, &progress), &cancel, &mut signals, &mut false, part_path.as_deref()));

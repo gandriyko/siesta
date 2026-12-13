@@ -13,7 +13,7 @@ mod mongo;
 mod params;
 pub use es::{Request as EsRequest, kind as es_kind, normalize_path as es_normalize_path, request as es_request};
 pub use mongo::{COLLECTION_METHODS as MONGO_COLLECTION_METHODS, Call as MongoCall, DB_METHODS as MONGO_DB_METHODS, FIND_CHAIN as MONGO_FIND_CHAIN, SHOW as MONGO_SHOW, kind as mongo_kind, parse as mongo_parse};
-pub use params::{BindError, Bound, Param, bind, bind_mysql_read, bind_text, is_secret_param, param_names, shown_params};
+pub use params::{BindError, Bound, MysqlLabels, Param, bind, bind_mysql_read, bind_text, is_secret_param, param_names, shown_params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {
@@ -747,30 +747,6 @@ pub fn copies_outside(text: &str) -> bool {
     })
 }
 
-/// The SHOW prefix and its literal-only LIKE clause, for a bound MySQL pattern.
-/// Leave WHERE expressions and statements with any other tokens untouched.
-pub fn mysql_show_like(sql: &str) -> Option<(&str, &str)> {
-    let (file, _, tokens) = lex(sql, Dialect::MySql, true);
-    let [show, body @ .., like, "?"] = tokens.as_slice() else { return None };
-    if file.statements.len() != 1 || !show.eq_ignore_ascii_case("show") || !like.eq_ignore_ascii_case("like") {
-        return None;
-    }
-    let tables = match body {
-        [full, rest @ ..] if full.eq_ignore_ascii_case("full") => rest,
-        _ => body,
-    };
-    let supported = match tables {
-        [t] if t.eq_ignore_ascii_case("tables") => true,
-        [t, from, db] if t.eq_ignore_ascii_case("tables") => is(from, &["from", "in"]) && *db != "?",
-        _ => match body {
-            [v] => v.eq_ignore_ascii_case("variables"),
-            [scope, v] => is(scope, &["session", "global", "local"]) && v.eq_ignore_ascii_case("variables"),
-            _ => false,
-        },
-    };
-    supported.then(|| sql.split_at(like.as_ptr() as usize - sql.as_ptr() as usize))
-}
-
 /// MySQL's transaction access mode protects tables. File operations are a
 /// separate privilege. Check all depths and fail closed on executable comments.
 pub fn mysql_agent_violation(text: &str) -> Option<&'static str> {
@@ -1080,21 +1056,6 @@ mod tests {
 
     fn texts(src: &str, d: Dialect) -> Vec<&str> {
         split(src, d).statements.iter().map(|s| s.text(src)).collect()
-    }
-
-    #[test]
-    fn mysql_show_like_recognizes_only_bound_pattern_clauses() {
-        for sql in [
-            "SHOW TABLES LIKE ?", "show full tables from `my db` like ?", "SHOW TABLES IN db LIKE ?",
-            "SHOW VARIABLES LIKE ?", "SHOW SESSION VARIABLES /* info */ LIKE /* pattern */ ?",
-        ] {
-            let (prefix, clause) = mysql_show_like(sql).unwrap();
-            assert_eq!(format!("{prefix}{clause}"), sql);
-            assert!(clause.to_lowercase().starts_with("like "));
-        }
-        for sql in ["SELECT name LIKE ?", "SHOW TABLES WHERE name LIKE ?", "SHOW TABLES LIKE '?'", "SHOW TABLES LIKE ?; SELECT 1", "SHOW VARIABLES LIKE ? + 1"] {
-            assert_eq!(mysql_show_like(sql), None);
-        }
     }
 
     #[test]
