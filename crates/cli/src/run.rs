@@ -492,6 +492,8 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
     session.max_rows = cap;
     let page = Page { size: cap as u64, ..Page::default() };
     let file_name = file.map(|p| p.display().to_string());
+    // SQLite stores an absolute file path here. Keep it in local history only.
+    let database = if agent_on_mcp() && conn.driver == Driver::Sqlite { None } else { conn.database.as_deref() };
     let (mut exit, mut items) = (0, Vec::new());
     // Every statement that ran is recorded like a GUI run, marked `cli` or `mcp`; SQL from `exec`
     // has no file.
@@ -510,11 +512,15 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
         });
         let result = rt.block_on(cancellable(session.run_with_args(&j.text, j.kind, &page, &j.mysql_args), &cancel, &mut signals, &mut stopped, None));
         // An error position counts in the text that ran: give it in the text as written.
-        let result = result.map_err(|mut e| {
+        let result = result.map_err(|e| {
+            let mut e = crate::query_error(e);
+            if agent_on_mcp() && e.connection_lost && j.kind == Kind::Other {
+                e.hint = Some("The statement may have run. Check before retrying.".into());
+            }
             e.position = e.position.map(|p| j.bound.position(p));
             e
         });
-        let item = Item { file: file_name.as_deref(), name: j.name.as_deref(), line: j.line, connection: &conn.name, database: conn.database.as_deref(), result: &result, max_rows: cap };
+        let item = Item { file: file_name.as_deref(), name: j.name.as_deref(), line: j.line, connection: &conn.name, database, result: &result, max_rows: cap };
         if let Err(e) = &result {
             exit = first_exit(exit, e);
         }
@@ -775,7 +781,8 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
         return Ok(0);
     }
     let result = result.map_err(|e| match e {
-        ExportError::Db(mut e) => {
+        ExportError::Db(e) => {
+            let mut e = crate::query_error(e);
             e.position = e.position.map(|p| job.bound.position(p));
             let code = if e.connection_lost { "connection_lost" } else if e.refused { "read_only_refused" } else { "sql_error" };
             CliError::new(code, e.to_string(), sql_exit(&e))

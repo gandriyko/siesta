@@ -112,12 +112,12 @@ impl ConnectReason {
         }
     }
 
-    fn database(state: &str, mysql_number: Option<u16>) -> Self {
+    fn database(state: &str, mysql_number: Option<u16>) -> Option<Self> {
         match (state, mysql_number) {
-            ("3D000", _) | (_, Some(1049)) => Self::UnknownDatabase,
-            (_, Some(1045)) => Self::Authentication,
-            _ if state.len() == 5 && state.starts_with("28") => Self::Authentication,
-            _ => Self::Other,
+            ("3D000", _) | (_, Some(1049)) => Some(Self::UnknownDatabase),
+            (_, Some(1045)) => Some(Self::Authentication),
+            _ if state.len() == 5 && state.starts_with("28") => Some(Self::Authentication),
+            _ => None,
         }
     }
 
@@ -149,7 +149,9 @@ impl ConnectReason {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DbError {
-    pub connect_reason: ConnectReason,
+    /// None for ordinary SQL errors. A transport failure may need redaction even
+    /// when retrying the operation would be unsafe (`connection_lost` is false).
+    pub connect_reason: Option<ConnectReason>,
     /// SQLSTATE (Postgres and MySQL); SQLite's extended result code.
     pub code: Option<String>,
     pub message: String,
@@ -180,17 +182,22 @@ impl DbError {
         DbError { message: message.into(), ..Default::default() }
     }
 
+    /// The original connection is already gone, even if re-opening failed during setup.
+    fn reconnect_failed(self) -> Self {
+        Self { connection_lost: true, ..self }
+    }
+
     /// `prefix` chars precede the user's text in the sent SQL; the user's text is `len` chars long.
     fn from_sqlx(e: sqlx::Error, prefix: usize, len: usize) -> Self {
         let mut out = DbError::msg(e.to_string());
         match &e {
             sqlx::Error::Io(e) => {
                 out.connection_lost = true;
-                out.connect_reason = ConnectReason::io(e);
+                out.connect_reason = Some(ConnectReason::io(e));
             }
             sqlx::Error::Tls(_) => {
                 out.connection_lost = true;
-                out.connect_reason = ConnectReason::Tls;
+                out.connect_reason = Some(ConnectReason::Tls);
             }
             sqlx::Error::WorkerCrashed => out.connection_lost = true,
             sqlx::Error::Database(d) => {
@@ -338,7 +345,7 @@ fn connect_timeout_error(target: Option<&str>, timeout: Duration) -> DbError {
     let ms = timeout.as_millis();
     let secs = if ms.is_multiple_of(1000) { (ms / 1000).to_string() } else { format!("{:.1}", ms as f64 / 1000.0) };
     DbError {
-        connect_reason: ConnectReason::Timeout,
+        connect_reason: Some(ConnectReason::Timeout),
         message: format!(
             "No response from {} within {secs} s. Check the driver and port (Postgres usually listens on 5432, MySQL / MariaDB on 3306, Elasticsearch on 9200, MongoDB on 27017).",
             target.unwrap_or("the server")
@@ -739,7 +746,7 @@ impl Session {
             s.init_defaults().await.map_err(e)?;
             if s.dialect().is_sql() && let Some(init) = &c.init_sql {
                 for st in sql_split::split(init, s.dialect()).statements {
-                    s.simple(st.text(init)).await.map_err(|err| DbError { connect_reason: ConnectReason::InitSql, ..e(err) })?;
+                    s.simple(st.text(init)).await.map_err(|err| DbError { connect_reason: Some(ConnectReason::InitSql), ..e(err) })?;
                 }
             }
             // After `init_sql`: it may set `application_name`.
@@ -1024,7 +1031,7 @@ impl Session {
                 Err(e)
             }
             Err(e) if e.connection_lost => {
-                self.reopen().await?;
+                self.reopen().await.map_err(DbError::reconnect_failed)?;
                 if kind == Kind::Other {
                     // The statement may have run before the connection died: never rerun it blindly.
                     return Err(DbError {
@@ -1064,7 +1071,7 @@ impl Session {
         let reopened = match first {
             Ok(()) => false,
             Err(e) if e.connection_lost => {
-                self.reopen().await?;
+                self.reopen().await.map_err(DbError::reconnect_failed)?;
                 self.simple("BEGIN").await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
                 true
             }
@@ -2195,7 +2202,7 @@ mod tests {
     fn connect_timeout_message() {
         let e = connect_timeout_error(Some("localhost:25432"), Duration::from_millis(10_000));
         assert!(e.connection_lost);
-        assert_eq!(e.connect_reason.label(), "timeout");
+        assert_eq!(e.connect_reason.unwrap().label(), "timeout");
         assert_eq!(
             e.message,
             "No response from localhost:25432 within 10 s. Check the driver and port (Postgres usually listens on 5432, MySQL / MariaDB on 3306, Elasticsearch on 9200, MongoDB on 27017)."
@@ -2214,16 +2221,16 @@ mod tests {
             (ErrorKind::Other, "private message", "other (check the connection in Siesta)"),
         ] {
             let e = DbError::from_sqlx(sqlx::Error::Io(Error::new(kind, message)), 0, 0);
-            assert_eq!(e.connect_reason.label(), label);
+            assert_eq!(e.connect_reason.unwrap().label(), label);
             assert!(e.message.contains(message));
         }
         let tls = DbError::from_sqlx(sqlx::Error::Tls("private TLS detail".into()), 0, 0);
-        assert_eq!(tls.connect_reason.label(), "TLS error");
-        assert_eq!(ConnectReason::database("28P01", None).label(), "authentication failed");
-        assert_eq!(ConnectReason::database("28000", Some(1045)).label(), "authentication failed");
-        assert_eq!(ConnectReason::database("3D000", None).label(), "unknown database");
-        assert_eq!(ConnectReason::database("42000", Some(1049)).label(), "unknown database");
-        assert_eq!(ConnectReason::database("42000", Some(1044)), ConnectReason::Other);
+        assert_eq!(tls.connect_reason.unwrap().label(), "TLS error");
+        assert_eq!(ConnectReason::database("28P01", None).unwrap().label(), "authentication failed");
+        assert_eq!(ConnectReason::database("28000", Some(1045)).unwrap().label(), "authentication failed");
+        assert_eq!(ConnectReason::database("3D000", None).unwrap().label(), "unknown database");
+        assert_eq!(ConnectReason::database("42000", Some(1049)).unwrap().label(), "unknown database");
+        assert_eq!(ConnectReason::database("42000", Some(1044)), None);
     }
 
     #[test]

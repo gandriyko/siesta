@@ -107,7 +107,7 @@ impl Failure {
             Failure::TimedOut => (timeout_message(dest, timeout), ConnectReason::Timeout),
             Failure::Spawn(e) => (format!("SSH tunnel via {dest} failed: can't run ssh: {e}"), ConnectReason::Other),
         };
-        DbError { message, connect_reason, connection_lost: true, ..Default::default() }
+        DbError { message, connect_reason: Some(connect_reason), connection_lost: true, ..Default::default() }
     }
 }
 

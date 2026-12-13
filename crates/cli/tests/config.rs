@@ -199,6 +199,93 @@ fn mcp_connection_errors_show_only_a_fixed_reason() {
 }
 
 #[test]
+fn mcp_sqlite_results_do_not_include_the_database_path() {
+    let e = Env::new(&[("local", r#"{"driver":"sqlite","database":"PRIVATE_DB.sqlite","read_only":true}"#)]);
+    let db = e.dir.path().join("config/connections/PRIVATE_DB.sqlite");
+    std::fs::File::create(&db).unwrap();
+    let exec = |sql| e.go(&["exec", "-c", "local", "--output", "json", sql]);
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let ok = exec("SELECT 1");
+    let failed = exec("SELECT * FROM missing_table");
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!(ok.0, 0, "{}", ok.2);
+    assert_eq!(failed.0, 5, "{}", failed.2);
+    assert!(failed.2.contains("missing_table"));
+    for (_, result, text) in [ok, failed] {
+        assert_eq!(result.get("database"), Some(&Value::Null));
+        assert!(!text.contains("PRIVATE_DB"), "{text}");
+    }
+    let history = db_exec::history::Store::open(&e.dir.path().join("data")).unwrap().list();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|item| item.database.as_deref() == db.to_str()));
+    assert_eq!(exec("SELECT 1").1["database"], db.to_str().unwrap());
+}
+
+/// A local HTTP service that answers the connection check and then goes offline,
+/// either before accepting the query or halfway through its response.
+fn interrupted_request(during_response: bool) -> (u8, Value, String) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let cfg = serde_json::json!({"driver":"elasticsearch","host":"127.0.0.1","port":port,"ssl":{"mode":"disable"}});
+    let e = Env::new(&[("search", &cfg.to_string())]);
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let stub = std::thread::spawn(move || {
+        let accept = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let stream = loop {
+                match server.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("no HTTP request: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() { break; }
+            }
+            stream
+        };
+        let mut check = accept();
+        let ok = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+        if during_response {
+            check.write_all(ok).unwrap();
+            drop(check);
+            accept().write_all(&ok[..ok.len() - 1]).unwrap();
+        } else {
+            drop(server);
+            check.write_all(ok).unwrap();
+        }
+    });
+    let result = e.go(&["exec", "-c", "search", "--output", "json", "GET /"]);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    stub.join().unwrap();
+    assert!(!result.2.contains("127.0.0.1") && !result.2.contains(&port.to_string()), "{}", result.2);
+    for key in ["sqlstate", "detail", "hint", "position"] {
+        assert!(result.1["error"][key].is_null());
+    }
+    result
+}
+
+#[test]
+fn mcp_reconnect_errors_hide_driver_diagnostics() {
+    let (code, v, text) = interrupted_request(false);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("connection_lost")), "{text}");
+    assert_eq!(v["error"]["message"], "connection refused");
+}
+
+#[test]
+fn mcp_truncated_response_hides_driver_diagnostics() {
+    let (code, v, text) = interrupted_request(true);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("connection_lost")), "{text}");
+    assert_eq!(v["error"]["message"], "other (check the connection in Siesta)");
+}
+
+#[test]
 fn export_refuses_before_connecting() {
     let e = Env::new(&[("live", r#"{"driver": "postgres", "host": "127.0.0.1", "port": 1, "database": "x", "user": "u", "protected": true}"#)]);
     let home = std::env::var_os("HOME");

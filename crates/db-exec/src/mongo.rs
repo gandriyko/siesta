@@ -132,15 +132,15 @@ fn error(e: mongodb::error::Error, c: &Connection) -> DbError {
         _ => {}
     }
     out.connect_reason = match &*e.kind {
-        K::Authentication { .. } => ConnectReason::Authentication,
-        K::Command(ce) if ce.code == 18 || ce.code_name == "AuthenticationFailed" => ConnectReason::Authentication,
-        K::Io(err) => ConnectReason::io(err),
-        K::DnsResolve { .. } => ConnectReason::HostNotFound,
-        K::InvalidTlsConfig { .. } => ConnectReason::Tls,
-        K::ServerSelection { .. } => ConnectReason::network(&out.message),
-        _ => ConnectReason::Other,
+        K::Authentication { .. } => Some(ConnectReason::Authentication),
+        K::Command(ce) if ce.code == 18 || ce.code_name == "AuthenticationFailed" => Some(ConnectReason::Authentication),
+        K::Io(err) => Some(ConnectReason::io(err)),
+        K::DnsResolve { .. } => Some(ConnectReason::HostNotFound),
+        K::InvalidTlsConfig { .. } => Some(ConnectReason::Tls),
+        K::ServerSelection { .. } => Some(ConnectReason::network(&out.message)),
+        _ => None,
     };
-    if out.connect_reason == ConnectReason::Authentication && !c.has_password() {
+    if out.connect_reason == Some(ConnectReason::Authentication) && !c.has_password() {
         out.message = format!("{}. No password is stored for `{1}`: set it in the connection form or with `siesta connections set-password {1}`", out.message, c.name);
     }
     out

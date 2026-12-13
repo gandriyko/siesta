@@ -500,10 +500,10 @@ fn cat_as_json(path: &str) -> String {
 
 fn request_error(e: reqwest::Error) -> DbError {
     if e.is_timeout() {
-        return DbError { connect_reason: ConnectReason::Timeout, ..DbError::msg("No answer within the statement timeout (run.statement_timeout_ms)") };
+        return DbError { connect_reason: Some(ConnectReason::Timeout), ..DbError::msg("No answer within the statement timeout (run.statement_timeout_ms)") };
     }
     let message = chain(&e);
-    DbError { connect_reason: ConnectReason::network(&message), message, connection_lost: e.is_connect(), ..Default::default() }
+    DbError { connect_reason: Some(ConnectReason::network(&message)), message, connection_lost: e.is_connect(), ..Default::default() }
 }
 
 /// Elasticsearch's `{"error": {"type", "reason", "root_cause", "caused_by"}, "status"}`.
@@ -518,7 +518,7 @@ pub(crate) fn http_error(status: u16, text: &str) -> DbError {
     });
     out.code = Some(err["type"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_string));
     if status == 401 {
-        out.connect_reason = ConnectReason::Authentication;
+        out.connect_reason = Some(ConnectReason::Authentication);
     }
     let caused = err["caused_by"]["reason"].as_str().or(err["root_cause"][0]["reason"].as_str()).filter(|r| *r != out.message);
     out.detail = caused.map(str::to_string);
@@ -894,8 +894,8 @@ mod tests {
         assert_eq!(e.detail.as_deref(), Some("bad field"));
         assert_eq!(http_error(502, "").message, "HTTP 502");
         assert_eq!(http_error(500, "boom").message, "boom");
-        assert_eq!(http_error(401, "private detail").connect_reason, ConnectReason::Authentication);
-        assert_eq!(http_error(403, "forbidden").connect_reason, ConnectReason::Other);
+        assert_eq!(http_error(401, "private detail").connect_reason, Some(ConnectReason::Authentication));
+        assert_eq!(http_error(403, "forbidden").connect_reason, None);
     }
 
     #[test]

@@ -274,9 +274,26 @@ impl CliError {
     }
 }
 
+/// A connection can fail again during a query, including while reconnecting.
+/// Classify transport failures for MCP only after execution, so this never triggers
+/// a retry. Rebuild the error so driver fields such as detail and hint stay local.
+fn query_error(e: DbError) -> DbError {
+    if run::agent_on_mcp() && (e.connection_lost || e.connect_reason.is_some()) {
+        DbError {
+            connection_lost: true,
+            connect_reason: e.connect_reason,
+            message: e.connect_reason.unwrap_or_default().label().into(),
+            ..Default::default()
+        }
+    } else {
+        e
+    }
+}
+
 /// A failed catalog / version query.
-fn db_error(e: &DbError) -> CliError {
-    CliError::new(if e.connection_lost { "connection_lost" } else { "sql_error" }, e.to_string(), run::sql_exit(e))
+fn db_error(e: DbError) -> CliError {
+    let e = query_error(e);
+    CliError::new(if e.connection_lost { "connection_lost" } else { "sql_error" }, e.to_string(), run::sql_exit(&e))
 }
 
 /// The CLI creates its own tokio runtime (sqlx needs one); nothing else is async.
@@ -308,7 +325,7 @@ pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::C
 
 fn connection_error(conn: &db_conn::Connection, e: DbError) -> CliError {
     // Driver diagnostics may quote the URL, local paths or the user's init_sql.
-    let reason = if run::agent_on_mcp() { e.connect_reason.label().into() } else { e.to_string() };
+    let reason = if run::agent_on_mcp() { e.connect_reason.unwrap_or_default().label().into() } else { e.to_string() };
     CliError::new("connection_failed", format!("connection '{}': {reason}", conn.name), 2)
 }
 
@@ -415,7 +432,7 @@ fn test_connection(name: &str, format: Format, out: &mut dyn Write) -> Result<u8
         db_conn::Driver::Sqlite => ("SELECT 'SQLite ' || sqlite_version()", Kind::Query),
     };
     let o = rt.block_on(s.run(query, kind, &Page::default())).map_err(|e| {
-        if run::agent_on_mcp() { connection_error(&conn, e) } else { db_error(&e) }
+        if run::agent_on_mcp() { connection_error(&conn, e) } else { db_error(e) }
     })?;
     let first = o.rows.first().and_then(|r| r.first());
     let version = match (conn.driver, first) {
@@ -500,7 +517,7 @@ fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliE
     let env = Env::load();
     let name = env.resolve(a.conn.connection.as_deref(), None)?.name;
     let (rt, mut s, _) = open_session(&env, &name, a.conn.database.as_deref())?;
-    let mut schema = rt.block_on(s.schema()).map_err(|e| db_error(&e))?;
+    let mut schema = rt.block_on(s.schema()).map_err(db_error)?;
     if let Some(text) = &a.filter {
         filter_schema(&mut schema, text);
     }
@@ -531,7 +548,7 @@ fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliE
         let hint = if near.is_empty() { "run `siesta schema -c <connection>` to list the tables".to_string() } else { format!("similar: {}", near.join(", ")) };
         return Err(CliError::new("table_not_found", format!("no table '{want}' on '{name}'"), 3).hint(hint));
     };
-    let ddl = if a.ddl { Some(rt.block_on(s.table_ddl(sch, &t.name)).map_err(|e| db_error(&e))?) } else { None };
+    let ddl = if a.ddl { Some(rt.block_on(s.table_ddl(sch, &t.name)).map_err(db_error)?) } else { None };
     rt.block_on(s.close());
     let mut obj = table_json(sch, t);
     if let Some(d) = &ddl {
