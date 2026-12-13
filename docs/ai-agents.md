@@ -85,4 +85,6 @@ Use a dedicated account with `SELECT` on the required objects only. Check inheri
 
 On `read_only` and `protected` connections the agent cannot issue session or transaction commands. Each read runs as one prepared statement in its own read-only transaction, which Siesta rolls back. A batch of reads still works. A statement the server cannot prepare fails without a retry as a script. MySQL MCP exports also use this mode on ordinary connections.
 
+Siesta keeps string parameters bound in `SHOW TABLES LIKE :pattern`, `SHOW VARIABLES LIKE :pattern` and `DATE :'day'`. It uses a `WHERE` filter on the first column of `SHOW` and the `DATE()` function for dates. The table list uses the server's column name without the pattern suffix.
+
 Direct file operations (`INFILE`, `OUTFILE`, `DUMPFILE`, `LOAD_FILE`) and executable comments are refused for agents even on ordinary connections. This is a conservative text check. Quote identifiers that match these words. The connection configuration, including `init_sql`, is trusted. For deployments, point `SIESTA_CONFIG_DIR` at a dedicated configuration containing only the connections the agent may use and limit filesystem access to the service account.

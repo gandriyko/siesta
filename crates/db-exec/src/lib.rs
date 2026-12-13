@@ -1126,6 +1126,8 @@ impl Session {
 
     async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         self.guard(sql).await?;
+        let show = self.bound_show(sql, args).await?;
+        let sql = show.as_deref().unwrap_or(sql);
         let d = self.dialect();
         let shaped = wrap::has_filters(page) || !page.sort.is_empty();
         // Postgres: always, for the header and the types of an empty or text-cast result.
@@ -1266,6 +1268,8 @@ impl Session {
         }
         // Here, not in `run`: the retry after a reconnect needs it too.
         self.guard(sql).await?;
+        let show = self.bound_show(sql, args).await?;
+        let sql = show.as_deref().unwrap_or(sql);
         let started = Instant::now();
         let d = self.dialect();
         let mut notices = Vec::new();
@@ -1335,6 +1339,20 @@ impl Session {
             raw: None,
             duration: started.elapsed(),
         })
+    }
+
+    /// SHOW ... LIKE requires a literal. Its WHERE form accepts a bound pattern.
+    /// Prepare the prefix for its actual first column (e.g. Tables_in_<database>).
+    /// The pattern stays a parameter, even when MySQL rejects preparation.
+    async fn bound_show(&mut self, sql: &str, args: &[String]) -> Result<Option<String>, DbError> {
+        if args.len() != 1 || self.dialect() != Dialect::MySql {
+            return Ok(None);
+        }
+        let Some((prefix, clause)) = sql_split::mysql_show_like(sql) else { return Ok(None) };
+        let cols = self.columns_of(prefix).await?;
+        let first = cols.first().ok_or_else(|| DbError::msg("SHOW did not return a column for its LIKE pattern"))?;
+        let column = quote_ident(Dialect::MySql, &first.name);
+        Ok(Some(format!("{prefix}WHERE {column} {clause}")))
     }
 
     /// Column names and types of a statement, without running it.

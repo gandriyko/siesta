@@ -1,9 +1,8 @@
 //! Query parameters `:name` and `:'name'` (psql's variables: `psql -v name=…` runs the same file),
 //! and their substitution as SQL literals.
 //!
-//! Substitution, not binding: everything after it — the safety checks, the confirmation, paging,
-//! history — sees plain SQL, exactly what the server runs. The literals don't depend on session
-//! settings, and the result is split again to prove a value added no code.
+//! Normally values become literals that don't depend on session settings. MySQL agent reads
+//! bind strings separately. The result is split again to prove a value added no code.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -204,6 +203,8 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
     if !missing.is_empty() {
         return Err(BindError::Missing(missing));
     }
+    let (before_file, before, tokens) = crate::lex(template, dialect, true);
+    let mut pairs = tokens.windows(2);
     let (mut text, mut map, mut inserted, mut from) = (String::new(), vec![], vec![], 0);
     for p in params {
         let t = p.range.clone();
@@ -211,7 +212,11 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
         let value = &values[&p.name];
         let (lit, words) = if let Some(args) = &mut mysql && (p.quoted || !number(value)) {
             args.push(value.clone());
-            ("?".to_string(), &[][..])
+            // DATE '...' requires a literal. DATE(?) accepts the same bound date string.
+            // Match the exact token in the template, ignoring comments and quoted text.
+            let date = pairs.find(|pair| std::ptr::eq(pair[1], &template[t.clone()]))
+                .is_some_and(|pair| pair[0].eq_ignore_ascii_case("date"));
+            (if date { "(?)" } else { "?" }.to_string(), &[][..])
         } else {
             literal(value, p.quoted, dialect)
         };
@@ -223,7 +228,6 @@ fn render(template: &str, params: &[Param], dialect: Dialect, values: &BTreeMap<
     }
     text.push_str(&template[from..]);
 
-    let (before_file, before) = split_words(template, dialect, true);
     let (file, after) = split_words(&text, dialect, true);
     let [st_after] = file.statements.as_slice() else { return Err(BindError::Structure) };
     let errors = file.diagnostics.iter().any(|d| d.severity == Severity::Error);
@@ -254,6 +258,18 @@ mod tests {
 
     fn found(src: &str, d: Dialect) -> Vec<(String, bool)> {
         split(src, d).statements.iter().flat_map(|s| &s.params).map(|p| (p.name.clone(), p.quoted)).collect()
+    }
+
+    #[test]
+    fn mysql_date_literals_use_the_bound_date_function() {
+        let src = "SELECT :x, DATE /* day */ :'x', date :x, DATE(:x), 'DATE', /* DATE */ :x";
+        let file = split(src, MY);
+        let values = BTreeMap::from([("x".into(), "2026-12-13".into())]);
+        let (bound, args) = bind_mysql_read(src, &file.statements[0], &values).unwrap();
+        assert_eq!(bound.text, "SELECT ?, DATE /* day */ (?), date (?), DATE(?), 'DATE', /* DATE */ ?");
+        assert_eq!(args, ["2026-12-13"; 5]);
+        assert_eq!(bound.to_template(bound.text.find("(?)").unwrap() + 1), src.find(":'x'").unwrap());
+        assert!(bind(src, &file.statements[0], MY, &values).unwrap().text.contains("date '2026-12-13'"));
     }
 
     #[test]

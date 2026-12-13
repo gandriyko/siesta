@@ -362,6 +362,29 @@ fn signal_cancels_the_statement() {
 
 #[test]
 #[ignore = "needs docker: scripts/test-db.sh"]
+fn mysql_agent_read_only_parameterized_show_and_date() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let table = format!("siesta_show_test_{}", std::process::id());
+    let setup = |sql: &str| f.json(&["exec", "-c", "c", "--output", "json", sql]);
+    assert_eq!(setup(&format!("CREATE TABLE {table}(id INT)")).0, 0);
+    let sql = "SHOW TABLES LIKE :p; SHOW VARIABLES LIKE :'v'; SELECT DATE :'d' AS d, :label AS label";
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let results = ["c", "ro", "prod-c"].map(|name| {
+        f.json(&["exec", "-c", name, "--output", "json", "--param", &format!("p={table}"), "--param", "v=version",
+            "--param", "d=2026-12-13", "--param", "label=O'Brien", sql])
+    });
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!(setup(&format!("DROP TABLE {table}")).0, 0);
+    for (code, items) in results {
+        assert_eq!(code, 0, "{items}");
+        assert_eq!(items[0]["rows"], json!([[table]]));
+        assert_eq!(items[1]["rows"][0][0], "version");
+        assert_eq!(items[2]["rows"], json!([["2026-12-13", "O'Brien"]]));
+    }
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
 fn mysql_agent_read_only() {
     let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
     let exec = |conn: &str, sql: &str| f.json(&["exec", "-c", conn, "--output", "json", sql]);
