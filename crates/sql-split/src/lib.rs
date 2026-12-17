@@ -13,7 +13,7 @@ mod mongo;
 mod params;
 pub use es::{Request as EsRequest, kind as es_kind, normalize_path as es_normalize_path, request as es_request};
 pub use mongo::{COLLECTION_METHODS as MONGO_COLLECTION_METHODS, Call as MongoCall, DB_METHODS as MONGO_DB_METHODS, FIND_CHAIN as MONGO_FIND_CHAIN, SHOW as MONGO_SHOW, kind as mongo_kind, parse as mongo_parse};
-pub use params::{BindError, Bound, Param, bind, bind_text, is_secret_param, param_names, shown_params};
+pub use params::{BindError, Bound, MysqlLabels, Param, bind, bind_mysql_read, bind_text, is_secret_param, param_names, shown_params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {
@@ -207,6 +207,13 @@ pub fn split(src: &str, dialect: Dialect) -> SqlFile {
 }
 
 type Words<'a> = Vec<(u32, &'a str)>;
+
+/// Positional markers in SQL code. Quoted strings, identifiers and comments
+/// may contain question marks without consuming an argument.
+pub fn mysql_marker_count(sql: &str) -> usize {
+    if !sql.contains('?') { return 0 }
+    lex(sql, Dialect::MySql, true).2.iter().filter(|&&token| token == "?").count()
+}
 
 /// `split`, plus (with `keep`) the unquoted words with their parenthesis depth of every statement.
 fn split_words(src: &str, dialect: Dialect, keep: bool) -> (SqlFile, Vec<Words<'_>>) {
@@ -747,6 +754,19 @@ pub fn copies_outside(text: &str) -> bool {
     })
 }
 
+/// MySQL's transaction access mode protects tables. File operations are a
+/// separate privilege. Check all depths and fail closed on executable comments.
+pub fn mysql_agent_violation(text: &str) -> Option<&'static str> {
+    executable_comment(text, Dialect::MySql).or_else(|| {
+        split_words(text, Dialect::MySql, true).1.iter().find_map(|w| mysql_file_operation(w))
+    })
+}
+
+fn mysql_file_operation(words: &[(u32, &str)]) -> Option<&'static str> {
+    words.iter().any(|(_, w)| is(w, &["outfile", "dumpfile", "infile", "load_file"]))
+        .then_some("MySQL file operations are not allowed")
+}
+
 /// Why a `read_only` connection must not run `text` (`None`: allowed). Client-side check by
 /// statement text: reads (`Query` / `Read`) and harmless session / transaction statements pass,
 /// everything else (including `SELECT … INTO`, `FOR UPDATE`, data-modifying `WITH`,
@@ -765,6 +785,9 @@ pub fn read_only_violation(text: &str, dialect: Dialect) -> Option<String> {
         return Some(format!("Read-only connection: {m}"));
     }
     split_words(text, dialect, true).1.iter().find_map(|w| {
+        if dialect == Dialect::MySql && let Some(m) = mysql_file_operation(w) {
+            return Some(format!("Read-only connection: {m}"));
+        }
         let &(_, first) = w.first()?;
         if classify(w) != Kind::Other {
             return None;
@@ -791,9 +814,9 @@ pub fn read_only_violation(text: &str, dialect: Dialect) -> Option<String> {
 /// MySQL / MariaDB run the text of `/*! … */` and `/*M! … */` as code, while the lexer here skips
 /// it as a comment: the safety checks would not see a statement hidden there.
 // ponytail: also catches `/*!` inside a string literal (a false refusal, never a miss).
-fn executable_comment(text: &str, dialect: Dialect) -> Option<String> {
+fn executable_comment(text: &str, dialect: Dialect) -> Option<&'static str> {
     (dialect == Dialect::MySql && (text.contains("/*!") || text.contains("/*M!") || text.contains("/*m!")))
-        .then(|| "executable comments (/*! … */) are not allowed: the checks can't see the code inside.".into())
+        .then_some("executable comments (/*! … */) are not allowed: the checks can't see the code inside.")
 }
 
 /// What the top level of a SELECT-like statement has, for the page wrapper.
@@ -1000,6 +1023,11 @@ mod tests {
         }
         assert!(read_only_violation("SELECT 1 /* plain */", MY).is_none());
         assert!(read_only_violation("SELECT 1 /*! not mysql */", PG).is_none());
+        for word in ["OUTFILE", "dumpfile", "INFILE", "LoAd_FiLe"] {
+            assert!(mysql_agent_violation(word).is_some());
+            assert!(read_only_violation(word, MY).is_some());
+        }
+        assert!(mysql_agent_violation("SELECT 'outfile', `infile` FROM t /* load_file */").is_none());
     }
 
     #[test]
@@ -1035,6 +1063,13 @@ mod tests {
 
     fn texts(src: &str, d: Dialect) -> Vec<&str> {
         split(src, d).statements.iter().map(|s| s.text(src)).collect()
+    }
+
+    #[test]
+    fn mysql_positional_markers_are_code_tokens() {
+        assert_eq!(mysql_marker_count("SELECT ?, '?', `?`, \"?\", 'O''?Brien', :name, ? /* ? */ -- ?\n# ?"), 2);
+        assert_eq!(mysql_marker_count("SELECT 'what?', 1 AS `?` /* why? */"), 0);
+        assert_eq!(mysql_marker_count("SELECT 1, :p"), 0);
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 use serde_json::{Value, json};
 
+#[path = "db/mysql_compat.rs"]
+mod mysql_compat;
+
 /// Tests share the process environment (`SIESTA_CONFIG_DIR`, `SIESTA_DATA_DIR`), so a fixture holds this for its lifetime.
 static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -331,7 +334,9 @@ fn wrong_driver_fails_fast_with_exit_2() {
     let (code, v) = f.json(&["connections", "test", "c", "--output", "json"]);
     assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
     assert_eq!(code, 2, "{v}");
-    assert!(v.to_string().contains("No response from 127.0.0.1:25432 within 1.5 s"), "{v}");
+    let pg = db_conn::parse_url(&std::env::var("SIESTA_TEST_PG_URL").unwrap()).unwrap();
+    let expected = format!("No response from {}:{} within 1.5 s", pg.host, pg.port.unwrap_or(5432));
+    assert!(v.to_string().contains(&expected), "{v}");
 }
 
 /// SIGINT (sent to this test process, where the CLI runs) cancels the statement on the server
@@ -358,6 +363,69 @@ fn signal_cancels(f: &Fixture, sleep: &str, sqlstate: Option<&str>) {
 fn signal_cancels_the_statement() {
     signal_cancels(&Fixture::new("postgres", "SIESTA_TEST_PG_URL"), "SELECT pg_sleep(10)", Some("57014"));
     signal_cancels(&Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL"), "SELECT SLEEP(10)", None);
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn mysql_agent_read_only_parameterized_show_and_date() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let table = format!("siesta_show_test_{}", std::process::id());
+    let setup = |sql: &str| f.json(&["exec", "-c", "c", "--output", "json", sql]);
+    assert_eq!(setup(&format!("CREATE TABLE {table}(id INT)")).0, 0);
+    let sql = "SHOW TABLES LIKE :p; SHOW VARIABLES LIKE :'v'; SELECT DATE :'d' AS d, :label AS label";
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let results = ["c", "ro", "prod-c"].map(|name| {
+        f.json(&["exec", "-c", name, "--output", "json", "--param", &format!("p={table}"), "--param", "v=version",
+            "--param", "d=2026-12-13", "--param", "label=O'Brien", sql])
+    });
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    assert_eq!(setup(&format!("DROP TABLE {table}")).0, 0);
+    for (code, items) in results {
+        assert_eq!(code, 0, "{items}");
+        assert_eq!(items[0]["rows"], json!([[table]]));
+        assert_eq!(items[1]["rows"][0][0], "version");
+        assert_eq!(items[2]["rows"], json!([["2026-12-13", "O'Brien"]]));
+    }
+}
+
+#[test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+fn mysql_agent_read_only() {
+    let f = Fixture::new("mysql", "SIESTA_TEST_MYSQL_URL");
+    let exec = |conn: &str, sql: &str| f.json(&["exec", "-c", conn, "--output", "json", sql]);
+    let table = format!("siesta_read_test_{}", std::process::id());
+    let update = format!("UPDATE {table} SET n = 2 WHERE n = 1");
+    let select = format!("SELECT n FROM {table}");
+    assert_eq!(exec("c", &format!("CREATE TABLE {table}(n INT)")).0, 0);
+    assert_eq!(exec("c", &format!("INSERT INTO {table} VALUES (1)")).0, 0);
+    let file = f.file("report.sql", &format!("-- @connection ro\n{update};"));
+    unsafe { std::env::set_var("SIESTA_MCP", "1") };
+    let read = exec("ro", &format!("{select}; {select}"));
+    let param = f.json(&["exec", "-c", "ro", "--output", "json", "--param", "label=O'Brien; 🐬", "SELECT :label AS label"]);
+    let refused = [
+        exec("ro", &update),
+        exec("ro", &format!("{select}; {update}")),
+        exec("ro", "START TRANSACTION"),
+        f.json(&["run", &file, "--output", "json"]),
+    ];
+    let protected = exec("prod-c", &update);
+    unsafe { std::env::remove_var("SIESTA_MCP") };
+    // Separate sessions, same DB credentials. First check the row, then prove a write
+    // is possible on the ordinary connection, independently of the refusal messages.
+    let after = exec("c", &select);
+    let control = exec("c", &update);
+    let changed = exec("c", &select);
+    assert_eq!(exec("c", &format!("DROP TABLE {table}")).0, 0);
+    assert_eq!(read.0, 0, "{read:?}");
+    assert_eq!(read.1[1]["rows"], json!([[1]]));
+    assert_eq!(param.1["rows"], json!([["O'Brien; 🐬"]]), "{param:?}");
+    for (code, result) in refused {
+        assert_eq!((code, &result["error"]["code"]), (4, &json!("read_only_refused")), "{result}");
+    }
+    assert_eq!((protected.0, &protected.1["error"]["code"]), (4, &json!("protected_refused")));
+    assert_eq!(after.1["rows"], json!([[1]]));
+    assert_eq!(control.0, 0);
+    assert_eq!(changed.1["rows"], json!([[2]]));
 }
 
 #[test]

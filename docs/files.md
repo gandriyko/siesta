@@ -23,3 +23,4 @@ Two folders, kept apart on purpose: one for what you write, one for what the app
 - **A file's connection and database** are its own `-- @connection` / `-- @database` lines. Nothing about them is kept in `~/.siesta`.
 - `~/.siesta` holds the password key and the statements you ran. Keep it out of dotfiles.
 - `SIESTA_CONFIG_DIR` and `SIESTA_DATA_DIR` replace the two folders (tests, sandboxes).
+- On Unix, Siesta writes connection files, history entries (including running statements) and exports with owner-only permissions (`0600`). Existing files keep their old permissions until rewritten.

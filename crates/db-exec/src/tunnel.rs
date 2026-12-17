@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 
-use crate::DbError;
+use crate::{ConnectReason, DbError};
 
 /// Keeps the tail of the `ssh` stderr: enough for the reason, bounded for a chatty `-v` config.
 const STDERR_LIMIT: usize = 8 * 1024;
@@ -102,12 +102,12 @@ enum Failure {
 
 impl Failure {
     fn into_error(self, dest: &str, timeout: Duration) -> DbError {
-        let message = match self {
-            Failure::Exited(stderr) => failure_message(dest, &stderr),
-            Failure::TimedOut => timeout_message(dest, timeout),
-            Failure::Spawn(e) => format!("SSH tunnel via {dest} failed: can't run ssh: {e}"),
+        let (message, connect_reason) = match self {
+            Failure::Exited(stderr) => (failure_message(dest, &stderr), ConnectReason::network(&stderr)),
+            Failure::TimedOut => (timeout_message(dest, timeout), ConnectReason::Timeout),
+            Failure::Spawn(e) => (format!("SSH tunnel via {dest} failed: can't run ssh: {e}"), ConnectReason::Other),
         };
-        DbError { message, connection_lost: true, ..Default::default() }
+        DbError { message, connect_reason: Some(connect_reason), connection_lost: true, ..Default::default() }
     }
 }
 

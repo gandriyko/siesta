@@ -21,7 +21,7 @@ use mongodb::options::{ClientOptions, ServerAddress, Tls, TlsOptions};
 use serde_json::Value as J;
 use sql_split::{Kind, MongoCall};
 
-use crate::{Column, DbError, ExportError, ExportFormat, Outcome, Page, Value, Writer, wrap::{Cond, Op, parse_filter}};
+use crate::{Column, ConnectReason, DbError, ExportError, ExportFormat, Outcome, Page, Value, Writer, wrap::{Cond, Op, parse_filter}};
 
 pub(crate) struct Mongo {
     client: mongodb::Client,
@@ -131,8 +131,16 @@ fn error(e: mongodb::error::Error, c: &Connection) -> DbError {
         K::Io(_) | K::ServerSelection { .. } | K::ConnectionPoolCleared { .. } | K::DnsResolve { .. } => out.connection_lost = true,
         _ => {}
     }
-    let auth = matches!(&*e.kind, K::Authentication { .. }) || out.code.as_deref() == Some("AuthenticationFailed");
-    if auth && !c.has_password() {
+    out.connect_reason = match &*e.kind {
+        K::Authentication { .. } => Some(ConnectReason::Authentication),
+        K::Command(ce) if ce.code == 18 || ce.code_name == "AuthenticationFailed" => Some(ConnectReason::Authentication),
+        K::Io(err) => Some(ConnectReason::io(err)),
+        K::DnsResolve { .. } => Some(ConnectReason::HostNotFound),
+        K::InvalidTlsConfig { .. } => Some(ConnectReason::Tls),
+        K::ServerSelection { .. } => Some(ConnectReason::network(&out.message)),
+        _ => None,
+    };
+    if out.connect_reason == Some(ConnectReason::Authentication) && !c.has_password() {
         out.message = format!("{}. No password is stored for `{1}`: set it in the connection form or with `siesta connections set-password {1}`", out.message, c.name);
     }
     out

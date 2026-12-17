@@ -84,8 +84,74 @@ pub struct Outcome {
     pub raw: Option<serde_json::Value>,
 }
 
+/// Safe to expose to an agent. Driver text, codes, targets and setup SQL stay local.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConnectReason {
+    Timeout,
+    Refused,
+    HostNotFound,
+    Authentication,
+    Tls,
+    UnknownDatabase,
+    InitSql,
+    #[default]
+    Other,
+}
+
+impl ConnectReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Refused => "connection refused",
+            Self::HostNotFound => "host not found",
+            Self::Authentication => "authentication failed",
+            Self::Tls => "TLS error",
+            Self::UnknownDatabase => "unknown database",
+            Self::InitSql => "init_sql failed",
+            Self::Other => "other (check the connection in Siesta)",
+        }
+    }
+
+    fn database(state: &str, mysql_number: Option<u16>) -> Option<Self> {
+        match (state, mysql_number) {
+            ("3D000", _) | (_, Some(1049)) => Some(Self::UnknownDatabase),
+            (_, Some(1045)) => Some(Self::Authentication),
+            _ if state.len() == 5 && state.starts_with("28") => Some(Self::Authentication),
+            _ => None,
+        }
+    }
+
+    fn io(e: &std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => Self::Refused,
+            std::io::ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::network(&e.to_string()),
+        }
+    }
+
+    // Some resolvers and wrapped transport errors expose only a diagnostic.
+    fn network(message: &str) -> Self {
+        let text = message.to_ascii_lowercase();
+        let has = |terms: &[&str]| terms.iter().any(|t| text.contains(t));
+        if has(&["connection refused"]) {
+            Self::Refused
+        } else if has(&["failed to lookup address", "name or service not known", "nodename nor servname", "dns error", "could not resolve host"]) {
+            Self::HostNotFound
+        } else if has(&["invalid peer certificate", "certificate verify failed", "tls handshake", "tls error", "handshakefailure"]) {
+            Self::Tls
+        } else if has(&["timed out", "connection timeout"]) {
+            Self::Timeout
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DbError {
+    /// None for ordinary SQL errors. A transport failure may need redaction even
+    /// when retrying the operation would be unsafe (`connection_lost` is false).
+    pub connect_reason: Option<ConnectReason>,
     /// SQLSTATE (Postgres and MySQL); SQLite's extended result code.
     pub code: Option<String>,
     pub message: String,
@@ -116,11 +182,24 @@ impl DbError {
         DbError { message: message.into(), ..Default::default() }
     }
 
+    /// The original connection is already gone, even if re-opening failed during setup.
+    fn reconnect_failed(self) -> Self {
+        Self { connection_lost: true, ..self }
+    }
+
     /// `prefix` chars precede the user's text in the sent SQL; the user's text is `len` chars long.
     fn from_sqlx(e: sqlx::Error, prefix: usize, len: usize) -> Self {
         let mut out = DbError::msg(e.to_string());
         match &e {
-            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::WorkerCrashed => out.connection_lost = true,
+            sqlx::Error::Io(e) => {
+                out.connection_lost = true;
+                out.connect_reason = Some(ConnectReason::io(e));
+            }
+            sqlx::Error::Tls(_) => {
+                out.connection_lost = true;
+                out.connect_reason = Some(ConnectReason::Tls);
+            }
+            sqlx::Error::WorkerCrashed => out.connection_lost = true,
             sqlx::Error::Database(d) => {
                 out.message = d.message().to_string();
                 out.code = d.code().map(|c| c.into_owned());
@@ -264,6 +343,7 @@ fn connect_timeout_error(target: Option<&str>, timeout: Duration) -> DbError {
     let ms = timeout.as_millis();
     let secs = if ms.is_multiple_of(1000) { (ms / 1000).to_string() } else { format!("{:.1}", ms as f64 / 1000.0) };
     DbError {
+        connect_reason: Some(ConnectReason::Timeout),
         message: format!(
             "No response from {} within {secs} s. Check the driver and port (Postgres usually listens on 5432, MySQL / MariaDB on 3306, Elasticsearch on 9200, MongoDB on 27017).",
             target.unwrap_or("the server")
@@ -373,8 +453,8 @@ pub struct Session {
     /// An agent on a `protected` connection: the statement timeout is re-applied before every
     /// statement and the agent's own attempts to change it are refused. Set by the caller.
     pub lock_timeout: bool,
-    /// An agent's session ([`Session::restrict_files`]): no other SQLite file can be opened.
-    files_restricted: bool,
+    /// An agent's session ([`Session::restrict_agent`]).
+    agent: bool,
     /// The first change opens a transaction, which stays open until it is ended
     /// ([`Session::end_transaction`], or a written `COMMIT` / `ROLLBACK`).
     pub manual_commit: bool,
@@ -578,8 +658,16 @@ impl Session {
         // The one place the password is decrypted (also on reconnect: `spec` keeps the resolved copy).
         let resolved = c.resolve_password().map_err(DbError::msg)?;
         let c = &resolved;
-        let e = |e| {
-            let mut e = DbError::from_sqlx(e, 0, 0);
+        let e = |error: sqlx::Error| {
+            // A missing database during a query (e.g. SHOW TABLES FROM ...) is a
+            // SQL error on a healthy session. Classify server codes only on open.
+            let mysql = error.as_database_error()
+                .and_then(|d| d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+                .map(|d| d.number());
+            let mut e = DbError::from_sqlx(error, 0, 0);
+            if let Some(code) = &e.code {
+                e.connect_reason = ConnectReason::database(code, mysql);
+            }
             // SQLSTATE class 28: invalid authorization (Postgres 28P01 / 28000, MySQL 28000).
             if c.driver.has_server() && !c.has_password() && e.code.as_deref().is_some_and(|code| code.starts_with("28")) {
                 // In the message, not the hint: connect errors are shown as plain text everywhere.
@@ -655,13 +743,20 @@ impl Session {
                 timeout_ms: None,
                 timeout_applied: None,
                 lock_timeout: false,
-                files_restricted: false,
+                agent: false,
                 manual_commit: false,
                 pg_types: HashMap::new(),
                 connect_timeout,
                 max_rows: MAX_ROWS,
             };
-            s.init().await.map_err(e)?;
+            s.init_defaults().await.map_err(e)?;
+            if s.dialect().is_sql() && let Some(init) = &c.init_sql {
+                for st in sql_split::split(init, s.dialect()).statements {
+                    s.simple(st.text(init)).await.map_err(|err| DbError { connect_reason: Some(ConnectReason::InitSql), ..e(err) })?;
+                }
+            }
+            // After `init_sql`: it may set `application_name`.
+            s.read_target().await.map_err(e)?;
             Ok(s)
         })
         .await
@@ -677,12 +772,16 @@ impl Session {
 
     /// For an agent, after `init_sql` (which is the user's and may `ATTACH`): from now on SQLite
     /// itself refuses `ATTACH` and `VACUUM INTO`, so the connection reaches no file but its own.
-    /// Nothing to do on the other drivers.
-    pub async fn restrict_files(&mut self) -> Result<(), DbError> {
+    /// On MySQL each agent read on a read-only session gets a separate read-only transaction.
+    pub async fn restrict_agent(&mut self) -> Result<(), DbError> {
         if let Conn::Lite(c) = &mut self.conn {
             lite::deny_attach(c).await?;
         }
-        self.files_restricted = true;
+        if self.spec.read_only && let Conn::My(c) = &mut self.conn {
+            // Never let START TRANSACTION implicitly commit pending setup work.
+            c.execute("ROLLBACK").await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
+        }
+        self.agent = true;
         Ok(())
     }
 
@@ -696,6 +795,12 @@ impl Session {
     /// the next statement's guard undoes whatever that transaction set.
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
         if !self.spec.read_only {
+            // A mutable agent session can switch databases with USE. MySQL
+            // remembers the database at prepare time, while sqlx keys both
+            // execution and column metadata only by SQL. Isolate each job.
+            if self.agent && let Conn::My(c) = &mut self.conn {
+                c.clear_cached_statements().await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
+            }
             return Ok(());
         }
         let file = sql_split::split(sql, self.dialect());
@@ -763,7 +868,7 @@ impl Session {
         Ok(())
     }
 
-    async fn init(&mut self) -> SqlxResult<()> {
+    async fn init_defaults(&mut self) -> SqlxResult<()> {
         match &mut self.conn {
             Conn::Pg(c) => {
                 if let Some(s) = &self.spec.schema {
@@ -789,14 +894,7 @@ impl Session {
             // No session state on the server: `read_only` is the client check, `init_sql` is SQL.
             Conn::Es(_) | Conn::Mongo(_) => return Ok(()),
         }
-        if let Some(init) = self.spec.init_sql.clone() {
-            // One statement at a time: works the same on both servers.
-            for st in sql_split::split(&init, self.dialect()).statements {
-                self.simple(st.text(&init)).await?;
-            }
-        }
-        // After `init_sql`: it may set `application_name`.
-        self.read_target().await
+        Ok(())
     }
 
     /// Reads this connection's [`Target`] (shared with the cancel handles).
@@ -858,8 +956,8 @@ impl Session {
         let mut new = Session::open_with(&self.spec.clone(), self.connect_timeout).await?;
         new.max_rows = self.max_rows;
         new.lock_timeout = self.lock_timeout;
-        if self.files_restricted {
-            new.restrict_files().await?;
+        if self.agent {
+            new.restrict_agent().await?;
         }
         new.manual_commit = self.manual_commit;
         new.timeout_ms = self.timeout_ms;
@@ -885,6 +983,26 @@ impl Session {
     /// Runs one statement (or, for unwrapped kinds, a script). If the connection turned out to be
     /// dead it is reopened once and the statement rerun, with a notice that session state was lost.
     pub async fn run(&mut self, sql: &str, kind: Kind, page: &Page) -> Result<Outcome, DbError> {
+        self.run_with_args(sql, kind, page, &[]).await
+    }
+
+    // Reject mismatches before sqlx starts waiting for an EXECUTE response.
+    // Direct Session callers can supply markers, unlike the CLI template.
+    fn check_args(&self, sql: &str, kind: Kind, args: &[String]) -> Result<(), DbError> {
+        if !args.is_empty() && (self.dialect() != Dialect::MySql || kind == Kind::Other) {
+            return Err(DbError::msg("Positional arguments require a MySQL read"));
+        }
+        if self.dialect() == Dialect::MySql && (!args.is_empty() || (self.agent && self.spec.read_only))
+            && sql_split::mysql_marker_count(sql) != args.len()
+        {
+            return Err(DbError::msg("MySQL parameter count does not match the supplied values"));
+        }
+        Ok(())
+    }
+
+    /// As [`Session::run`], with positional values for a MySQL read.
+    pub async fn run_with_args(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String]) -> Result<Outcome, DbError> {
+        self.check_args(sql, kind, args)?;
         if self.lock_timeout {
             timeout_change_check(sql, self.dialect())?;
         }
@@ -918,7 +1036,7 @@ impl Session {
         if failed {
             notes.push("An earlier statement had failed, so Postgres rolled the transaction back: nothing was saved.".into());
         }
-        match self.run_once(sql, kind, page).await {
+        match self.run_once(sql, kind, page, args).await {
             Ok(mut o) => {
                 o.notices.splice(0..0, notes);
                 // The Postgres tag is `application_name`: follow a statement that may change it.
@@ -937,7 +1055,7 @@ impl Session {
                 Err(e)
             }
             Err(e) if e.connection_lost => {
-                self.reopen().await?;
+                self.reopen().await.map_err(DbError::reconnect_failed)?;
                 if kind == Kind::Other {
                     // The statement may have run before the connection died: never rerun it blindly.
                     return Err(DbError {
@@ -946,7 +1064,7 @@ impl Session {
                         ..Default::default()
                     });
                 }
-                let mut out = self.run_once(sql, kind, page).await?;
+                let mut out = self.run_once(sql, kind, page, args).await?;
                 out.notices.insert(0, "Connection was lost and reopened; session state (variables, temporary tables, open transaction) was reset.".into());
                 Ok(out)
             }
@@ -977,7 +1095,7 @@ impl Session {
         let reopened = match first {
             Ok(()) => false,
             Err(e) if e.connection_lost => {
-                self.reopen().await?;
+                self.reopen().await.map_err(DbError::reconnect_failed)?;
                 self.simple("BEGIN").await.map_err(|e| DbError::from_sqlx(e, 0, 0))?;
                 true
             }
@@ -1006,6 +1124,12 @@ impl Session {
     /// Cancel with [`CancelHandle`]. Never retried on a lost connection: rows are already out.
     /// The caller calls `w.finish()` on success.
     pub async fn export<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        self.export_with_args(sql, kind, page, &[], w, progress).await
+    }
+
+    /// As [`Session::export`], with positional values for a MySQL read.
+    pub async fn export_with_args<W: std::io::Write>(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+        self.check_args(sql, kind, args)?;
         if kind == Kind::Other {
             return Err(DbError::msg("Only reads can be exported: this statement would run again").into());
         }
@@ -1018,7 +1142,7 @@ impl Session {
         let r = match &self.conn {
             Conn::Es(es) => es.export(sql, kind, page, w, progress).await,
             Conn::Mongo(m) => m.export(sql, kind, page, w, progress, &self.spec).await,
-            Conn::Pg(_) | Conn::My(_) | Conn::Lite(_) => self.export_sql(sql, page, w, progress).await,
+            Conn::Pg(_) | Conn::My(_) | Conn::Lite(_) => self.export_sql(sql, page, args, w, progress).await,
         };
         r.map_err(|e| match e {
             ExportError::Db(mut e) if timed_out(&e) => {
@@ -1029,7 +1153,7 @@ impl Session {
         })
     }
 
-    async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
+    async fn export_sql<W: std::io::Write>(&mut self, sql: &str, page: &Page, args: &[String], w: &mut Writer<W>, progress: &AtomicU64) -> Result<(), ExportError> {
         self.guard(sql).await?;
         let d = self.dialect();
         let shaped = wrap::has_filters(page) || !page.sort.is_empty();
@@ -1038,7 +1162,8 @@ impl Session {
         if let Some(c) = wrap::duplicate_column(&cols, d).filter(|_| shaped) {
             return Err(DbError::msg(format!("Cannot export with sort or filters: the column name `{c}` repeats; alias the columns of the statement")).into());
         }
-        let q = wrap::build_export(sql, d, page, &cols);
+        let mut q = wrap::build_export(sql, d, page, &cols);
+        q.params.splice(..0, args.iter().cloned());
         let (prefix, len) = (q.prefix_chars, q.inner_chars);
         let db = move |e| ExportError::Db(DbError::from_sqlx(e, prefix, len));
         let result = match &mut self.conn {
@@ -1058,7 +1183,15 @@ impl Session {
                 .await
             }
             Conn::My(c) => {
-                let mut s = if q.params.is_empty() {
+                let agent_read = self.agent && self.spec.read_only;
+                let mut tx;
+                let c = if agent_read {
+                    tx = c.begin_with("START TRANSACTION READ ONLY").await.map_err(db)?;
+                    &mut *tx
+                } else {
+                    &mut *c
+                };
+                let mut s = if q.params.is_empty() && !agent_read {
                     sqlx::raw_sql(AssertSqlSafe(q.sql.clone())).fetch_many(&mut *c)
                 } else {
                     q.params.iter().fold(sqlx::query(AssertSqlSafe(q.sql.clone())), |s, p| s.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
@@ -1124,6 +1257,10 @@ impl Session {
 
     /// `SELECT count(*)` over the same statement and filters (no paging).
     pub async fn count(&mut self, sql: &str, filters: &[(String, String)]) -> Result<u64, DbError> {
+        if self.spec.read_only && self.dialect() == Dialect::MySql {
+            read_only_check(sql, self.dialect())?;
+            self.guard(sql).await?;
+        }
         if let Conn::Es(es) = &self.conn {
             return es.count(sql, filters).await;
         }
@@ -1149,7 +1286,7 @@ impl Session {
         }
     }
 
-    async fn run_once(&mut self, sql: &str, kind: Kind, page: &Page) -> Result<Outcome, DbError> {
+    async fn run_once(&mut self, sql: &str, kind: Kind, page: &Page, args: &[String]) -> Result<Outcome, DbError> {
         if let Conn::Es(es) = &self.conn {
             return es.run(sql, kind, page, self.max_rows).await;
         }
@@ -1162,7 +1299,7 @@ impl Session {
         let d = self.dialect();
         let mut notices = Vec::new();
         let mut wrapped = kind == Kind::Query;
-        let (exec_sql, params, prefix, len, known, limit) = if wrapped {
+        let (exec_sql, mut params, prefix, len, known, limit) = if wrapped {
             let appends = wrap::appends(sql, d, page);
             let refused = if appends { None } else { wrap::unwrappable(sql, d) };
             // Columns are needed for filters, and (MySQL) to see repeated names before wrapping.
@@ -1187,6 +1324,8 @@ impl Session {
         } else {
             (sql.to_string(), Vec::new(), 0, usize::MAX - 1, None, self.max_rows)
         };
+        // The inner query's placeholders precede the wrapper's filters.
+        params.splice(..0, args.iter().cloned());
         let types: Option<Vec<String>> = (d == Dialect::Postgres && !params.is_empty()).then(|| known.iter().flatten().map(|c| c.type_name.clone()).collect());
         let describe_empty = kind != Kind::Other || sql.to_lowercase().contains("returning");
         let raw = self.fetch(&exec_sql, &params, types.as_deref(), known.as_deref(), limit, describe_empty).await;
@@ -1314,7 +1453,18 @@ impl Session {
                 Ok(Raw { columns, rows, affected, truncated, extra_sets })
             }
             Conn::My(c) => {
-                let stream = if params.is_empty() {
+                // Force the single-statement protocol only for read-only agent calls.
+                // MySQL 5.7 needs the text protocol for manual session commands.
+                // Dropping the agent transaction schedules ROLLBACK on every exit.
+                let agent_read = self.agent && self.spec.read_only;
+                let mut tx;
+                let c = if agent_read {
+                    tx = c.begin_with("START TRANSACTION READ ONLY").await?;
+                    &mut *tx
+                } else {
+                    &mut *c
+                };
+                let stream = if params.is_empty() && !agent_read {
                     sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_many(&mut *c)
                 } else {
                     params.iter().fold(sqlx::query(AssertSqlSafe(sql.to_string())), |q, p| q.bind(p.clone())).fetch(&mut *c).map(|r| r.map(Either::Right)).boxed()
@@ -1479,6 +1629,18 @@ fn pg_cell(row: &PgRow, i: usize) -> Option<String> {
 }
 
 fn my_value(row: &MySqlRow, i: usize, ty: &str) -> Value {
+    // sqlx treats the binary zero date (one length byte, 0) as NULL. A real
+    // NULL has no bytes at all. Keep the same sentinel in the text protocol.
+    if matches!(ty, "DATE" | "DATETIME" | "TIMESTAMP")
+        && let Ok(bytes) = row.try_get_unchecked::<&[u8], _>(i)
+    {
+        if bytes == [0] {
+            return Value::DateTime(if ty == "DATE" { "0000-00-00" } else { "0000-00-00 00:00:00" }.into());
+        }
+        if bytes == b"0000-00-00" || bytes.starts_with(b"0000-00-00 ") {
+            return Value::DateTime(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
     match row.try_get_raw(i) {
         Ok(v) if v.is_null() => return Value::Null,
         Err(e) => return Value::Other { type_name: ty.into(), text: format!("<{e}>") },
@@ -1629,13 +1791,18 @@ pub fn read_only_check(sql: &str, d: Dialect) -> Result<(), DbError> {
 
 /// Refuses what takes an agent out of its connection, on any connection, before anything runs:
 /// - SQLite `ATTACH` and `VACUUM … INTO`, which open or create any file the user can (another
-///   connection's `protected` database too); SQLite enforces it ([`Session::restrict_files`]);
+///   connection's `protected` database too); SQLite enforces it ([`Session::restrict_agent`]);
 /// - Postgres `COPY` with `PROGRAM` or a server file, which a superuser (the usual local setup)
 ///   can use to run any command as the server's OS user.
+/// - MySQL / MariaDB file operations and executable comments.
 // ponytail: text only for `COPY`: a `DO` block or a function can still run one; only a role
 // without superuser (`pg_execute_server_program`, `pg_write_server_files`) stops that.
 pub fn agent_check(sql: &str, d: Dialect) -> Result<(), DbError> {
     let message = match d {
+        Dialect::MySql => match sql_split::mysql_agent_violation(sql) {
+            Some(reason) => reason,
+            None => return Ok(()),
+        },
         Dialect::Sqlite if sql_split::opens_other_file(sql) => "An agent can't open or create other database files (ATTACH, VACUUM INTO); ask the user to run it",
         Dialect::Postgres if sql_split::copies_outside(sql) => "An agent can't run programs or use files on the server (COPY … PROGRAM, COPY with a file name); ask the user to run it, or read with SELECT",
         _ => return Ok(()),
@@ -1877,6 +2044,7 @@ mod tests {
         let mut c = base(Driver::Elastic);
         c.host = Some("127.0.0.1".into());
         c.port = Some(stub_es().await);
+        c.ssl.mode = Some(SslMode::Disable); // The loopback stub speaks plain HTTP.
         let mut s = Session::open_with(&c, Duration::from_secs(5)).await.unwrap();
         let handle = s.cancel_handle();
         let before = handle.opts.lock().unwrap().clone();
@@ -2050,11 +2218,35 @@ mod tests {
     fn connect_timeout_message() {
         let e = connect_timeout_error(Some("localhost:25432"), Duration::from_millis(10_000));
         assert!(e.connection_lost);
+        assert_eq!(e.connect_reason.unwrap().label(), "timeout");
         assert_eq!(
             e.message,
             "No response from localhost:25432 within 10 s. Check the driver and port (Postgres usually listens on 5432, MySQL / MariaDB on 3306, Elasticsearch on 9200, MongoDB on 27017)."
         );
         assert!(connect_timeout_error(None, Duration::from_millis(1500)).message.starts_with("No response from the server within 1.5 s."));
+    }
+
+    #[test]
+    fn connection_reasons_never_include_driver_text() {
+        use std::io::{Error, ErrorKind};
+        for (kind, message, label) in [
+            (ErrorKind::ConnectionRefused, "private address", "connection refused"),
+            (ErrorKind::TimedOut, "private address", "timeout"),
+            (ErrorKind::Other, "failed to lookup address information: private host", "host not found"),
+            (ErrorKind::Other, "invalid peer certificate: private name", "TLS error"),
+            (ErrorKind::Other, "private message", "other (check the connection in Siesta)"),
+        ] {
+            let e = DbError::from_sqlx(sqlx::Error::Io(Error::new(kind, message)), 0, 0);
+            assert_eq!(e.connect_reason.unwrap().label(), label);
+            assert!(e.message.contains(message));
+        }
+        let tls = DbError::from_sqlx(sqlx::Error::Tls("private TLS detail".into()), 0, 0);
+        assert_eq!(tls.connect_reason.unwrap().label(), "TLS error");
+        assert_eq!(ConnectReason::database("28P01", None).unwrap().label(), "authentication failed");
+        assert_eq!(ConnectReason::database("28000", Some(1045)).unwrap().label(), "authentication failed");
+        assert_eq!(ConnectReason::database("3D000", None).unwrap().label(), "unknown database");
+        assert_eq!(ConnectReason::database("42000", Some(1049)).unwrap().label(), "unknown database");
+        assert_eq!(ConnectReason::database("42000", Some(1044)), None);
     }
 
     #[test]

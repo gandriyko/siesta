@@ -5,7 +5,7 @@
 //! whatever needs confirmation (`protected`, `-- @confirm`, `run.confirm_destructive`) is refused too.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -15,83 +15,122 @@ use serde_json::{Value, json};
 /// Set for the child commands: on a `protected` connection an agent only reads (`protected_refused` otherwise).
 pub(crate) const AGENT_ENV: &str = "SIESTA_MCP";
 
-/// `tools/call` requests in progress: request id (JSON text) → child pid, once spawned.
-type Calls = Arc<Mutex<HashMap<String, Option<u32>>>>;
+const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_CALLS: usize = 8;
 
-/// Each `tools/call` runs on its own thread, so `notifications/cancelled` is read while it runs:
-/// the child gets SIGTERM, which cancels its statement on the server, and the request gets no reply.
-/// When the client goes away (stdin closes), every child gets SIGTERM.
-pub(crate) fn serve() -> u8 {
-    let stdin = std::io::stdin();
-    let out = Arc::new(Mutex::new(std::io::stdout()));
-    let calls: Calls = Arc::default();
-    let send = |out: &Mutex<std::io::Stdout>, r: Value| {
-        let mut o = out.lock().unwrap();
-        writeln!(o, "{r}").is_ok() && o.flush().is_ok()
-    };
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+#[derive(Default)]
+struct Call {
+    pid: Option<rustix::process::Pid>,
+    cancelled: bool,
+}
+
+impl Call {
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        if let Some(pid) = self.pid.take() {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         }
-        let msg = match serde_json::from_str::<Value>(&line) {
+    }
+}
+
+fn error(id: &Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// Limit before parsing. Drain an oversized frame without buffering the rest of it.
+fn frame(input: &mut impl BufRead) -> std::io::Result<Option<Result<Value, Value>>> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.by_ref().take(MAX_REQUEST as u64 + 1).read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.len() > MAX_REQUEST {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            return Ok(Some(Err(error(&Value::Null, -32600, "request exceeds 1 MiB"))));
+        }
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            break;
+        }
+    }
+    let msg = match serde_json::from_slice::<Value>(&line) {
+        Ok(m) => m,
+        Err(_) => return Ok(Some(Err(error(&Value::Null, -32700, "invalid JSON")))),
+    };
+    if msg["jsonrpc"] != "2.0" || !msg["method"].is_string()
+        || msg.get("id").is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Ok(Some(Err(error(&Value::Null, -32600, "invalid request"))));
+    }
+    Ok(Some(Ok(msg)))
+}
+
+fn send(reply: Value) -> bool {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{reply}").is_ok() && out.flush().is_ok()
+}
+
+/// Keep a cancelled call's slot until the worker exits. Neither a duplicate id
+/// nor a cancellation can replace a running child or evade the concurrency cap.
+pub(crate) fn serve() -> u8 {
+    let mut input = std::io::stdin().lock();
+    let mut calls: HashMap<String, (Arc<Mutex<Call>>, std::thread::JoinHandle<()>)> = HashMap::new();
+    while let Ok(Some(frame)) = frame(&mut input) {
+        let msg = match frame {
             Ok(msg) => msg,
             Err(e) => {
-                if !send(&out, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}})) {
-                    break;
-                }
+                if !send(e) { break; }
                 continue;
             }
         };
+        calls.retain(|_, (_, worker)| !worker.is_finished());
         match (msg["method"].as_str(), msg.get("id")) {
-            (Some("notifications/cancelled"), _) => {
-                // A call not yet spawned is dropped by its thread; a finished one is not in the map.
-                if let Some(Some(pid)) = calls.lock().unwrap().remove(&msg["params"]["requestId"].to_string()) {
-                    terminate(pid);
+            (Some("notifications/cancelled"), None) => {
+                if let Some((call, _)) = calls.get(&msg["params"]["requestId"].to_string()) {
+                    call.lock().unwrap().cancel();
                 }
             }
             (Some("tools/call"), Some(id)) => {
                 let key = id.to_string();
-                calls.lock().unwrap().insert(key.clone(), None);
-                let (out, calls) = (out.clone(), calls.clone());
-                std::thread::spawn(move || {
-                    let on_spawn = |pid| match calls.lock().unwrap().get_mut(&key) {
-                        Some(slot) => *slot = Some(pid),
-                        None => terminate(pid),
-                    };
-                    let reply = handle(&msg, &on_spawn);
-                    // Gone from the map = cancelled: no reply.
-                    if calls.lock().unwrap().remove(&key).is_some()
-                        && let Some(r) = reply
-                    {
-                        send(&out, r);
+                if calls.contains_key(&key) {
+                    if !send(error(&Value::Null, -32600, "duplicate active request id")) { break; }
+                    continue;
+                }
+                if calls.len() >= MAX_CALLS {
+                    if !send(error(id, -32000, "too many concurrent tool calls")) { break; }
+                    continue;
+                }
+                let call = Arc::new(Mutex::new(Call::default()));
+                let slot = call.clone();
+                let id = id.clone();
+                match std::thread::Builder::new().spawn(move || {
+                    let reply = handle(&msg, &slot);
+                    if !slot.lock().unwrap().cancelled && let Some(r) = reply {
+                        send(r);
                     }
-                });
+                }) {
+                    Ok(worker) => { calls.insert(key, (call, worker)); }
+                    Err(_) => { if !send(error(&id, -32603, "cannot start worker")) { break; } }
+                }
             }
             _ => {
-                if let Some(r) = handle(&msg, &|_| {})
-                    && !send(&out, r)
-                {
+                if let Some(r) = handle(&msg, &Mutex::default()) && !send(r) {
                     break;
                 }
             }
         }
     }
-    for pid in calls.lock().unwrap().values().flatten() {
-        terminate(*pid);
+    for (call, _) in calls.values() {
+        call.lock().unwrap().cancel();
     }
     0
 }
 
-/// SIGTERM: the CLI cancels its running statement on the server and exits.
-// ponytail: `kill` command instead of a libc dependency. A pid freed between the child's exit and
-// its removal from `Calls` could be reused; that window is microseconds.
-fn terminate(pid: u32) {
-    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
-}
-
-/// The reply to one message; `None` for notifications. `on_spawn` gets a tool's child pid.
-fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
+/// The reply to one message, or None for notifications.
+fn handle(msg: &Value, slot: &Mutex<Call>) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match msg["method"].as_str().unwrap_or("") {
@@ -110,7 +149,7 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
-        "tools/call" => call(params["name"].as_str().unwrap_or(""), &params["arguments"], on_spawn),
+        "tools/call" => call(params["name"].as_str().unwrap_or(""), params.get("arguments").unwrap_or(&json!({})), slot),
         m => Err((-32601, format!("unknown method '{m}'"))),
     };
     Some(match result {
@@ -119,28 +158,36 @@ fn handle(msg: &Value, on_spawn: &dyn Fn(u32)) -> Option<Value> {
     })
 }
 
-fn call(name: &str, args: &Value, on_spawn: &dyn Fn(u32)) -> Result<Value, (i64, String)> {
+fn call(name: &str, args: &Value, slot: &Mutex<Call>) -> Result<Value, (i64, String)> {
     let (argv, input) = argv(name, args).map_err(|e| (-32602, e))?;
-    let mut child = Command::new(std::env::current_exe().map_err(|e| (-32603, e.to_string()))?)
-        .args(&argv)
-        .env(AGENT_ENV, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| (-32603, e.to_string()))?;
-    on_spawn(child.id());
-    // Always close stdin: no command may wait for input (and no prompt can be answered).
-    if let Some(mut s) = child.stdin.take() {
-        let _ = s.write_all(input.unwrap_or_default().as_bytes());
+    let mut command = Command::new(std::env::current_exe().map_err(|e| (-32603, e.to_string()))?);
+    command.args(&argv).env(AGENT_ENV, "1").stdin(Stdio::piped()).stdout(Stdio::piped())
+        // Human warnings and driver diagnostics can include private configuration.
+        .stderr(Stdio::null());
+    let mut child = {
+        let mut state = slot.lock().unwrap();
+        if state.cancelled {
+            return Err((-32603, "cancelled".into()));
+        }
+        let child = command.spawn().map_err(|e| (-32603, e.to_string()))?;
+        state.pid = Some(rustix::process::Pid::from_child(&child));
+        child
+    };
+    // Close stdin even on an empty request. No command can answer a prompt.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.unwrap_or_default().as_bytes());
     }
-    let o = child.wait_with_output().map_err(|e| (-32603, e.to_string()))?;
-    let code = o.status.code().unwrap_or(-1);
-    let mut text = String::from_utf8_lossy(&o.stdout).trim_end().to_string();
-    let err = String::from_utf8_lossy(&o.stderr);
-    if !err.trim().is_empty() {
-        text += &format!("\n\nstderr:\n{}", err.trim_end());
+    let mut bytes = Vec::new();
+    let read = child.stdout.take().unwrap().take(MAX_OUTPUT as u64 + 1).read_to_end(&mut bytes);
+    // Stop accepting signals for this pid before wait can release it for reuse.
+    slot.lock().unwrap().pid = None;
+    if read.is_err() || bytes.len() > MAX_OUTPUT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err((-32603, "cannot return tool output (8 MiB limit); the command may have run".into()));
     }
+    let code = child.wait().map_err(|e| (-32603, e.to_string()))?.code().unwrap_or(-1);
+    let mut text = String::from_utf8_lossy(&bytes).trim_end().to_string();
     if code != 0 {
         text += &format!("\n\nexit code {code} (2 connection error · 3 bad input · 4 refused: read-only connection or needs confirmation, ask the user · 5 SQL / Elasticsearch / MongoDB error)");
     }
@@ -157,8 +204,40 @@ fn query_file(p: &str) -> Result<(), String> {
     }
 }
 
+/// Check the advertised argument types before translating to CLI flags. In particular,
+/// an invalid selector must never turn into a request to run the whole file.
+fn validate(tool: &str, args: &Value) -> Result<(), String> {
+    static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(tools);
+    let spec = TOOLS.as_array().unwrap().iter().find(|t| t["name"] == tool).ok_or("unknown tool")?;
+    let schema = &spec["inputSchema"];
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    for key in schema["required"].as_array().unwrap() {
+        if !args.contains_key(key.as_str().unwrap()) {
+            return Err(format!("missing argument {key}"));
+        }
+    }
+    for (key, value) in args {
+        let valid = match schema["properties"][key]["type"].as_str() {
+            Some("string") => value.as_str().is_some_and(|s| !s.contains('\0') && (!s.trim().is_empty() || (key == "filter" && s.is_empty()))),
+            Some("boolean") => value.is_boolean(),
+            Some("integer") => value.is_u64(),
+            Some("object") => value.is_object(), // params() checks keys and values.
+            Some("array") => value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
+            _ => return Err("unknown argument".into()),
+        };
+        if !valid {
+            return Err(format!("invalid argument '{key}'"));
+        }
+    }
+    if args.contains_key("statements") && !args.contains_key("file") {
+        return Err("'statements' requires 'file'".into());
+    }
+    Ok(())
+}
+
 /// CLI arguments for a tool call, plus stdin for the child.
 fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> {
+    validate(tool, a)?;
     let str_of = |k: &str| a.get(k).and_then(Value::as_str).map(String::from);
     let mut v: Vec<String> = vec![];
     let opt = |v: &mut Vec<String>, k: &str, flag: &str| {
@@ -188,19 +267,22 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
         }
         "list_statements" => {
             v.push("list".into());
+            v.extend(json);
             if let Some(p) = str_of("path") {
                 if !Path::new(&p).is_dir() {
                     query_file(&p)?;
                 }
-                v.push(p);
+                v.extend(["--".into(), p]);
             }
-            v.extend(json);
         }
         "schema" => {
             v.push("schema".into());
             let table = str_of("table");
             conn(&mut v);
             if a.get("ddl").and_then(Value::as_bool) == Some(true) {
+                if table.is_none() {
+                    return Err("'ddl' requires 'table'".into());
+                }
                 v.push("--ddl".into());
             }
             // Without a table an agent gets names only: every column of every table is a lot of context.
@@ -208,7 +290,9 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
                 if a.get("detail").and_then(Value::as_bool) != Some(true) {
                     v.push("--names".into());
                 }
-                opt(&mut v, "filter", "--filter");
+                if a.get("filter").and_then(Value::as_str) != Some("") {
+                    opt(&mut v, "filter", "--filter");
+                }
             }
             v.extend(json);
             // After `--`, so a name starting with `-` stays a name.
@@ -217,6 +301,7 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
             }
         }
         "run_sql" => {
+            let mut positional = Vec::new();
             match (str_of("sql"), str_of("file")) {
                 // SQL via stdin: text starting with `--` would otherwise parse as a flag.
                 (Some(sql), None) => {
@@ -225,11 +310,11 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
                 }
                 (None, Some(file)) => {
                     query_file(&file)?;
-                    v.extend(["run".into(), file]);
-                    // Only `@name`, `:LINE`, `#N`: anything else (`--yes`) would reach the CLI as a flag.
+                    v.push("run".into());
+                    positional.extend(["--".into(), file]);
                     for s in a.get("statements").and_then(Value::as_array).into_iter().flatten() {
                         match s.as_str() {
-                            Some(s) if s.starts_with(['@', ':', '#']) => v.push(s.into()),
+                            Some(s) if s.starts_with(['@', ':', '#']) && !s.contains('\0') => positional.push(s.into()),
                             _ => return Err(format!("statement {s} is not @name, :LINE or #N")),
                         }
                     }
@@ -240,6 +325,7 @@ fn argv(tool: &str, a: &Value) -> Result<(Vec<String>, Option<String>), String> 
             conn(&mut v);
             opt(&mut v, "max_rows", "--max-rows");
             v.extend(json);
+            v.extend(positional);
         }
         "export" => {
             // The CLI enforces the limits of `--download`: a plain name, ~/Downloads, no overwrite.
@@ -276,7 +362,7 @@ fn params(a: &Value, v: &mut Vec<String>) -> Result<(), String> {
         Some(Value::Object(o)) => {
             for (name, value) in o {
                 let value = match value {
-                    Value::String(s) => s.clone(),
+                    Value::String(s) if !s.contains('\0') => s.clone(),
                     Value::Number(_) | Value::Bool(_) => value.to_string(),
                     _ => return Err(format!("parameter '{name}' must be a string, number or boolean")),
                 };
@@ -297,14 +383,14 @@ fn tools() -> Value {
     let connection = s("Connection name (see `connections`); for a file, overrides its `-- @connection`");
     let database = s("Database on that server (overrides `-- @database` and the connection's default)");
     let tool = |name: &str, d: &str, props: Value, required: &[&str], read_only: bool| {
-        json!({"name": name, "description": d, "inputSchema": {"type": "object", "properties": props, "required": required},
+        json!({"name": name, "description": d, "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
                "annotations": {"readOnlyHint": read_only}})
     };
     json!([
-        tool("connections", "Every connection: name, driver, host, ssh (SSH tunnel), database, user, read_only, protected, statement_timeout_ms (its own timeout, 0 = none; absent: the settings' one); secrets masked.", json!({}), &[], true),
+        tool("connections", "Configured connections: name, driver, read_only, protected, statement_timeout_ms (null uses settings, 0 disables the timeout).", json!({}), &[], true),
         tool("test_connection", "Open a connection and report the server version.", json!({"connection": s("Connection name")}), &["connection"], true),
         tool("databases", "Databases on the server of a connection that its credentials can access.", json!({"connection": s("Connection name")}), &["connection"], true),
-        tool("list_statements", "Statements of a .sql / .es / .mongodb.js file or every such file under a directory: file, line, name, first line, kind.",
+        tool("list_statements", "List statements with file, line, name, first line and kind for a .sql / .es / .mongodb.js file or directory. A directory listing includes an error entry for each refused or malformed file.",
             json!({"path": s("File or directory (default: current directory)")}), &[], true),
         tool("schema", "Structure of a connection. Without `table`: only the names of tables and views (Elasticsearch: indices; MongoDB: collections); narrow them with `filter`. \
             With `table`: its columns, indexes and foreign keys (Elasticsearch: mapping fields; MongoDB: fields seen in sample documents). `detail` gives columns of every listed table at once (use with `filter`). \
@@ -312,20 +398,20 @@ fn tools() -> Value {
             json!({"table": s("`table` or `schema.table`; none = the list of tables and views"), "connection": connection, "database": database,
                    "filter": s("Without `table`: only names containing this text, case ignored (with a `.`: `schema.table`)"),
                    "detail": json!({"type": "boolean", "description": "Without `table`: columns and indexes of every listed table"}),
-                   "ddl": json!({"type": "boolean", "description": "Return the table's CREATE statement"})}), &[], true),
+                   "ddl": json!({"type": "boolean", "description": "Return the table's CREATE statement. Requires table."})}), &["connection"], true),
         tool("run_sql", "Run SQL (or Elasticsearch requests, or MongoDB calls) and return siesta.run/v1 JSON per statement (columns, rows, rows_truncated, rows_affected, duration_ms). \
             Give `sql` (with `connection`) or a `file` (with optional `statements`). On an Elasticsearch connection `sql` holds \
             requests in Kibana console format (`GET /index/_search` then a JSON body); search hits come back as rows (`_id` + `_source` fields), \
             other responses as one `response` JSON cell. On a MongoDB connection `sql` holds mongosh calls, one per line or `;` \
             (`db.orders.find({status: 'new'}).sort({at: -1})`, `db.orders.aggregate([…])`); documents come back as rows. Refused with exit 4 before anything runs: \
-            writes on a `read_only` connection (`read_only_refused`) or a `protected` one (`protected_refused`); SQLite `ATTACH` and `VACUUM INTO`, Postgres `COPY` with `PROGRAM` or a server file (`agent_refused`); statements that need confirmation (`-- @confirm`, \
+            writes on a `read_only` connection (`read_only_refused`) or a `protected` one (`protected_refused`); MySQL file operations and executable comments, SQLite `ATTACH` and `VACUUM INTO`, Postgres `COPY` with `PROGRAM` or a server file (`agent_refused`); statements that need confirmation (`-- @confirm`, \
             also the same statement given as `sql`; every write when `run.confirm_destructive` is `always`) — ask the user to run those.",
             json!({"sql": s("SQL text, Elasticsearch requests or MongoDB calls (by the connection's driver); one or several statements"), "file": s("A .sql / .es / .mongodb.js file to run instead of `sql`"),
-                   "statements": json!({"type": "array", "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; none = all"}),
+                   "statements": json!({"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Statements of `file`: `@name`, `:LINE` or `#N`; omit for all"}),
                    "params": json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]},
                        "description": "SQL only: values of the statements' `:name` / `:'name'` parameters (`list_statements` shows them); put in as literals, never quote them yourself"}),
                    "connection": connection, "database": database,
-                   "max_rows": json!({"type": "integer", "description": "Rows per statement (default 100; 0 = the results.max_rows cap)"})}),
+                   "max_rows": json!({"type": "integer", "minimum": 0, "description": "Rows per statement (default 100; 0 = the results.max_rows cap)"})}),
             &[], false),
         tool("export", "Save every row of one read (SELECT, an Elasticsearch `_search` or `_sql`, or a MongoDB find / aggregate) as a new file in the user's ~/Downloads; the rows are not returned, only the path and their count. \
             Existing files are never overwritten; at most 1 GiB. Give `sql` (with `connection`) or a `file` with an optional `statement`. Only reads are accepted; functions called inside a read still run.",
@@ -342,7 +428,7 @@ mod tests {
 
     #[test]
     fn protocol_and_arguments() {
-        let handle = |m: &Value| handle(m, &|_| {});
+        let handle = |m: &Value| handle(m, &Mutex::default());
         let init = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
@@ -351,9 +437,10 @@ mod tests {
         for t in tools().as_array().unwrap() {
             let n = t["name"].as_str().unwrap();
             let args = match n {
-                "test_connection" | "databases" => json!({"connection": "dev"}),
+                "test_connection" | "databases" | "schema" => json!({"connection": "dev"}),
                 "export" => json!({"file_name": "a.csv", "sql": "SELECT 1"}),
-                _ => json!({"sql": "SELECT 1"}),
+                "run_sql" => json!({"sql": "SELECT 1"}),
+                _ => json!({}),
             };
             assert!(argv(n, &args).is_ok(), "{n}");
         }
@@ -362,7 +449,7 @@ mod tests {
         assert_eq!(v.join(" "), "exec - --connection=dev --max-rows=5 --output json");
         assert_eq!(input.as_deref(), Some("-- x\nSELECT 1"));
         let (v, _) = argv("run_sql", &json!({"file": "a.sql", "statements": ["@users", ":3"]})).unwrap();
-        assert_eq!(v.join(" "), "run a.sql @users :3 --output json");
+        assert_eq!(v.join(" "), "run --output json -- a.sql @users :3");
         assert!(!v.contains(&"--yes".to_string()));
         let (v, input) = argv("export", &json!({"file_name": "--yes", "sql": "SELECT 1", "connection": "dev"})).unwrap();
         assert_eq!((v.join(" ").as_str(), input.as_deref()), ("export --download=--yes --connection=dev --sql=-", Some("SELECT 1")));
@@ -380,10 +467,43 @@ mod tests {
         assert_eq!(argv("run_sql", &json!({"sql": "x", "connection": "--yes"})).unwrap().0[2], "--connection=--yes");
         assert!(argv("run_sql", &json!({})).is_err());
         assert!(argv("run_sql", &json!({"sql": "x", "file": "a.sql"})).is_err());
-        let schema = |a: Value| argv("schema", &a).unwrap().0.join(" ");
-        assert_eq!(schema(json!({"table": "t", "ddl": true, "filter": "x"})), "schema --ddl --output json -- t");
-        assert_eq!(schema(json!({})), "schema --names --output json");
-        assert_eq!(schema(json!({"detail": true, "filter": "--ddl"})), "schema --filter=--ddl --output json");
+        let schema = |mut a: Value| { a["connection"] = json!("dev"); argv("schema", &a).unwrap().0.join(" ") };
+        assert_eq!(schema(json!({"table": "t", "ddl": true, "filter": "x"})), "schema --connection=dev --ddl --output json -- t");
+        assert_eq!(schema(json!({})), "schema --connection=dev --names --output json");
+        assert_eq!(schema(json!({"filter": ""})), schema(json!({})));
+        assert_eq!(argv("schema", &json!({"connection":"dev", "ddl":true})).unwrap_err(), "'ddl' requires 'table'");
+        assert!(argv("schema", &json!({"connection":"dev", "filter":"\0"})).is_err());
+        assert_eq!(schema(json!({"detail": true, "filter": "--ddl"})), "schema --connection=dev --filter=--ddl --output json");
+    }
+
+    #[test]
+    fn invalid_arguments_never_expand_a_selection() {
+        for args in [
+            json!({"file":"a.sql", "statements":"@one"}),
+            json!({"file":"a.sql", "statements":[]}),
+            json!({"file":"a.sql", "statement":"@one"}),
+            json!({"sql":"SELECT 1", "max_rows":-1}),
+            json!({"sql":"SELECT 1", "statements":["#1"]}),
+            json!({"sql":"SELECT 1", "connection":false}),
+            json!({"sql":"SELECT 1", "read_only":false}),
+        ] {
+            assert!(argv("run_sql", &args).is_err());
+        }
+        let args = argv("run_sql", &json!({"file":"-report.sql"})).unwrap().0;
+        assert_eq!(args, ["run", "--output", "json", "--", "-report.sql"]);
+    }
+
+    #[test]
+    fn bad_frames_leave_the_next_request_intact() {
+        let mut bytes = vec![b'x'; MAX_REQUEST + 20];
+        bytes.extend_from_slice(b"\ninvalid\n{\"method\":\"ping\"}\n");
+        bytes.extend_from_slice(br#"{"jsonrpc":"2.0","method":"ping","id":1}"#);
+        let mut input = bytes.as_slice();
+        for code in [-32600, -32700, -32600] {
+            assert_eq!(frame(&mut input).unwrap().unwrap().unwrap_err()["error"]["code"], code);
+        }
+        assert_eq!(frame(&mut input).unwrap().unwrap().unwrap()["id"], 1);
+        assert!(frame(&mut input).unwrap().is_none());
     }
 
     #[test]

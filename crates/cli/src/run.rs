@@ -142,10 +142,15 @@ impl Env {
         for e in &loaded.errors {
             eprintln!("{} {e}", paint("warning:", YELLOW, true));
         }
-        if let (Some(config), Some(keys)) = (config, siesta_settings::data_dir()) {
+        if !agent_on_mcp() && let (Some(config), Some(keys)) = (config, siesta_settings::data_dir()) {
             Self::migrate_names(config, &keys);
         }
-        let conns = config.map(Connections::load).unwrap_or_default();
+        let mut conns = config.map(Connections::load).unwrap_or_default();
+        if agent_on_mcp() {
+            // Config diagnostics can quote raw values, including expanded environment variables.
+            conns.errors.clear();
+            conns.warnings.clear();
+        }
         for w in &conns.warnings {
             eprintln!("{} {w}", paint("warning:", YELLOW, true));
         }
@@ -204,6 +209,8 @@ pub(crate) struct Job {
     pub text: String,
     pub confirm: bool,
     pub bound: Bound,
+    /// Values for MySQL's prepared statement, in placeholder order.
+    pub mysql_args: Vec<String>,
     /// Parameter values as history keeps them.
     pub params: BTreeMap<String, String>,
 }
@@ -337,7 +344,7 @@ fn confirm(env: &Env, conn: &Connection, jobs: &[Job], file: Option<&Path>, yes:
 }
 
 /// Whether this process was started by `siesta mcp` (an agent, not a person at a shell).
-fn agent_on_mcp() -> bool {
+pub(crate) fn agent_on_mcp() -> bool {
     std::env::var_os(crate::mcp::AGENT_ENV).is_some()
 }
 
@@ -394,7 +401,8 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
     if conn.read_only {
         // Before any confirmation and before anything runs: a refusal never leaves a half-run batch.
         for j in jobs {
-            if let Err(e) = db_exec::read_only_check(&j.text, dialect_of(conn.driver)) {
+            let dialect = dialect_of(conn.driver);
+            if let Err(e) = db_exec::read_only_check(&j.text, dialect) {
                 let err = if refused == "protected_refused" {
                     let m = e.message.replacen("Read-only connection", "Protected connection (an agent only reads)", 1);
                     CliError::new(refused, m, 4).hint("ask the user to run it")
@@ -405,6 +413,10 @@ fn authorize(env: &Env, conn: &mut Connection, jobs: &[Job], file: Option<&Path>
                     Some(p) => err.at(p, Some(j.line)),
                     None => err.at_line(j.line),
                 });
+            }
+            // A person can manage a read-only transaction. An agent only sends reads.
+            if agent() && dialect == Dialect::MySql && j.kind == Kind::Other {
+                return Err(at(CliError::new(refused, "An agent on this connection can only run reads, not session or transaction commands", 4), j.line));
             }
         }
     }
@@ -480,6 +492,8 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
     session.max_rows = cap;
     let page = Page { size: cap as u64, ..Page::default() };
     let file_name = file.map(|p| p.display().to_string());
+    // SQLite stores an absolute file path here. Keep it in local history only.
+    let database = if agent_on_mcp() && conn.driver == Driver::Sqlite { None } else { conn.database.as_deref() };
     let (mut exit, mut items) = (0, Vec::new());
     // Every statement that ran is recorded like a GUI run, marked `cli` or `mcp`; SQL from `exec`
     // has no file.
@@ -496,13 +510,30 @@ pub(crate) fn execute(env: &Env, mut conn: Connection, file: Option<&Path>, jobs
             let entry = db_exec::history::Entry { source: source.into(), line: j.line, connection: conn.name.clone(), database: conn.database.clone(), sql: j.bound.template.clone(), params: j.params.clone(), ..Default::default() };
             h.begin(&history_file, entry).inspect_err(|e| eprintln!("{} history: {e}", paint("warning:", YELLOW, true))).ok()
         });
-        let result = rt.block_on(cancellable(session.run(&j.text, j.kind, &page), &cancel, &mut signals, &mut stopped, None));
+        let mut result = rt.block_on(cancellable(session.run_with_args(&j.text, j.kind, &page, &j.mysql_args), &cancel, &mut signals, &mut stopped, None));
+        if let Ok(outcome) = &mut result {
+            for (i, col) in outcome.columns.iter_mut().enumerate() {
+                // With no rows, MySQL 5.7 and MariaDB describe markers before
+                // seeing their bound values. Keep actual binary expressions binary.
+                if outcome.rows.is_empty() && col.type_name == "VARBINARY" && j.bound.mysql_labels.string_parameter(i) {
+                    col.type_name = "VARCHAR".into();
+                }
+                let name = j.bound.mysql_labels.name(i, &col.name);
+                if name != col.name {
+                    col.name = name.to_owned();
+                }
+            }
+        }
         // An error position counts in the text that ran: give it in the text as written.
-        let result = result.map_err(|mut e| {
+        let result = result.map_err(|e| {
+            let mut e = crate::query_error(e);
+            if agent_on_mcp() && e.connection_lost && j.kind == Kind::Other {
+                e.hint = Some("The statement may have run. Check before retrying.".into());
+            }
             e.position = e.position.map(|p| j.bound.position(p));
             e
         });
-        let item = Item { file: file_name.as_deref(), name: j.name.as_deref(), line: j.line, connection: &conn.name, database: conn.database.as_deref(), result: &result, max_rows: cap };
+        let item = Item { file: file_name.as_deref(), name: j.name.as_deref(), line: j.line, connection: &conn.name, database, result: &result, max_rows: cap };
         if let Err(e) = &result {
             exit = first_exit(exit, e);
         }
@@ -564,7 +595,7 @@ async fn stop_signal(s: &mut Option<(tokio::signal::unix::Signal, tokio::signal:
 /// `siesta run`.
 pub(crate) fn run(a: RunArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let format = Format::resolve(a.opts.output);
-    let src = std::fs::read_to_string(&a.file).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(&a.file, None))?;
+    let src = crate::read_query(&a.file)?;
     let env = Env::load();
     // The directive is the same in both SQL dialects; the real dialect needs the connection.
     let top = sql_split::split(&src, siesta_workspace::file_dialect(&a.file));
@@ -627,9 +658,17 @@ fn jobs(src: &str, file: &SqlFile, picked: &[usize], dialect: Dialect, o: &ExecO
     statements
         .into_iter()
         .map(|st| {
-            let bound = sql_split::bind(src, st, dialect, &values).map_err(|e| at(CliError::new("param_rejected", e.to_string(), 3), st.line))?;
+            let mysql_agent = agent() && dialect == Dialect::MySql;
+            if mysql_agent && sql_split::mysql_marker_count(st.text(src)) != 0 {
+                return Err(at(CliError::new("param_rejected", "Unbound MySQL marker '?'. Use a :name parameter.", 3), st.line));
+            }
+            let (bound, mysql_args) = if mysql_agent && st.kind != Kind::Other {
+                sql_split::bind_mysql_read(src, st, &values)
+            } else {
+                sql_split::bind(src, st, dialect, &values).map(|b| (b, Vec::new()))
+            }.map_err(|e| at(CliError::new("param_rejected", e.to_string(), 3), st.line))?;
             let params = sql_split::shown_params(&st.params, &values);
-            Ok(Job { name: st.name.clone(), line: st.line, kind: st.kind, text: bound.text.clone(), confirm: st.confirm, bound, params })
+            Ok(Job { name: st.name.clone(), line: st.line, kind: st.kind, text: bound.text.clone(), confirm: st.confirm, bound, mysql_args, params })
         })
         .collect()
 }
@@ -697,7 +736,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     let env = Env::load();
     let path = a.file.as_deref();
     let src = match (path, a.sql.as_deref()) {
-        (Some(f), _) => std::fs::read_to_string(f).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(f, None))?,
+        (Some(f), _) => crate::read_query(f)?,
         (None, Some("-")) => {
             let mut s = String::new();
             std::io::stdin().read_to_string(&mut s).map_err(|e| CliError::new("io_error", e.to_string(), 3))?;
@@ -727,7 +766,7 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
     if job.kind == Kind::Other {
         return Err(CliError::new("not_a_read", "only reads can be exported: this statement would run again", 3).at_line(job.line));
     }
-    authorize(&env, &mut conn, &jobs, path, a.read_only, a.yes)?;
+    authorize(&env, &mut conn, &jobs, path, a.read_only || (agent_on_mcp() && dialect == Dialect::MySql), a.yes)?;
 
     let mut part = download.as_ref().map(|(target, _)| {
         std::fs::create_dir_all(target.parent().unwrap_or(Path::new("."))).and_then(|()| PartFile::create(target, MAX_DOWNLOAD)).map_err(|e| file_error(target, e))
@@ -747,10 +786,10 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
         Some(p) => Box::new(p),
         None => Box::new(std::io::BufWriter::new(&mut *out)),
     };
-    let mut writer = Writer::new(sink, format);
+    let mut writer = Writer::new(sink, format).with_mysql_labels(job.bound.mysql_labels.clone());
     let progress = std::sync::atomic::AtomicU64::new(0);
     let page = Page::default();
-    let result = rt.block_on(cancellable(session.export(&job.text, job.kind, &page, &mut writer, &progress), &cancel, &mut signals, &mut false, part_path.as_deref()));
+    let result = rt.block_on(cancellable(session.export_with_args(&job.text, job.kind, &page, &job.mysql_args, &mut writer, &progress), &cancel, &mut signals, &mut false, part_path.as_deref()));
     let result = result.and_then(|()| writer.finish().map(|(sink, rows)| { drop(sink); rows }).map_err(ExportError::from));
     // The reader went away (`| head`): not a failure.
     if download.is_none()
@@ -759,7 +798,8 @@ pub(crate) fn export(a: ExportArgs, out: &mut dyn Write) -> Result<u8, CliError>
         return Ok(0);
     }
     let result = result.map_err(|e| match e {
-        ExportError::Db(mut e) => {
+        ExportError::Db(e) => {
+            let mut e = crate::query_error(e);
             e.position = e.position.map(|p| job.bound.position(p));
             let code = if e.connection_lost { "connection_lost" } else if e.refused { "read_only_refused" } else { "sql_error" };
             CliError::new(code, e.to_string(), sql_exit(&e))
@@ -845,7 +885,7 @@ mod tests {
     fn job_of(sql: &str, confirm: bool) -> Job {
         let file = sql_split::split(sql, PG);
         let bound = sql_split::bind(sql, &file.statements[0], PG, &BTreeMap::new()).unwrap();
-        Job { name: None, line: 1, kind: Kind::Other, text: sql.into(), confirm, bound, params: BTreeMap::new() }
+        Job { name: None, line: 1, kind: Kind::Other, text: sql.into(), confirm, bound, mysql_args: Vec::new(), params: BTreeMap::new() }
     }
 
     #[test]

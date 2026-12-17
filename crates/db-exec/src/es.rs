@@ -24,7 +24,7 @@ use db_conn::{Connection, SslMode};
 use serde_json::{Map, Value as J, json};
 use sql_split::{EsRequest, Kind};
 
-use crate::{Column, DbError, ExportError, ExportFormat, Outcome, Page, Value, Writer, wrap::{Cond, Op, parse_filter}};
+use crate::{Column, ConnectReason, DbError, ExportError, ExportFormat, Outcome, Page, Value, Writer, wrap::{Cond, Op, parse_filter}};
 
 enum Auth {
     None,
@@ -260,7 +260,7 @@ impl Es {
         let result = tokio::select! {
             r = self.export_pages(&r, kind, page, w, progress, &mut close) => r,
             _ = self.abort.notified() => Err(DbError::msg("Cancelled (the request was dropped; Elasticsearch may still finish it)").into()),
-            _ = timeout => Err(DbError::msg("Not finished within the statement timeout").into()),
+            _ = timeout => Err(statement_timeout().into()),
         };
         if let Some((method, path, body)) = close {
             // Best effort: the server drops it by itself after a while.
@@ -498,11 +498,22 @@ fn cat_as_json(path: &str) -> String {
     format!("{path}{}format=json", if path.contains('?') { "&" } else { "?" })
 }
 
+fn statement_timeout() -> DbError {
+    DbError::msg("No answer within the statement timeout (run.statement_timeout_ms)")
+}
+
 fn request_error(e: reqwest::Error) -> DbError {
     if e.is_timeout() {
-        return DbError::msg("No answer within the statement timeout (run.statement_timeout_ms)");
+        // reqwest's deadline also covers reading the response body. A slow
+        // query gets the same error as the whole-export timer, without a retry.
+        return if e.is_connect() {
+            DbError { connect_reason: Some(ConnectReason::Timeout), ..DbError::msg("Connection timed out") }
+        } else {
+            statement_timeout()
+        };
     }
-    DbError { message: chain(&e), connection_lost: e.is_connect(), ..Default::default() }
+    let message = chain(&e);
+    DbError { connect_reason: Some(ConnectReason::network(&message)), message, connection_lost: e.is_connect(), ..Default::default() }
 }
 
 /// Elasticsearch's `{"error": {"type", "reason", "root_cause", "caused_by"}, "status"}`.
@@ -516,6 +527,9 @@ pub(crate) fn http_error(status: u16, text: &str) -> DbError {
         _ => text.trim().to_string(),
     });
     out.code = Some(err["type"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_string));
+    if status == 401 {
+        out.connect_reason = Some(ConnectReason::Authentication);
+    }
     let caused = err["caused_by"]["reason"].as_str().or(err["root_cause"][0]["reason"].as_str()).filter(|r| *r != out.message);
     out.detail = caused.map(str::to_string);
     if out.message.is_empty() {
@@ -890,6 +904,8 @@ mod tests {
         assert_eq!(e.detail.as_deref(), Some("bad field"));
         assert_eq!(http_error(502, "").message, "HTTP 502");
         assert_eq!(http_error(500, "boom").message, "boom");
+        assert_eq!(http_error(401, "private detail").connect_reason, Some(ConnectReason::Authentication));
+        assert_eq!(http_error(403, "forbidden").connect_reason, None);
     }
 
     #[test]

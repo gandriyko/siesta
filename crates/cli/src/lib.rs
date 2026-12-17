@@ -101,8 +101,8 @@ impl Cli {
             Cmd::Run(a) => a.opts.output,
             Cmd::Exec(a) => a.opts.output,
             Cmd::Schema(a) => a.output,
-            // stdout carries only data: errors go to stderr as text.
-            Cmd::Export(_) => Some(Format::Table),
+            // An MCP download returns JSON even on failure. Plain CLI exports reserve stdout for data.
+            Cmd::Export(_) => Some(if run::agent_on_mcp() { Format::Json } else { Format::Table }),
             Cmd::Mcp => None,
         })
     }
@@ -186,6 +186,9 @@ fn password_advice(name: &str) -> String {
 /// Adds [`password_advice`] to a failed connect when a password may be the reason: none is stored,
 /// or the server's message is about authentication.
 fn with_password_advice(e: CliError, conn: &db_conn::Connection) -> CliError {
+    if run::agent_on_mcp() {
+        return e;
+    }
     let m = e.message.to_lowercase();
     let auth = ["password", "authenticat", "access denied", "unauthorized", "401"].iter().any(|w| m.contains(w));
     if e.code == "connection_failed" && (auth || !conn.has_password()) { e.hint(password_advice(&conn.name)) } else { e }
@@ -271,9 +274,26 @@ impl CliError {
     }
 }
 
+/// A connection can fail again during a query, including while reconnecting.
+/// Classify transport failures for MCP only after execution, so this never triggers
+/// a retry. Rebuild the error so driver fields such as detail and hint stay local.
+fn query_error(e: DbError) -> DbError {
+    if run::agent_on_mcp() && (e.connection_lost || e.connect_reason.is_some()) {
+        DbError {
+            connection_lost: true,
+            connect_reason: e.connect_reason,
+            message: e.connect_reason.unwrap_or_default().label().into(),
+            ..Default::default()
+        }
+    } else {
+        e
+    }
+}
+
 /// A failed catalog / version query.
-fn db_error(e: &DbError) -> CliError {
-    CliError::new(if e.connection_lost { "connection_lost" } else { "sql_error" }, e.to_string(), run::sql_exit(e))
+fn db_error(e: DbError) -> CliError {
+    let e = query_error(e);
+    CliError::new(if e.connection_lost { "connection_lost" } else { "sql_error" }, e.to_string(), run::sql_exit(&e))
 }
 
 /// The CLI creates its own tokio runtime (sqlx needs one); nothing else is async.
@@ -290,7 +310,7 @@ fn open_session(env: &Env, name: &str, database: Option<&str>) -> Result<(tokio:
 
 /// A session on `conn` with its statement timeout ([`db_conn::effective_timeout`]).
 pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::Connection) -> Result<Session, CliError> {
-    let err = |e: db_exec::DbError| CliError::new("connection_failed", format!("connection '{}': {e}", conn.name), 2);
+    let err = |e: db_exec::DbError| connection_error(conn, e);
     let mut s = rt.block_on(Session::open_with(conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(err)?;
     let timeout = db_conn::effective_timeout(&env.settings.run, conn);
     rt.block_on(s.set_statement_timeout(timeout)).map_err(err)?;
@@ -298,9 +318,15 @@ pub(crate) fn connect(rt: &tokio::runtime::Runtime, env: &Env, conn: &db_conn::C
     // before each statement and its attempts to change it are refused.
     s.lock_timeout = conn.protected && run::agent();
     if run::agent() {
-        rt.block_on(s.restrict_files()).map_err(err)?;
+        rt.block_on(s.restrict_agent()).map_err(err)?;
     }
     Ok(s)
+}
+
+fn connection_error(conn: &db_conn::Connection, e: DbError) -> CliError {
+    // Driver diagnostics may quote the URL, local paths or the user's init_sql.
+    let reason = if run::agent_on_mcp() { e.connect_reason.unwrap_or_default().label().into() } else { e.to_string() };
+    CliError::new("connection_failed", format!("connection '{}': {reason}", conn.name), 2)
 }
 
 /// Query files under `path` (respects .gitignore; a link named `.sql` to another kind of file is
@@ -314,14 +340,50 @@ fn sql_files(path: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Recheck in the process that opens the file. Only read regular query files
+/// and do not follow a link swapped in after resolving the target.
+fn read_query(path: &Path) -> Result<String, CliError> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let io = |e: std::io::Error| CliError::new("file_not_found", e.to_string(), 3).at(path, None);
+    if !run::agent_on_mcp() {
+        return std::fs::read_to_string(path).map_err(io);
+    }
+    let denied = || CliError::new("agent_refused", "expected a regular query file of at most 8 MiB", 4).at(path, None);
+    let target = path.canonicalize().map_err(io)?;
+    if !siesta_workspace::is_sql(path) || !siesta_workspace::is_sql(&target) {
+        return Err(denied());
+    }
+    let fd = open(&target, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| io(e.into()))?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(denied());
+    }
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut src = String::new();
+    if file.take(LIMIT + 1).read_to_string(&mut src).map_err(io)? as u64 > LIMIT {
+        return Err(denied());
+    }
+    Ok(src)
+}
+
 fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
     if !path.exists() {
         return Err(CliError::new("file_not_found", "no such file or directory", 3).at(path, None));
     }
     let env = Env::load();
     let mut rows = vec![];
-    for f in sql_files(path) {
-        let src = std::fs::read_to_string(&f).map_err(|e| CliError::new("file_not_found", e.to_string(), 3).at(&f, None))?;
+    let listing = run::agent_on_mcp() && path.is_dir();
+    'files: for f in sql_files(path) {
+        let src = match read_query(&f) {
+            Ok(src) => src,
+            Err(error) if listing && error.code == "agent_refused" => {
+                rows.push(error.json());
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         // `.es` / `.mongodb.js` keep their own; a `.sql` file's dialect comes from its `-- @connection`, else Postgres.
         let dialect = match siesta_workspace::file_dialect(&f) {
             d if !d.is_sql() => d,
@@ -329,6 +391,16 @@ fn list(path: &Path, format: Format, out: &mut dyn Write) -> Result<u8, CliError
         };
         let file = sql_split::split(&src, dialect);
         for d in file.diagnostics.iter().filter(|d| d.severity == sql_split::Severity::Error) {
+            // MCP deliberately discards stderr. Return a location without echoing file contents.
+            if run::agent_on_mcp() {
+                let error = CliError::new("parse_error", "Cannot list statements. Check the syntax at this line.", 3)
+                    .at(&f, Some(line_of(&src, d.range.start)));
+                if listing {
+                    rows.push(error.json());
+                    continue 'files;
+                }
+                return Err(error);
+            }
             eprintln!("{} {}:{}: {}", paint("warning:", output::YELLOW, true), f.display(), line_of(&src, d.range.start), d.message);
         }
         for st in &file.statements {
@@ -350,6 +422,11 @@ fn connections(format: Format, out: &mut dyn Write) -> Result<u8, CliError> {
         .connections
         .values()
         .map(|c| {
+            // Only the fields an agent needs. Even a masked URL can carry secret options.
+            if run::agent_on_mcp() {
+                return json!({"name": c.name, "driver": c.driver.name(), "read_only": c.read_only,
+                              "protected": c.protected, "statement_timeout_ms": c.statement_timeout_ms});
+            }
             let mut v = db_conn::masked(c);
             v["password"] = json!(if c.has_password() { "set" } else { "none" });
             v
@@ -372,7 +449,9 @@ fn test_connection(name: &str, format: Format, out: &mut dyn Write) -> Result<u8
         db_conn::Driver::Postgres | db_conn::Driver::MySql => ("SELECT version()", Kind::Query),
         db_conn::Driver::Sqlite => ("SELECT 'SQLite ' || sqlite_version()", Kind::Query),
     };
-    let o = rt.block_on(s.run(query, kind, &Page::default())).map_err(|e| db_error(&e))?;
+    let o = rt.block_on(s.run(query, kind, &Page::default())).map_err(|e| {
+        if run::agent_on_mcp() { connection_error(&conn, e) } else { db_error(e) }
+    })?;
     let first = o.rows.first().and_then(|r| r.first());
     let version = match (conn.driver, first) {
         // `GET /` answers with the cluster's JSON.
@@ -395,7 +474,7 @@ fn databases(name: &str, format: Format, out: &mut dyn Write) -> Result<u8, CliE
     let env = Env::load();
     let conn = env.pick(name)?;
     let rt = runtime();
-    let names = rt.block_on(db_exec::list_databases(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| with_password_advice(CliError::new("connection_failed", format!("connection '{name}': {e}"), 2), &conn))?;
+    let names = rt.block_on(db_exec::list_databases(&conn, std::time::Duration::from_millis(env.settings.run.connect_timeout_ms))).map_err(|e| with_password_advice(connection_error(&conn, e), &conn))?;
     let rows: Vec<Value> = names.into_iter().map(|n| json!({ "name": n })).collect();
     emit_objects(out, format, &["name"], &rows);
     Ok(0)
@@ -456,7 +535,7 @@ fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliE
     let env = Env::load();
     let name = env.resolve(a.conn.connection.as_deref(), None)?.name;
     let (rt, mut s, _) = open_session(&env, &name, a.conn.database.as_deref())?;
-    let mut schema = rt.block_on(s.schema()).map_err(|e| db_error(&e))?;
+    let mut schema = rt.block_on(s.schema()).map_err(db_error)?;
     if let Some(text) = &a.filter {
         filter_schema(&mut schema, text);
     }
@@ -487,7 +566,7 @@ fn schema(a: SchemaArgs, format: Format, out: &mut dyn Write) -> Result<u8, CliE
         let hint = if near.is_empty() { "run `siesta schema -c <connection>` to list the tables".to_string() } else { format!("similar: {}", near.join(", ")) };
         return Err(CliError::new("table_not_found", format!("no table '{want}' on '{name}'"), 3).hint(hint));
     };
-    let ddl = if a.ddl { Some(rt.block_on(s.table_ddl(sch, &t.name)).map_err(|e| db_error(&e))?) } else { None };
+    let ddl = if a.ddl { Some(rt.block_on(s.table_ddl(sch, &t.name)).map_err(db_error)?) } else { None };
     rt.block_on(s.close());
     let mut obj = table_json(sch, t);
     if let Some(d) = &ddl {

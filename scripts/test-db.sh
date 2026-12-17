@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts Postgres, MariaDB (and MySQL 5.7 / MariaDB 10.3), Elasticsearch, MongoDB and an sshd (SSH tunnel tests) in Docker and runs the db-exec and siesta-cli integration tests against them.
+# Starts Postgres, MySQL 5.7 and 8.4, MariaDB, Elasticsearch, MongoDB and an sshd in Docker for the db-exec and siesta-cli integration tests.
 # Containers stay running afterwards; `scripts/test-db.sh --down` stops and removes them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,6 +27,12 @@ export SIESTA_TEST_MYSQL_URL="mysql://siesta:siesta@127.0.0.1:23306/siesta"
 export SIESTA_TEST_ES_URL="http://elastic:siesta@127.0.0.1:29200"
 export SIESTA_TEST_MONGO_URL="mongodb://siesta:siesta@127.0.0.1:27018/siesta?authSource=admin"
 cargo test -p db-exec -p siesta-cli -- --include-ignored "$@"
+
+# Compare MySQL agent reads and exports with native syntax on both server generations.
+# The main run above already exercises these cases on MariaDB.
+for url in "mysql://siesta:siesta@127.0.0.1:23384/siesta?ssl-mode=REQUIRED" "mysql://siesta:siesta@127.0.0.1:23357/siesta?ssl-mode=DISABLED"; do
+    SIESTA_TEST_MYSQL_URL="$url" cargo test -p siesta-cli --test db -- --ignored mysql_compat:: --test-threads=1
+done
 
 # The MySQL tests again on the old servers. MySQL 5.7 has no TLS cipher in common with rustls.
 for url in "mysql://siesta:siesta@127.0.0.1:23357/siesta?ssl-mode=DISABLED" "mysql://siesta:siesta@127.0.0.1:23303/siesta"; do

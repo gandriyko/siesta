@@ -284,6 +284,65 @@ async fn session_state_and_transactions() {
 
 #[tokio::test]
 #[ignore = "needs docker: scripts/test-db.sh"]
+async fn read_only_human_session_commands_use_text_protocol() {
+    let mut c = connection(MY);
+    c.read_only = true;
+    let mut s = Session::open(&c).await.unwrap();
+    // MySQL 5.7 cannot prepare these commands. A person still owns the transaction.
+    for sql in [
+        "USE siesta",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+        "SAVEPOINT before_read",
+        "ROLLBACK TO SAVEPOINT before_read",
+        "RELEASE SAVEPOINT before_read",
+        "SHOW WARNINGS",
+        "ROLLBACK",
+    ] {
+        run(&mut s, sql).await;
+    }
+    assert_eq!(ints(&run(&mut s, "SELECT 1").await), [1]);
+    assert!(try_run(&mut s, "UPDATE t SET a = 1").await.unwrap_err().refused);
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn agent_prepared_reads_follow_use_even_with_identical_table_names() {
+    let mut s = open_my().await;
+    for (database, value) in [("siesta", "first"), ("siesta_b", "second")] {
+        run(&mut s, &format!("CREATE TEMPORARY TABLE {database}.db_switch (k VARCHAR(10), v VARCHAR(10))")).await;
+        run(&mut s, &format!("INSERT INTO {database}.db_switch VALUES ('foo', '{value}')")).await;
+    }
+    s.restrict_agent().await.unwrap();
+    let sql = "SELECT v FROM db_switch WHERE k = ?";
+    for (database, value) in [("siesta", "first"), ("siesta_b", "second"), ("siesta", "first")] {
+        run(&mut s, &format!("USE {database}")).await;
+        let outcome = s.run_with_args(sql, Kind::Query, &Page::default(), &["foo".into()]).await.unwrap();
+        assert_eq!(texts(&outcome), [value]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
+async fn read_only_agent_prepares_one_read_at_a_time() {
+    let mut c = connection(MY);
+    c.read_only = true;
+    let mut s = Session::open(&c).await.unwrap();
+    s.restrict_agent().await.unwrap();
+    // Even two harmless reads are not one prepared statement. A prepare error
+    // must not retry the SQL as a script. A subsequent read still works.
+    let e = s.run("SELECT 1; SELECT 2", Kind::Read, &Page::default()).await.unwrap_err();
+    assert!(e.code.is_some() && !e.connection_lost, "{e:?}");
+    assert_eq!(ints(&run(&mut s, "SELECT 3").await), [3]);
+    let o = s.run_with_args("SELECT ? AS label", Kind::Query, &Page::default(), &["O'Brien; 🐬".into()]).await.unwrap();
+    assert_eq!(texts(&o), ["O'Brien; 🐬"]);
+    let err = s.run("SELECT ?", Kind::Query, &Page::default()).await.unwrap_err();
+    assert!(err.message.contains("parameter count"));
+    let next = tokio::time::timeout(Duration::from_secs(5), run(&mut s, "SELECT 4")).await.unwrap();
+    assert_eq!(ints(&next), [4]);
+}
+
+#[tokio::test]
+#[ignore = "needs docker: scripts/test-db.sh"]
 async fn read_only_and_init_sql() {
     let mut s = open_my().await;
     run(&mut s, "DROP TABLE IF EXISTS siesta_ro_test").await;

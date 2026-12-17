@@ -369,13 +369,11 @@ pub(crate) fn write_atomic(path: &Path, map: &Map<String, Value>) -> Result<(), 
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(err)?;
-    let tmp: PathBuf = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let text = serde_json::to_string_pretty(map).map_err(|e| e.to_string())? + "\n";
-    let result = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all())).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.map_err(err)
+    // Exclusive, owner-only temporary file in the destination directory.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    serde_json::to_writer_pretty(&mut tmp, map).map_err(|e| e.to_string())?;
+    tmp.write_all(b"\n").and_then(|()| tmp.as_file().sync_all()).map_err(err)?;
+    tmp.persist(path).map(|_| ()).map_err(|e| err(e.error))
 }
 
 #[cfg(test)]
@@ -526,6 +524,8 @@ mod tests {
         let mut f = form("kc-save");
         (f.protected, f.read_only, f.ssl_mode, f.schema) = (true, true, Some(SslMode::Require), "app".into());
         assert_eq!(save(d, keys, &f, None).unwrap(), None);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path_of(d, "kc-save")).unwrap().permissions()) & 0o777, 0o600);
         // The key goes to the data dir, never next to the connection files.
         assert!(crypto::key_path(keys).is_file() && !crypto::key_path(d).exists());
         let mut j = json(d, "kc-save");
