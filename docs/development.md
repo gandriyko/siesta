@@ -29,7 +29,10 @@ scripts/test-db.sh --down       # stop the containers
 ```sh
 scripts/bundle-macos.sh         # target/release/Siesta.app (--install copies it to /Applications)
 cargo install --path crates/app # the siesta binary on PATH
+scripts/clean-target.sh         # free the space target/ takes (--release or --profile dev for one profile)
 ```
+
+Cargo never removes old builds from `target/`: every change to the code, dependencies or features adds new ones, so it grows by tens of GB in a few weeks. Run `scripts/clean-target.sh` from time to time. The next build compiles everything again (a few minutes, nothing is downloaded).
 
 The bundle's build number (`CFBundleVersion`) is the git commit count, also shown in About Siesta next to the build date; the version comes from `crates/app/Cargo.toml`.
 

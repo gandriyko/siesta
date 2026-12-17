@@ -5,3 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "MIT"
+
+# Full debug info on macOS leaves ~1 GB of .o files per test binary in target/debug.
+# Line tables keep file:line in backtraces.
+[profile.dev]
+debug = "line-tables-only"

@@ -11,6 +11,12 @@ the code, the tests, `README.md` with its pages in `docs/`, and `skills/siesta/S
 Work, commit and push straight on `main`. Never create branches (no feature branches, no PRs)
 unless asked.
 
+## Disk space
+
+Cargo never removes old builds, so `target/` grows by tens of GB. When it passes ~30 GB
+(`du -sh target`), tell the user and offer `scripts/clean-target.sh`; don't run it unasked, it
+costs a full rebuild.
+
 ## Sibling project: Respite
 
 `/Users/andrew/Projects/respite` is Siesta's sibling: a text-based REST client with the same shell
